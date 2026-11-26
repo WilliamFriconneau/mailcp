@@ -4,7 +4,7 @@ ARG BUILD_ARCH
 # Set in build.yaml, and kept equal to `version` in config.yaml (the CI checks it).
 ARG MAILCP_VERSION
 # The static (musl) program of the release of this version, checked against the SHA256SUMS published with it.
-RUN apk add --no-cache tzdata curl \
+RUN apk add --no-cache tzdata curl jq tailscale \
  && case "${BUILD_ARCH}" in \
       amd64) SHORT=linux-x64 ;; \
       aarch64) SHORT=linux-arm64 ;; \

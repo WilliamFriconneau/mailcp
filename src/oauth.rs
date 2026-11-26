@@ -50,8 +50,8 @@ fn oauth_error(status: u16, code: &str, desc: &str) -> Resp {
     Resp::json(status, &json!({"error": code, "error_description": desc}))
 }
 
-fn public(app: &App) -> &str {
-    &app.cfg.public_url
+fn public(app: &App) -> String {
+    app.cfg.public_url()
 }
 
 pub fn protected_resource(app: &App) -> Resp {
@@ -200,7 +200,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         Resp::redirect(&format!(
             "{redirect}{sep}{extra}&state={}&iss={}",
             percent_encode(get("state")),
-            percent_encode(public(app))
+            percent_encode(&public(app))
         ))
     };
     if get("response_type") != "code" || get("code_challenge_method") != "S256" || get("code_challenge").len() < 43 {

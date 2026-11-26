@@ -181,6 +181,24 @@ impl Config {
         })
     }
 
+    /// The public address: the option, or the one the add-on's own Tailscale node wrote once its Funnel was up.
+    pub fn public_url(&self) -> String {
+        self.or_file(&self.public_url, "public_url")
+    }
+
+    pub fn consent_url(&self) -> String {
+        self.or_file(&self.consent_url, "consent_url")
+    }
+
+    fn or_file(&self, own: &str, name: &str) -> String {
+        if !own.is_empty() {
+            return own.to_string();
+        }
+        std::fs::read_to_string(self.data_dir.join(name))
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }

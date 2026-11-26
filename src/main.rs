@@ -72,7 +72,7 @@ fn run() -> Result<(), String> {
         })
         .collect();
     store.sync_seeds(&seeds)?;
-    if cfg.public_url.is_empty() {
+    if cfg.public_url().is_empty() {
         eprintln!("warning: `public_url` is not set; Claude on the web cannot find this server");
     }
     eprintln!("mailcp {} starting", env!("CARGO_PKG_VERSION"));

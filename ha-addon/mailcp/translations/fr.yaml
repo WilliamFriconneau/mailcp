@@ -1,4 +1,13 @@
 configuration:
+  tailscale:
+    name: Nœud Tailscale propre
+    description: L'add-on rejoint votre tailnet comme un nœud à lui et se publie avec Funnel (MCP, public) et Serve (la page, privée). Désactiver pour utiliser votre propre proxy.
+  tailscale_hostname:
+    name: Nom du nœud
+    description: Le nom du nœud dans votre tailnet ; il devient l'adresse publique https://<nom>.<tailnet>.ts.net.
+  tailscale_authkey:
+    name: Clé d'authentification Tailscale
+    description: Facultatif. Sans elle, le journal de l'add-on affiche une adresse à ouvrir une fois pour approuver le nœud.
   timezone:
     name: Fuseau horaire
     description: Le fuseau dans lequel les événements et les tâches sont lus et écrits (par exemple Europe/Paris). Une boîte peut avoir le sien.

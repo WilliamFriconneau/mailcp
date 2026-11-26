@@ -1,4 +1,13 @@
 configuration:
+  tailscale:
+    name: Own Tailscale node
+    description: The add-on joins your tailnet as its own node and publishes itself with Funnel (MCP, public) and Serve (the page, private). Turn off to use your own proxy.
+  tailscale_hostname:
+    name: Node name
+    description: The name of the node in your tailnet; it becomes the public address https://<name>.<tailnet>.ts.net.
+  tailscale_authkey:
+    name: Tailscale auth key
+    description: Optional. Without it, the add-on log shows an address to open once to approve the node.
   timezone:
     name: Time zone
     description: The time zone events and tasks are read and written in (for example Europe/Paris). A mailbox can override it.

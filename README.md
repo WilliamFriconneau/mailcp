@@ -28,12 +28,20 @@ should work (each mailbox can name its own servers).
 
 ## Make it reachable by Claude on the web
 
-Claude calls the server from Anthropic's infrastructure, so the MCP address must be public. Keep everything else private:
+Claude calls the server from Anthropic's infrastructure, so the MCP address must be public. Everything else stays private.
 
-| Port | What | Expose it with |
+**With the add-on, nothing to do:** it joins your tailnet as its own node (`mailcp` by default), opens a Tailscale
+Funnel on port 443 for the MCP and OAuth endpoints, and a Tailscale Serve on port 8796 for the page. The first time, the
+add-on log shows an address to open once to approve the node (or give an auth key in the options). The public address
+`https://mailcp.<tailnet>.ts.net` is then written down by the add-on itself. This node is separate from the other
+services of your machine, so it needs none of their Funnel ports. (Funnel must be allowed for your tailnet.)
+
+With your own proxy instead (option off), expose the two ports yourself:
+
+| Port | What | Expose it |
 |---|---|---|
-| 8795 | MCP, OAuth endpoints (public) | `tailscale funnel --bg --https=8443 http://<host>:8795` (or any TLS reverse proxy) |
-| 8796 | The page, the consent page (private) | `tailscale serve --bg --https=8796 http://<host>:8796` |
+| 8795 | MCP, OAuth endpoints | public, through a TLS proxy or `tailscale funnel` |
+| 8796 | The page, the consent page | private only, e.g. `tailscale serve --https=8796 http://<host>:8796` |
 | 8099 | The page through Home Assistant (ingress) | automatic |
 
 The page is **never** served on the public port. On the public port the only things that exist are the MCP endpoint

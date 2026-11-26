@@ -167,17 +167,17 @@ fn dashboard(app: &App, person: &str, note: &str, secret: Option<String>) -> Res
     }
 
     // Claude on the web.
-    let url = if cfg.public_url.is_empty() {
+    let url = if cfg.public_url().is_empty() {
         "(set public_url in the options)".to_string()
     } else {
-        format!("{}/mcp", cfg.public_url)
+        format!("{}/mcp", cfg.public_url())
     };
     h.push_str(&format!(
         "<h2>Connect Claude on the web</h2><section><p>In Claude, add a custom connector with this address:</p><span class=code>{}</span>\
          <p>When Claude asks you to sign in, a page opens where you type an invitation code, then choose what it may do.</p>\
          <form method=post action=invite><button>Make an invitation code</button></form>{}</section>",
         html_escape(&url),
-        if cfg.consent_url.is_empty() { String::new() } else { format!("<p class=mute>This page, from your private network: {}</p>", html_escape(&cfg.consent_url)) }
+        if cfg.consent_url().is_empty() { String::new() } else { format!("<p class=mute>This page, from your private network: {}</p>", html_escape(&cfg.consent_url())) }
     ));
 
     // Keys.

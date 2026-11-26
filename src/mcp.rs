@@ -39,7 +39,7 @@ fn rpc_result(id: &Value, result: Value) -> Value {
 pub fn challenge(app: &App) -> String {
     format!(
         "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
-        app.cfg.public_url
+        app.cfg.public_url()
     )
 }
 
