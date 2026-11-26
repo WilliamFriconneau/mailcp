@@ -1,0 +1,37 @@
+configuration:
+  timezone:
+    name: Fuseau horaire
+    description: Le fuseau dans lequel les événements et les tâches sont lus et écrits (par exemple Europe/Paris). Une boîte peut avoir le sien.
+  public_url:
+    name: Adresse publique
+    description: L'adresse à laquelle Claude sur le web joint ce serveur, sans chemin (par exemple https://mail.exemple.ts.net). Nécessaire à la connexion.
+  consent_url:
+    name: Adresse privée de la page
+    description: Facultatif. L'adresse de la page depuis votre réseau privé (Tailscale serve sur le port 8796). Affichée sur la page.
+  identity_trust:
+    name: Adresses de proxy de confiance
+    description: Les adresses de la machine qui fait tourner Tailscale serve. Seules ses requêtes sont crues quand elles disent quel utilisateur Tailscale visite.
+  tailnet_users:
+    name: Utilisateurs Tailscale
+    description: Les identifiants Tailscale autorisés sur la page, un par ligne. Écrire identifiant=personne pour donner la page d'une personne existante (un nom d'utilisateur Home Assistant) ; sans cela l'identifiant est sa propre personne.
+  admins:
+    name: Administrateurs
+    description: Les personnes (noms d'utilisateur Home Assistant) qui voient et peuvent révoquer toutes les connexions.
+  extra_redirects:
+    name: Autres adresses de retour
+    description: Les adresses de retour d'autres assistants autorisés à s'inscrire, en plus de Claude, ChatGPT et Le Chat.
+  imap_host:
+    name: Serveur IMAP par défaut
+    description: Utilisé par une boîte qui n'indique pas le sien. mailbox.org par défaut.
+  imap_port:
+    name: Port IMAP par défaut
+  smtp_host:
+    name: Serveur SMTP par défaut
+  smtp_port:
+    name: Port SMTP par défaut
+  dav_url:
+    name: Serveur agenda et contacts par défaut
+    description: Une adresse CalDAV et CardDAV commençant par https://.
+  accounts:
+    name: Boîtes
+    description: Les boîtes définies ici (chacun peut aussi ajouter les siennes sur la page). person est le nom d'utilisateur Home Assistant qui la possède.

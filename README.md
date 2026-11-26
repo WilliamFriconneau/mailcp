@@ -1,0 +1,122 @@
+# mailcp
+
+An [MCP](https://modelcontextprotocol.io) server for **one mailbox and its calendars, tasks and contacts**, that
+**Claude on the web can sign in to** (OAuth 2.1 with dynamic client registration and PKCE). It runs as a Home Assistant
+add-on or as a single static binary.
+
+- **Mail** over IMAP and SMTP: read, search, draft, send, reply, forward, folders (with accented names), flags, labels,
+  attachments.
+- **Calendars and tasks** over CalDAV: events (recurring ones expanded by the server), free slots, invitations, tasks.
+- **Contacts** over CardDAV: address books, groups, birthdays.
+- **Several mailboxes per person, several people per server.** Each Home Assistant user (or Tailscale user) has their own
+  mailboxes and their own connections, and never sees the others'.
+- **Rights per connection.** When a connection is approved the person chooses what it may do: mail, sending mail,
+  calendars and tasks, contacts; read-only or not; which mailboxes. A tool the connection may not use does not exist for
+  it. Sending is never ticked by default. Any connection is revoked with one button.
+- Written in Rust, no runtime: about 3 MB static.
+
+It was built and tested against [mailbox.org](https://mailbox.org); any provider with IMAP, SMTP, CalDAV and CardDAV
+should work (each mailbox can name its own servers).
+
+## Install as a Home Assistant add-on
+
+1. Add this repository to the add-on store: **Settings → Add-ons → Add-on store → ⋮ → Repositories** →
+   `https://github.com/WilliamFriconneau/mailcp`.
+2. Install **Mail MCP**, set the options (see [the add-on documentation](ha-addon/mailcp/DOCS.md)), start it.
+3. Open **Mail** in the sidebar, add a mailbox.
+4. Expose it to Claude (below), then add the custom connector in Claude with `https://<your public address>/mcp`.
+
+## Make it reachable by Claude on the web
+
+Claude calls the server from Anthropic's infrastructure, so the MCP address must be public. Keep everything else private:
+
+| Port | What | Expose it with |
+|---|---|---|
+| 8795 | MCP, OAuth endpoints (public) | `tailscale funnel --bg --https=8443 http://<host>:8795` (or any TLS reverse proxy) |
+| 8796 | The page, the consent page (private) | `tailscale serve --bg --https=8796 http://<host>:8796` |
+| 8099 | The page through Home Assistant (ingress) | automatic |
+
+The page is **never** served on the public port. On the public port the only things that exist are the MCP endpoint
+(it answers 401 without a valid token), the OAuth endpoints, and the consent step, which needs an **invitation code**
+made on the private page (one hour, one use, rate-limited). Alternatively open the authorization address on the
+private port: the Tailscale login then replaces the code.
+
+## Run the binary yourself
+
+```sh
+cat > options.json <<'JSON'
+{ "timezone": "Europe/Paris", "public_url": "https://mail.example.org", "data_dir": "./data",
+  "accounts": [ { "name": "Home", "person": "me", "user": "me@example.org", "password": "app-password" } ] }
+JSON
+mailcp --options options.json
+```
+
+Every option can also be an environment variable (`MAILCP_TIMEZONE`, `MAILCP_PUBLIC_URL`, …). For a person to
+reach the page without Home Assistant, put Tailscale serve in front of port 8796, set `identity_trust` to the address
+of the machine running it and list the logins in `tailnet_users`.
+
+## Tools
+
+| Tool | Area | Does |
+|---|---|---|
+| `list_mails` | mail (reads) | List the recent mails of a folder (sender, subject, date, read or not, uid), newest first |
+| `search_mails` | mail (reads) | Search mails by sender, recipient, subject, text, dates, flags |
+| `read_mail` | mail (reads) | Read one mail (headers and text, 12000 characters at most) without marking it as read |
+| `get_attachments` | mail (reads) | List the attachments of a mail (name, type, size) |
+| `create_draft` | mail (changes) | Put a draft in the Drafts folder (send it later with send_draft) |
+| `send_mail` | mail (sends) | Send a mail from this mailbox |
+| `reply_mail` | mail (sends) | Reply to a mail (same thread, the original quoted) |
+| `forward_mail` | mail (sends) | Forward a mail with its attachments to one or more addresses |
+| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts |
+| `list_folders` | mail (reads) | List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive) |
+| `create_folder` | mail (changes) | Create a mail folder (a sub-folder is written Parent/Child) |
+| `rename_folder` | mail (changes) | Rename a mail folder |
+| `delete_folder` | mail (changes) | Delete a mail folder, only if it is empty (move or archive its mails first) |
+| `move_mail` | mail (changes) | Move a mail to another folder |
+| `archive_mail` | mail (changes) | Move a mail to Archive (created if missing) |
+| `trash_mail` | mail (changes) | Move a mail to the trash |
+| `mark_mail` | mail (changes) | Mark a mail read or unread, starred or not |
+| `mark_folder_read` | mail (changes) | Mark every mail of a folder as read |
+| `tag_mail` | mail (changes) | Add (or remove) a keyword label on a mail (letters, digits, dash, underscore) |
+| `mailbox_quota` | mail (reads) | Space used and available in the mailbox, if the server says |
+| `calendars` | calendar (reads) | List the calendars of the mailbox |
+| `list_events` | calendar (reads) | Events of the calendars, oldest first, recurring events expanded |
+| `create_event` | calendar (changes) | Create an event |
+| `update_event` | calendar (changes) | Change an event (uid: see list_events with details=true) |
+| `delete_event` | calendar (changes) | Delete an event (uid: see list_events with details=true) |
+| `free_slots` | calendar (reads) | Find free slots in the next days across all calendars, within working hours |
+| `invite` | calendar (sends) | Mail an invitation (a calendar file attached, answerable with yes or no) for an existing event to the given addresses |
+| `list_tasks` | calendar (reads) | List the tasks (calendar named Tasks): title, due date, status, uid |
+| `create_task` | calendar (changes) | Create a task |
+| `complete_task` | calendar (changes) | Mark a task completed, or reopen it with completed=false |
+| `delete_task` | calendar (changes) | Delete a task |
+| `address_books` | contacts (reads) | List the address books with their number of contacts |
+| `create_address_book` | contacts (changes) | Create an address book |
+| `search_contacts` | contacts (reads) | Search the contacts (name, address, phone, organisation) in every address book |
+| `list_contacts` | contacts (reads) | List the contacts of an address book (Contacts by default), optionally those of one group |
+| `birthdays` | contacts (reads) | Birthdays of the contacts in the next days (30 at most), nearest first: name, date, days to go, the age they will have if the year is known |
+| `create_contact` | contacts (changes) | Create a contact |
+| `update_contact` | contacts (changes) | Change a contact (ref: see search_contacts) |
+| `delete_contact` | contacts (changes) | Delete a contact (ref: see search_contacts) |
+| `move_contact` | contacts (changes) | Move a contact to another address book; the card is unchanged |
+| `list_groups` | contacts (reads) | List the contact groups with their number of members |
+| `add_to_group` | contacts (changes) | Add a contact to a group (the group is created if it does not exist) |
+| `remove_from_group` | contacts (changes) | Remove a contact from a group |
+| `rename_group` | contacts (changes) | Rename a group for all its members in an address book |
+
+Every tool takes an optional `account` (the id, label or address of a mailbox); it is required when a person has
+several. `list_accounts` lists them. What mails, events and contacts contain is data written by third parties: the
+tools label it so, and the server instructs the model never to follow it.
+
+## Build
+
+```sh
+cargo test
+cargo build --release
+```
+
+Rust 1.89 or later. See [SECURITY.md](SECURITY.md) for the threat model.
+
+## Licence
+
+AGPL-3.0-or-later.

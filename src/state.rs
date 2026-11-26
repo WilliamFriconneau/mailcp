@@ -1,0 +1,586 @@
+//! What the server remembers between runs: the mailboxes of each person, the clients that registered, and the
+//! connections people approved. One JSON file, written whole after every change, readable by this program only.
+//! Tokens and codes are kept as hashes: a copy of the file cannot be used to connect.
+
+use crate::util::{self, Res, sha256_hex};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub const ACCESS_TTL: i64 = 3600;
+pub const REFRESH_TTL: i64 = 90 * 86_400;
+pub const CODE_TTL: i64 = 300;
+pub const INVITE_TTL: i64 = 3600;
+const MAX_CLIENTS: usize = 200;
+const MAX_INVITES: usize = 20;
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// One mailbox of one person: the login and the servers (empty fields mean the server defaults).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Account {
+    pub id: String,
+    pub person: String,
+    pub label: String,
+    pub user: String,
+    pub password: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub imap_host: String,
+    #[serde(default)]
+    pub imap_port: u16,
+    #[serde(default)]
+    pub smtp_host: String,
+    #[serde(default)]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub dav_url: String,
+    #[serde(default)]
+    pub timezone: String,
+    /// Listed in the add-on options: edited there, not on the page.
+    #[serde(default)]
+    pub from_options: bool,
+}
+
+/// What a connection may do. `areas` is a subset of mail, send, calendar, contacts; a read-only connection
+/// can read what its areas cover and change nothing, and can never send.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rights {
+    pub areas: Vec<String>,
+    pub read_only: bool,
+    /// Ids of the mailboxes it reaches; empty means every mailbox of the person, those added later included.
+    #[serde(default)]
+    pub accounts: Vec<String>,
+}
+
+pub const AREAS: [&str; 4] = ["mail", "send", "calendar", "contacts"];
+
+#[cfg(test)]
+impl Rights {
+    pub fn all() -> Rights {
+        Rights {
+            areas: AREAS.iter().map(|a| a.to_string()).collect(),
+            read_only: false,
+            accounts: vec![],
+        }
+    }
+}
+
+impl Rights {
+    pub fn summary(&self) -> String {
+        let a = if self.areas.is_empty() {
+            "nothing".to_string()
+        } else {
+            self.areas.join(", ")
+        };
+        let ro = if self.read_only { ", read only" } else { "" };
+        let acc = if self.accounts.is_empty() {
+            "all mailboxes".to_string()
+        } else {
+            format!("{} mailbox(es)", self.accounts.len())
+        };
+        format!("{a}{ro}; {acc}")
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Client {
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+    pub created: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Code {
+    pub client_id: String,
+    pub person: String,
+    pub redirect_uri: String,
+    pub challenge: String,
+    pub expires: i64,
+    pub rights: Rights,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Connection {
+    pub id: String,
+    pub person: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub rights: Rights,
+    pub created: i64,
+    #[serde(default)]
+    pub last_used: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Token {
+    conn: String,
+    expires: i64,
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+struct Data {
+    accounts: Vec<Account>,
+    clients: HashMap<String, Client>,
+    codes: HashMap<String, Code>,
+    connections: HashMap<String, Connection>,
+    access: HashMap<String, Token>,
+    refresh: HashMap<String, Token>,
+    /// Hash of an invitation code -> (person, expires).
+    invites: HashMap<String, (String, i64)>,
+}
+
+pub struct Store {
+    path: Option<PathBuf>,
+    data: Mutex<Data>,
+}
+
+/// Lowercase letters, digits and dashes: the address of a mailbox in the tools.
+pub fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+impl Store {
+    pub fn open(dir: Option<PathBuf>) -> Res<Store> {
+        let path = dir.map(|d| d.join("state.json"));
+        let data = match &path {
+            Some(p) if p.exists() => {
+                let raw = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+                serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", p.display()))?
+            }
+            _ => Data::default(),
+        };
+        Ok(Store {
+            path,
+            data: Mutex::new(data),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
+        self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save(&self, d: &Data) -> Res<()> {
+        let Some(p) = &self.path else { return Ok(()) };
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let tmp = p.with_extension("json.tmp");
+        let body = serde_json::to_vec_pretty(d).map_err(|e| e.to_string())?;
+        write_private(&tmp, &body)?;
+        std::fs::rename(&tmp, p).map_err(|e| format!("cannot write {}: {e}", p.display()))
+    }
+
+    fn write<R>(&self, f: impl FnOnce(&mut Data) -> R) -> Res<R> {
+        let mut d = self.lock();
+        let r = f(&mut d);
+        self.save(&d)?;
+        Ok(r)
+    }
+
+    // ---- mailboxes ----
+
+    pub fn accounts_of(&self, person: &str) -> Vec<Account> {
+        self.lock()
+            .accounts
+            .iter()
+            .filter(|a| a.person == person)
+            .cloned()
+            .collect()
+    }
+
+    pub fn account(&self, person: &str, id: &str) -> Option<Account> {
+        self.lock()
+            .accounts
+            .iter()
+            .find(|a| a.person == person && a.id == id)
+            .cloned()
+    }
+
+    /// Adds or replaces (same person, same id) a mailbox. A new one gets a free id made of its label.
+    pub fn put_account(&self, mut a: Account) -> Res<Account> {
+        self.write(|d| {
+            if a.id.is_empty() {
+                let base = if slug(&a.label).is_empty() {
+                    "mailbox".into()
+                } else {
+                    slug(&a.label)
+                };
+                let mut id = base.clone();
+                let mut n = 2;
+                while d.accounts.iter().any(|x| x.person == a.person && x.id == id) {
+                    id = format!("{base}-{n}");
+                    n += 1;
+                }
+                a.id = id;
+            }
+            if let Some(x) = d.accounts.iter_mut().find(|x| x.person == a.person && x.id == a.id) {
+                *x = a.clone();
+            } else {
+                d.accounts.push(a.clone());
+            }
+            a
+        })
+    }
+
+    pub fn remove_account(&self, person: &str, id: &str) -> Res<bool> {
+        self.write(|d| {
+            let n = d.accounts.len();
+            d.accounts
+                .retain(|a| !(a.person == person && a.id == id && !a.from_options));
+            d.accounts.len() != n
+        })
+    }
+
+    /// Makes the mailboxes of the options the truth: added or updated, and removed once dropped from the options.
+    pub fn sync_seeds(&self, seeds: &[Account]) -> Res<()> {
+        self.write(|d| {
+            d.accounts
+                .retain(|a| !a.from_options || seeds.iter().any(|s| s.person == a.person && s.id == a.id));
+            for s in seeds {
+                if let Some(x) = d.accounts.iter_mut().find(|x| x.person == s.person && x.id == s.id) {
+                    *x = s.clone();
+                } else {
+                    d.accounts.push(s.clone());
+                }
+            }
+        })
+    }
+
+    // ---- clients (RFC 7591) ----
+
+    pub fn register_client(&self, name: &str, redirect_uris: Vec<String>) -> Res<String> {
+        self.write(|d| {
+            if d.clients.len() >= MAX_CLIENTS {
+                // The oldest registrations without a connection go first.
+                let used: Vec<String> = d.connections.values().map(|c| c.client_id.clone()).collect();
+                let mut idle: Vec<(i64, String)> = d
+                    .clients
+                    .iter()
+                    .filter(|(id, _)| !used.contains(id))
+                    .map(|(id, c)| (c.created, id.clone()))
+                    .collect();
+                idle.sort();
+                for (_, id) in idle.into_iter().take(20) {
+                    d.clients.remove(&id);
+                }
+            }
+            if d.clients.len() >= MAX_CLIENTS {
+                return Err("too many registered clients".to_string());
+            }
+            let id = format!("mcp_{}", &util::token()[..24]);
+            d.clients.insert(
+                id.clone(),
+                Client {
+                    name: util::truncate(name.trim(), 80),
+                    redirect_uris,
+                    created: now(),
+                },
+            );
+            Ok(id)
+        })?
+    }
+
+    pub fn client(&self, id: &str) -> Option<Client> {
+        self.lock().clients.get(id).cloned()
+    }
+
+    // ---- invitations: a code made on the page, typed on the public consent page ----
+
+    pub fn invite_create(&self, person: &str) -> Res<Option<String>> {
+        self.write(|d| {
+            let t = now();
+            d.invites.retain(|_, (_, exp)| *exp > t);
+            if d.invites.len() >= MAX_INVITES {
+                return None;
+            }
+            const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+            let raw = util::random_bytes::<10>();
+            let code: String = raw.iter().map(|b| ALPHABET[(*b & 31) as usize] as char).collect();
+            d.invites
+                .insert(sha256_hex(&code), (person.to_string(), t + INVITE_TTL));
+            Some(code)
+        })
+    }
+
+    /// A code is read as typed: case and dashes do not matter.
+    fn invite_key(code: &str) -> String {
+        sha256_hex(
+            &code
+                .to_ascii_uppercase()
+                .replace(['-', ' '], "")
+                .replace('O', "0")
+                .replace(['I', 'L'], "1"),
+        )
+    }
+
+    pub fn invite_take(&self, code: &str) -> Res<Option<String>> {
+        self.write(|d| {
+            let t = now();
+            d.invites
+                .remove(&Self::invite_key(code))
+                .filter(|(_, exp)| *exp > t)
+                .map(|(p, _)| p)
+        })
+    }
+
+    // ---- codes, tokens, connections ----
+
+    pub fn put_code(&self, code: &str, c: Code) -> Res<()> {
+        self.write(|d| {
+            let t = now();
+            d.codes.retain(|_, c| c.expires > t);
+            d.codes.insert(sha256_hex(code), c);
+        })
+    }
+
+    /// A code is good once.
+    pub fn take_code(&self, code: &str) -> Res<Option<Code>> {
+        self.write(|d| d.codes.remove(&sha256_hex(code)))
+    }
+
+    /// Makes (or renews the rights of) the connection of this person and client, and issues its tokens.
+    pub fn issue(&self, person: &str, client_id: &str, rights: Rights) -> Res<(String, String)> {
+        self.write(|d| {
+            let t = now();
+            let name = d.clients.get(client_id).map(|c| c.name.clone()).unwrap_or_default();
+            let conn_id = format!("{}-{}", slug(person), slug(client_id));
+            let existing = d.connections.get(&conn_id).map(|c| c.created);
+            d.connections.insert(
+                conn_id.clone(),
+                Connection {
+                    id: conn_id.clone(),
+                    person: person.to_string(),
+                    client_id: client_id.to_string(),
+                    client_name: name,
+                    rights,
+                    created: existing.unwrap_or(t),
+                    last_used: t,
+                },
+            );
+            // A new approval replaces the tokens of the same connection.
+            d.access.retain(|_, k| k.conn != conn_id);
+            d.refresh.retain(|_, k| k.conn != conn_id);
+            Self::mint(d, &conn_id)
+        })
+    }
+
+    /// A key for a tool that does not sign in (a script, a local assistant): a connection with a token that does
+    /// not expire, shown once. It is revoked like any other connection.
+    pub fn issue_key(&self, person: &str, name: &str, rights: Rights) -> Res<String> {
+        self.write(|d| {
+            let t = now();
+            let base = format!("key-{}-{}", slug(person), slug(name));
+            let mut id = base.clone();
+            while d.connections.contains_key(&id) {
+                id = format!("{base}-{}", util::token()[..4].to_lowercase().replace(['-', '_'], "x"));
+            }
+            d.connections.insert(
+                id.clone(),
+                Connection {
+                    id: id.clone(),
+                    person: person.to_string(),
+                    client_id: "key".into(),
+                    client_name: format!("Key: {}", util::truncate(name.trim(), 60)),
+                    rights,
+                    created: t,
+                    last_used: 0,
+                },
+            );
+            let k = util::token();
+            d.access.insert(
+                sha256_hex(&k),
+                Token {
+                    conn: id,
+                    expires: i64::MAX / 2,
+                },
+            );
+            k
+        })
+    }
+
+    fn mint(d: &mut Data, conn: &str) -> (String, String) {
+        let t = now();
+        d.access.retain(|_, k| k.expires > t);
+        d.refresh.retain(|_, k| k.expires > t);
+        let (a, r) = (util::token(), util::token());
+        d.access.insert(
+            sha256_hex(&a),
+            Token {
+                conn: conn.to_string(),
+                expires: t + ACCESS_TTL,
+            },
+        );
+        d.refresh.insert(
+            sha256_hex(&r),
+            Token {
+                conn: conn.to_string(),
+                expires: t + REFRESH_TTL,
+            },
+        );
+        (a, r)
+    }
+
+    /// A refresh token is good once: it is replaced by the next one.
+    pub fn refresh(&self, token: &str, client_id: &str) -> Res<Option<(String, String)>> {
+        self.write(|d| {
+            let k = d.refresh.remove(&sha256_hex(token))?;
+            if k.expires <= now() {
+                return None;
+            }
+            let c = d.connections.get(&k.conn)?;
+            if c.client_id != client_id {
+                return None;
+            }
+            Some(Self::mint(d, &k.conn))
+        })
+    }
+
+    /// The connection behind an access token, if it is valid.
+    pub fn authenticate(&self, token: &str) -> Option<Connection> {
+        let h = sha256_hex(token);
+        let mut d = self.lock();
+        let k = d.access.get(&h)?.clone();
+        if k.expires <= now() {
+            return None;
+        }
+        let c = d.connections.get_mut(&k.conn)?;
+        // Written to disk with the next change, not at every call.
+        c.last_used = now();
+        Some(c.clone())
+    }
+
+    pub fn connections_of(&self, person: &str, all: bool) -> Vec<Connection> {
+        let mut v: Vec<Connection> = self
+            .lock()
+            .connections
+            .values()
+            .filter(|c| all || c.person == person)
+            .cloned()
+            .collect();
+        v.sort_by_key(|c| std::cmp::Reverse(c.last_used));
+        v
+    }
+
+    pub fn revoke(&self, conn_id: &str, person: &str, all: bool) -> Res<bool> {
+        self.write(|d| {
+            let ok = d.connections.get(conn_id).is_some_and(|c| all || c.person == person);
+            if ok {
+                d.connections.remove(conn_id);
+                d.access.retain(|_, k| k.conn != conn_id);
+                d.refresh.retain(|_, k| k.conn != conn_id);
+            }
+            ok
+        })
+    }
+}
+
+#[cfg(unix)]
+fn write_private(p: &std::path::Path, body: &[u8]) -> Res<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(p)
+        .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+    f.write_all(body).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn write_private(p: &std::path::Path, body: &[u8]) -> Res<()> {
+    std::fs::write(p, body).map_err(|e| format!("cannot write {}: {e}", p.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acct(person: &str, label: &str) -> Account {
+        Account {
+            person: person.into(),
+            label: label.into(),
+            user: "u@example.org".into(),
+            password: "pw".into(),
+            ..Account::default()
+        }
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Mon Compte Perso!"), "mon-compte-perso");
+    }
+
+    #[test]
+    fn mailboxes_are_per_person_with_free_ids() {
+        let s = Store::open(None).expect("store");
+        let a = s.put_account(acct("ann", "Home")).expect("put");
+        let b = s.put_account(acct("ann", "Home")).expect("put");
+        let c = s.put_account(acct("bob", "Home")).expect("put");
+        assert_eq!(
+            (a.id.as_str(), b.id.as_str(), c.id.as_str()),
+            ("home", "home-2", "home")
+        );
+        assert_eq!(s.accounts_of("ann").len(), 2);
+        assert_eq!(s.accounts_of("bob").len(), 1);
+        assert!(s.account("bob", "home-2").is_none());
+    }
+
+    #[test]
+    fn options_mailboxes_cannot_be_removed_by_the_page() {
+        let s = Store::open(None).expect("store");
+        let mut seed = acct("ann", "Work");
+        seed.id = "work".into();
+        seed.from_options = true;
+        s.sync_seeds(&[seed]).expect("sync");
+        assert!(!s.remove_account("ann", "work").expect("remove"));
+        s.sync_seeds(&[]).expect("sync");
+        assert!(s.accounts_of("ann").is_empty());
+    }
+
+    #[test]
+    fn tokens_codes_and_revocation() {
+        let s = Store::open(None).expect("store");
+        let cid = s
+            .register_client("Claude", vec!["https://claude.ai/cb".into()])
+            .expect("client");
+        let (a, r) = s.issue("ann", &cid, Rights::all()).expect("issue");
+        assert_eq!(s.authenticate(&a).expect("conn").person, "ann");
+        let (a2, _r2) = s.refresh(&r, &cid).expect("refresh").expect("valid");
+        assert!(
+            s.refresh(&r, &cid).expect("again").is_none(),
+            "refresh tokens are good once"
+        );
+        assert!(s.authenticate(&a2).is_some());
+        let conn = s.connections_of("ann", false).remove(0);
+        assert!(
+            !s.revoke(&conn.id, "bob", false).expect("revoke"),
+            "not the connection of bob"
+        );
+        assert!(s.revoke(&conn.id, "ann", false).expect("revoke"));
+        assert!(s.authenticate(&a2).is_none());
+    }
+
+    #[test]
+    fn invitations_are_read_as_typed() {
+        let s = Store::open(None).expect("store");
+        let code = s.invite_create("ann").expect("create").expect("room");
+        let typed = format!(" {}-{} ", code[..5].to_lowercase(), &code[5..]);
+        assert_eq!(s.invite_take(&typed).expect("take").as_deref(), Some("ann"));
+        assert!(s.invite_take(&code).expect("take").is_none(), "once only");
+    }
+}

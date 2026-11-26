@@ -1,0 +1,187 @@
+//! Settings: a JSON file (the Home Assistant add-on options, `/data/options.json`) overridden by `MAILCP_*`
+//! environment variables. Nothing about a person is built in: mailboxes are added by each person on the
+//! web page, or listed in the `accounts` option. The defaults below are those of a provider, and each
+//! mailbox can override every one of them.
+
+use crate::util::Res;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub defaults: ServerDefaults,
+    pub timezone: chrono_tz::Tz,
+    /// Public address of the MCP listener (what clients see), for the OAuth metadata.
+    pub public_url: String,
+    /// Address of the consent and admin page, reachable only from the private network. Empty: the consent
+    /// page is the public one and asks for an invitation code.
+    pub consent_url: String,
+    pub listen: String,
+    pub consent_listen: String,
+    pub ingress_listen: String,
+    /// The address of the Home Assistant proxy, the only one whose `X-Remote-User-*` headers are believed.
+    pub ingress_trust: String,
+    /// The addresses allowed to tell who is behind the consent page (the machine running Tailscale serve).
+    pub identity_trust: Vec<String>,
+    /// Tailscale login (lowercase) -> person. A login without `=person` is its own person.
+    pub tailnet_users: HashMap<String, String>,
+    /// People (lowercase) who see every mailbox and connection, for support. Empty: nobody.
+    pub admins: Vec<String>,
+    pub data_dir: PathBuf,
+    pub extra_redirects: Vec<String>,
+    pub max_attachment: usize,
+    /// Mailboxes listed in the options: the page shows them read-only.
+    pub seeds: Vec<Seed>,
+}
+
+/// Where a mailbox lives unless it says otherwise.
+#[derive(Clone, Debug)]
+pub struct ServerDefaults {
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub dav_url: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Seed {
+    pub person: String,
+    pub label: String,
+    pub user: String,
+    pub password: String,
+    pub display_name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub dav_url: String,
+    pub timezone: String,
+}
+
+fn text(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+}
+
+fn num(v: &Value, key: &str) -> Option<u16> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
+fn list(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Config {
+    /// `path` is the options file, if there is one.
+    pub fn load(path: Option<&str>) -> Res<Config> {
+        let file: Value = match path {
+            Some(p) if std::path::Path::new(p).exists() => {
+                let raw = std::fs::read_to_string(p).map_err(|e| format!("cannot read {p}: {e}"))?;
+                serde_json::from_str(&raw).map_err(|e| format!("invalid JSON in {p}: {e}"))?
+            }
+            _ => Value::Null,
+        };
+        let env = |key: &str| -> Option<String> {
+            std::env::var(format!("MAILCP_{}", key.to_ascii_uppercase()))
+                .ok()
+                .filter(|s| !s.is_empty())
+        };
+        let get = |key: &str| env(key).or_else(|| text(&file, key));
+        let get_list = |key: &str| -> Vec<String> {
+            match env(key) {
+                Some(s) => s.split(',').map(|x| x.trim().to_string()).collect(),
+                None => list(&file, key),
+            }
+        };
+        let tz = get("timezone").unwrap_or_else(|| "UTC".into());
+        let timezone: chrono_tz::Tz = tz
+            .parse()
+            .map_err(|_| format!("unknown time zone `{tz}` (use a name like Europe/Paris)"))?;
+        let defaults = ServerDefaults {
+            imap_host: get("imap_host").unwrap_or_else(|| "imap.mailbox.org".into()),
+            imap_port: env("imap_port")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| num(&file, "imap_port"))
+                .unwrap_or(993),
+            smtp_host: get("smtp_host").unwrap_or_else(|| "smtp.mailbox.org".into()),
+            smtp_port: env("smtp_port")
+                .and_then(|s| s.parse().ok())
+                .or_else(|| num(&file, "smtp_port"))
+                .unwrap_or(465),
+            dav_url: get("dav_url")
+                .unwrap_or_else(|| "https://dav.mailbox.org".into())
+                .trim_end_matches('/')
+                .to_string(),
+        };
+        let seeds = file
+            .get("accounts")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| {
+                        let user = text(s, "user")?;
+                        let password = text(s, "password")?;
+                        let person = text(s, "person")?.to_lowercase();
+                        Some(Seed {
+                            label: text(s, "name").unwrap_or_else(|| user.clone()),
+                            person,
+                            user,
+                            password,
+                            display_name: text(s, "display_name").unwrap_or_default(),
+                            imap_host: text(s, "imap_host").unwrap_or_default(),
+                            imap_port: num(s, "imap_port").unwrap_or(0),
+                            smtp_host: text(s, "smtp_host").unwrap_or_default(),
+                            smtp_port: num(s, "smtp_port").unwrap_or(0),
+                            dav_url: text(s, "dav_url").unwrap_or_default(),
+                            timezone: text(s, "timezone").unwrap_or_default(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tailnet_users = get_list("tailnet_users")
+            .into_iter()
+            .map(|e| match e.split_once('=') {
+                Some((l, p)) => (l.trim().to_lowercase(), p.trim().to_lowercase()),
+                None => (e.trim().to_lowercase(), e.trim().to_lowercase()),
+            })
+            .collect();
+        Ok(Config {
+            defaults,
+            timezone,
+            public_url: get("public_url").unwrap_or_default().trim_end_matches('/').to_string(),
+            consent_url: get("consent_url").unwrap_or_default().trim_end_matches('/').to_string(),
+            listen: get("listen").unwrap_or_else(|| "0.0.0.0:8795".into()),
+            consent_listen: get("consent_listen").unwrap_or_else(|| "0.0.0.0:8796".into()),
+            ingress_listen: get("ingress_listen").unwrap_or_else(|| "0.0.0.0:8099".into()),
+            ingress_trust: get("ingress_trust").unwrap_or_else(|| "172.30.32.2".into()),
+            identity_trust: get_list("identity_trust"),
+            tailnet_users,
+            admins: get_list("admins").into_iter().map(|a| a.to_lowercase()).collect(),
+            data_dir: PathBuf::from(get("data_dir").unwrap_or_else(|| "/data".into())),
+            extra_redirects: get_list("extra_redirects"),
+            max_attachment: 5_000_000,
+            seeds,
+        })
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.data_dir.join("backups")
+    }
+}

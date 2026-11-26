@@ -1,0 +1,337 @@
+//! Small helpers shared by every module: random tokens, hashing, text cleaning, iCalendar and vCard line handling.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use rand::RngCore;
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
+
+/// Result type of everything a tool does: the error text is shown to the assistant.
+pub type Res<T> = Result<T, String>;
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    rand::rng().fill_bytes(&mut b);
+    b
+}
+
+/// An unguessable URL-safe token of 256 bits.
+pub fn token() -> String {
+    URL_SAFE_NO_PAD.encode(random_bytes::<32>())
+}
+
+pub fn sha256_hex(s: &str) -> String {
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+pub fn uuid4() -> String {
+    let mut b = random_bytes::<16>();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| {
+        // The patterns are constants of this file, checked by the tests.
+        Regex::new(pattern).unwrap_or_else(|e| panic!("bad pattern {pattern}: {e}"))
+    })
+}
+
+pub fn unescape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        if let Some(j) = rest.find(';').filter(|j| *j <= 10) {
+            let name = &rest[1..j];
+            let rep = match name {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => name
+                    .strip_prefix('#')
+                    .and_then(|n| {
+                        n.strip_prefix(['x', 'X'])
+                            .map_or_else(|| n.parse::<u32>().ok(), |h| u32::from_str_radix(h, 16).ok())
+                    })
+                    .and_then(char::from_u32),
+            };
+            if let Some(c) = rep {
+                out.push(c);
+                rest = &rest[j + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Text that came from outside (a mail, a calendar, a contact), made harmless before a model reads it:
+/// HTML removed (block tags keep their line breaks), entities decoded, control and bidirectional characters
+/// dropped, length bounded.
+pub fn clean_text(t: &str, max: usize) -> String {
+    static BLOCK: OnceLock<Regex> = OnceLock::new();
+    static SCRIPT: OnceLock<Regex> = OnceLock::new();
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    static CTRL: OnceLock<Regex> = OnceLock::new();
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    let t = t.replace("<!--", "‹!--").replace("-->", "--›");
+    let t = re(&BLOCK, r"(?i)<\s*(br|/p|/div|/li|/h[1-6])\b[^>]*>").replace_all(&t, "\n");
+    let t = re(&SCRIPT, r"(?is)<(script|style)\b.*?</(script|style)\s*>").replace_all(&t, "");
+    let t = re(&TAG, r"<[^>]*>").replace_all(&t, "");
+    let t = unescape_html(&t).replace("\r\n", "\n").replace('\r', "\n");
+    let t = re(
+        &CTRL,
+        "[\u{0}-\u{8}\u{b}-\u{1f}\u{7f}-\u{9f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}\u{feff}]",
+    )
+    .replace_all(&t, "");
+    let t = re(&BLANKS, r"\n{3,}").replace_all(&t, "\n\n");
+    let t = t.trim();
+    truncate(t, max)
+}
+
+/// The text of a mail body: control and bidirectional characters dropped, blank runs collapsed, length bounded.
+/// Angle brackets are kept (a plain text mail writes its links as `<https://…>`).
+pub fn plain_text(t: &str, max: usize) -> String {
+    static CTRL: OnceLock<Regex> = OnceLock::new();
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    let t = t.replace("\r\n", "\n").replace('\r', "\n");
+    let t = re(
+        &CTRL,
+        "[\u{0}-\u{8}\u{b}-\u{1f}\u{7f}-\u{9f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2066}-\u{2069}\u{feff}]",
+    )
+    .replace_all(&t, "");
+    let t = re(&BLANKS, r"\n{3,}").replace_all(&t, "\n\n");
+    truncate(t.trim(), max)
+}
+
+/// At most `max` characters, then " (truncated)".
+pub fn truncate(t: &str, max: usize) -> String {
+    if t.chars().count() > max {
+        let cut: String = t.chars().take(max).collect();
+        format!("{cut} (truncated)")
+    } else {
+        t.to_string()
+    }
+}
+
+// ---- iCalendar and vCard lines (RFC 5545 and 6350) ----
+
+/// Joins the folded lines of a calendar or card object and normalises line ends to "\n".
+pub fn unfold(s: &str) -> String {
+    static FOLD: OnceLock<Regex> = OnceLock::new();
+    re(&FOLD, r"\r?\n[ \t]").replace_all(s, "").replace("\r\n", "\n")
+}
+
+/// Folds a content line at 75 bytes, never inside a UTF-8 sequence.
+pub fn fold(line: &str) -> String {
+    let mut b = line.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut first = true;
+    loop {
+        let limit = if first { 75 } else { 74 };
+        if b.len() <= limit {
+            out.push(String::from_utf8_lossy(b).into_owned());
+            break;
+        }
+        let mut cut = limit;
+        while cut > 0 && (b[cut] & 0xC0) == 0x80 {
+            cut -= 1;
+        }
+        out.push(String::from_utf8_lossy(&b[..cut]).into_owned());
+        b = &b[cut..];
+        first = false;
+    }
+    out.join("\r\n ")
+}
+
+pub fn fold_all(lines: &[String]) -> String {
+    let mut s = lines.iter().map(|l| fold(l)).collect::<Vec<_>>().join("\r\n");
+    s.push_str("\r\n");
+    s
+}
+
+/// Escapes a text value for a content line.
+pub fn escape_text(t: &str) -> String {
+    t.replace('\\', "\\\\")
+        .replace("\r\n", "\\n")
+        .replace('\n', "\\n")
+        .replace(',', "\\,")
+        .replace(';', "\\;")
+}
+
+/// The reverse: `\n`, `\,`, `\;` and `\\` become the characters they code.
+pub fn unescape_text(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut it = v.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n' | 'N') => out.push('\n'),
+                Some(o) => out.push(o),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The property name of a content line, upper-cased, without parameters or group prefix.
+pub fn prop_name(line: &str) -> String {
+    let head = line.split([';', ':']).next().unwrap_or("");
+    let head = head.rsplit('.').next().unwrap_or(head);
+    head.to_ascii_uppercase()
+}
+
+/// Values of every line of a property in an unfolded object (parameters are dropped, text unescaped).
+pub fn fields(obj: &str, name: &str) -> Vec<String> {
+    obj.split('\n')
+        .filter(|l| prop_name(l) == name)
+        .filter_map(|l| l.split_once(':').map(|(_, v)| unescape_text(v.trim_end_matches('\r'))))
+        .collect()
+}
+
+/// The raw value (no unescaping) and the parameters part of the first line of a property.
+pub fn field_raw(obj: &str, name: &str) -> Option<(String, String)> {
+    obj.split('\n').find(|l| prop_name(l) == name).and_then(|l| {
+        l.split_once(':').map(|(k, v)| {
+            (
+                k.split_once(';').map(|(_, p)| p).unwrap_or("").to_string(),
+                v.trim_end_matches('\r').to_string(),
+            )
+        })
+    })
+}
+
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Decodes `application/x-www-form-urlencoded` data or a query string.
+pub fn form(s: &str) -> std::collections::HashMap<String, String> {
+    s.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (percent_decode(k), percent_decode(v))
+        })
+        .collect()
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                let h = std::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok());
+                if let Some(v) = h {
+                    out.push(v);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn html_escape(s: &str) -> String {
+    xml_escape(s).replace('\'', "&#39;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_html_and_controls() {
+        let t = clean_text("<p>Hello&nbsp;<b>you</b></p><script>x()</script>\u{202e}ok", 100);
+        assert_eq!(t, "Hello you\nok");
+    }
+
+    #[test]
+    fn truncates() {
+        assert_eq!(truncate("abcdef", 3), "abc (truncated)");
+    }
+
+    #[test]
+    fn folds_and_unfolds() {
+        let long = format!("NOTE:{}", "é".repeat(80));
+        let folded = fold(&long);
+        assert!(folded.split("\r\n").all(|l| l.len() <= 75));
+        assert_eq!(unfold(&folded), long);
+    }
+
+    #[test]
+    fn escapes_round_trip() {
+        let t = "a,b;c\\d\ne";
+        assert_eq!(unescape_text(&escape_text(t)), t);
+    }
+
+    #[test]
+    fn reads_fields() {
+        let o = "BEGIN:VCARD\nitem1.EMAIL;TYPE=INTERNET:a@x.org\nFN:Ada\\, L\nEND:VCARD";
+        assert_eq!(fields(o, "EMAIL"), vec!["a@x.org"]);
+        assert_eq!(fields(o, "FN"), vec!["Ada, L"]);
+    }
+
+    #[test]
+    fn decodes_forms() {
+        let f = form("a=b%20c&d=e+f&g=%C3%A9");
+        assert_eq!(f["a"], "b c");
+        assert_eq!(f["d"], "e f");
+        assert_eq!(f["g"], "é");
+    }
+
+    #[test]
+    fn uuid_shape() {
+        let u = uuid4();
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "4");
+    }
+}

@@ -1,0 +1,63 @@
+name: Mail MCP
+version: "20261126.0.1"
+slug: mailcp
+description: Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for Claude on the web
+url: https://github.com/WilliamFriconneau/mailcp
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: services
+boot: auto
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:email-fast
+panel_title: Mail
+# Every Home Assistant user may open the page; each sees their own mailboxes and connections.
+panel_admin: false
+ports:
+  8795/tcp: 8795
+  8796/tcp: 8796
+ports_description:
+  8795/tcp: MCP and OAuth (put Tailscale Funnel or a TLS proxy in front; tokens travel in clear on this port)
+  8796/tcp: The page for the private network (Tailscale serve); it answers only the address set in identity_trust
+# The state is copied while the add-on is stopped: a consistent backup.
+backup: cold
+options:
+  timezone: UTC
+  public_url: ""
+  consent_url: ""
+  identity_trust: []
+  tailnet_users: []
+  admins: []
+  extra_redirects: []
+  accounts: []
+schema:
+  timezone: str
+  public_url: str?
+  consent_url: str?
+  identity_trust:
+    - str
+  tailnet_users:
+    - str
+  admins:
+    - str
+  extra_redirects:
+    - str
+  imap_host: str?
+  imap_port: port?
+  smtp_host: str?
+  smtp_port: port?
+  dav_url: str?
+  accounts:
+    - name: str
+      person: str
+      user: str
+      password: password
+      display_name: str?
+      imap_host: str?
+      imap_port: port?
+      smtp_host: str?
+      smtp_port: port?
+      dav_url: str?
+      timezone: str?

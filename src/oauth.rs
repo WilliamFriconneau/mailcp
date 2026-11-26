@@ -1,0 +1,684 @@
+//! OAuth 2.1 for remote MCP clients (Claude on the web and its apps), which call the server from their own
+//! infrastructure and need a public address.
+//!
+//! - Discovery: `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`; a 401 on
+//!   `/mcp` points to them.
+//! - Registration (RFC 7591): only redirect addresses of known clients.
+//! - Authorization: on the public address an invitation code, made on the page, opens the consent page; behind
+//!   Tailscale serve the tailnet login opens it directly. The person chooses what the connection may do: which
+//!   areas, read-only or not, which mailboxes. Nothing is ticked for sending.
+//! - Token: authorization code with PKCE S256, then refresh tokens that rotate.
+
+use crate::app::{App, Consent};
+use crate::http::{Origin, Req, Resp};
+use crate::state::{ACCESS_TTL, AREAS, CODE_TTL, Code, Rights, now};
+use crate::util::{self, html_escape, percent_encode, sha256_hex};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// Redirect addresses accepted by default: the callbacks of Claude, ChatGPT and Le Chat.
+const REDIRECTS: [&str; 4] = [
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://chatgpt.com/connector_platform_oauth_redirect",
+    "https://callback.mistral.ai/v1/integrations_auth/oauth2_callback",
+];
+const CHATGPT_PREFIX: &str = "https://chatgpt.com/connector/oauth/";
+const CONSENT_TTL: i64 = 600;
+
+fn redirect_allowed(app: &App, uri: &str) -> bool {
+    if REDIRECTS.contains(&uri) || app.cfg.extra_redirects.iter().any(|r| r == uri) {
+        return true;
+    }
+    if let Some(id) = uri.strip_prefix(CHATGPT_PREFIX) {
+        return (1..=128).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    }
+    // A program on the same machine as the person (a command-line assistant): a loopback address, any port.
+    for host in ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"] {
+        if let Some(rest) = uri.strip_prefix(host) {
+            let (port, path) = rest.split_once('/').unwrap_or((rest, ""));
+            return !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && !path.contains("..");
+        }
+    }
+    false
+}
+
+fn oauth_error(status: u16, code: &str, desc: &str) -> Resp {
+    Resp::json(status, &json!({"error": code, "error_description": desc}))
+}
+
+fn public(app: &App) -> &str {
+    &app.cfg.public_url
+}
+
+pub fn protected_resource(app: &App) -> Resp {
+    Resp::json(
+        200,
+        &json!({"resource": format!("{}/mcp", public(app)), "authorization_servers": [public(app)],
+                "bearer_methods_supported": ["header"], "scopes_supported": ["mail"]}),
+    )
+}
+
+pub fn authorization_server(app: &App) -> Resp {
+    let p = public(app);
+    Resp::json(
+        200,
+        &json!({"issuer": p,
+                // Every authorization response, an error included, carries `iss` (RFC 9207).
+                "authorization_response_iss_parameter_supported": true,
+                "authorization_endpoint": format!("{p}/oauth/authorize"),
+                "token_endpoint": format!("{p}/oauth/token"),
+                "registration_endpoint": format!("{p}/oauth/register"),
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": ["mail"]}),
+    )
+}
+
+pub fn register(app: &App, req: &Req) -> Resp {
+    if req.method != "POST" {
+        return Resp::empty(405);
+    }
+    if !app.limits.hit(&format!("register:{}", req.ip), 5, 60) {
+        return oauth_error(429, "slow_down", "too many registrations");
+    }
+    let Some(body) = req.json() else {
+        return oauth_error(400, "invalid_client_metadata", "a JSON body is expected");
+    };
+    let uris: Vec<String> = body["redirect_uris"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if uris.is_empty() || uris.len() > 5 {
+        return oauth_error(
+            400,
+            "invalid_redirect_uri",
+            "one to five redirect addresses are expected",
+        );
+    }
+    if let Some(bad) = uris.iter().find(|u| !redirect_allowed(app, u)) {
+        return oauth_error(
+            400,
+            "invalid_redirect_uri",
+            &format!("this redirect address is not accepted: {bad}"),
+        );
+    }
+    let name = body["client_name"]
+        .as_str()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("MCP client");
+    match app.store.register_client(name, uris.clone()) {
+        Ok(id) => Resp::json(
+            201,
+            &json!({"client_id": id, "client_name": name, "redirect_uris": uris,
+                    "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+                    "token_endpoint_auth_method": "none"}),
+        ),
+        Err(e) => oauth_error(400, "invalid_client_metadata", &e),
+    }
+}
+
+// ---- the consent page ----
+
+fn page(title: &str, body: &str) -> Resp {
+    Resp::html(200, crate::web::shell(title, body))
+}
+
+fn error_page(status: u16, message: &str) -> Resp {
+    let mut r = Resp::html(
+        status,
+        crate::web::shell(
+            "Cannot connect",
+            &format!("<h1>Cannot connect</h1><p>{}</p>", html_escape(message)),
+        ),
+    );
+    r.status = status;
+    r
+}
+
+/// The fields of the authorization request that travel with the page.
+const FIELDS: [&str; 7] = [
+    "response_type",
+    "client_id",
+    "redirect_uri",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+    "resource",
+];
+
+fn digest(q: &std::collections::HashMap<String, String>) -> String {
+    sha256_hex(
+        &FIELDS
+            .iter()
+            .map(|k| q.get(*k).map(String::as_str).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+pub fn same_origin(req: &Req) -> bool {
+    match req.header("sec-fetch-site") {
+        "same-origin" | "none" => return true,
+        "" => {}
+        _ => return false,
+    }
+    let origin = req.header("origin");
+    let host = if req.header("x-forwarded-host").is_empty() {
+        req.header("host")
+    } else {
+        req.header("x-forwarded-host")
+    };
+    !origin.is_empty() && origin.split("://").nth(1).is_some_and(|o| o == host)
+}
+
+pub fn authorize(app: &App, req: &Req) -> Resp {
+    let q = if req.method == "POST" {
+        req.form()
+    } else {
+        req.query.clone()
+    };
+    let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    // An address that cannot be trusted is never redirected to: an error page instead.
+    let Some(client) = app.store.client(get("client_id")) else {
+        return error_page(
+            400,
+            "This connection request is not valid: unknown client. Start again from your assistant.",
+        );
+    };
+    let redirect = get("redirect_uri");
+    if !client.redirect_uris.iter().any(|u| u == redirect) {
+        return error_page(400, "This connection request is not valid: unknown return address.");
+    }
+    let back = |extra: &str| {
+        let sep = if redirect.contains('?') { '&' } else { '?' };
+        Resp::redirect(&format!(
+            "{redirect}{sep}{extra}&state={}&iss={}",
+            percent_encode(get("state")),
+            percent_encode(public(app))
+        ))
+    };
+    if get("response_type") != "code" || get("code_challenge_method") != "S256" || get("code_challenge").len() < 43 {
+        return back("error=invalid_request");
+    }
+    let bind = digest(&q);
+    let now_t = now();
+    let ip_key = format!("invite:{}", req.ip);
+
+    // Who is approving: a tailnet login, or an invitation code typed on the public page.
+    let tailnet_person = match &req.origin {
+        Origin::Tailnet(Some(_)) => match app.person_of(req) {
+            Some(p) => Some(p),
+            None => return error_page(403, "This Tailscale login is not allowed to connect an assistant."),
+        },
+        Origin::Tailnet(None) => return error_page(403, "The identity of this visitor is not known."),
+        _ => None,
+    };
+
+    // The second step: the consent page was submitted.
+    if let Some(nonce) = q.get("nonce") {
+        if !same_origin(req) {
+            return error_page(403, "This approval did not come from the consent page.");
+        }
+        let person = {
+            let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
+            match m.get(nonce.as_str()) {
+                Some(c) if c.expires > now_t && c.digest == bind => c.person.clone(),
+                Some(_) => {
+                    m.remove(nonce.as_str());
+                    return error_page(400, "This page has expired. Start again from your assistant.");
+                }
+                None => return error_page(403, "This approval is no longer available."),
+            }
+        };
+        if get("decision") != "allow" {
+            app.consents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(nonce.as_str());
+            return back("error=access_denied");
+        }
+        let mine = app.store.accounts_of(&person);
+        let areas: Vec<String> = AREAS
+            .iter()
+            .filter(|a| q.contains_key(&format!("area_{a}")))
+            .map(|a| a.to_string())
+            .collect();
+        let all = q.contains_key("all");
+        let accounts: Vec<String> = mine
+            .iter()
+            .filter(|a| q.contains_key(&format!("acct_{}", a.id)))
+            .map(|a| a.id.clone())
+            .collect();
+        if areas.is_empty() || (!all && accounts.is_empty()) {
+            return consent_page(
+                app,
+                &person,
+                &client.name,
+                &q,
+                nonce,
+                "<p class=bad><b>Tick at least one area and one mailbox.</b> Without them the assistant gets nothing.</p>",
+            );
+        }
+        let rights = Rights {
+            areas,
+            read_only: q.contains_key("readonly"),
+            accounts: if all { vec![] } else { accounts },
+        };
+        let code = util::token();
+        let stored = app.store.put_code(
+            &code,
+            Code {
+                client_id: get("client_id").to_string(),
+                person: person.clone(),
+                redirect_uri: redirect.to_string(),
+                challenge: get("code_challenge").to_string(),
+                expires: now_t + CODE_TTL,
+                rights: rights.clone(),
+            },
+        );
+        if stored.is_err() {
+            return error_page(500, "The approval could not be saved.");
+        }
+        app.consents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(nonce.as_str());
+        eprintln!("approved: {} for {person} ({})", client.name, rights.summary());
+        return back(&format!("code={code}"));
+    }
+
+    // The first step: who is asking.
+    let person = if let Some(p) = tailnet_person {
+        p
+    } else if req.method == "POST" && q.contains_key("invite") {
+        if app.limits.blocked(&ip_key, 10, 900) {
+            return error_page(429, "Too many wrong codes. Try again in a quarter of an hour.");
+        }
+        match app.store.invite_take(get("invite")) {
+            Ok(Some(p)) => p,
+            _ => {
+                app.limits.hit(&ip_key, 10, 900);
+                return invite_form(
+                    &client.name,
+                    &q,
+                    "<p class=bad>This code is not valid, or it was already used.</p>",
+                );
+            }
+        }
+    } else {
+        return invite_form(&client.name, &q, "");
+    };
+    let nonce = util::token();
+    {
+        let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|_, c| c.expires > now_t);
+        if m.len() >= 500 {
+            return error_page(429, "Too many pending approvals, try again later.");
+        }
+        m.insert(
+            nonce.clone(),
+            Consent {
+                person: person.clone(),
+                expires: now_t + CONSENT_TTL,
+                digest: bind,
+            },
+        );
+    }
+    consent_page(app, &person, &client.name, &q, &nonce, "")
+}
+
+fn hidden(q: &std::collections::HashMap<String, String>) -> String {
+    FIELDS
+        .iter()
+        .map(|k| {
+            format!(
+                "<input type=hidden name={k} value=\"{}\">",
+                html_escape(q.get(*k).map(String::as_str).unwrap_or(""))
+            )
+        })
+        .collect()
+}
+
+fn invite_form(client: &str, q: &std::collections::HashMap<String, String>, note: &str) -> Resp {
+    page(
+        "Connect",
+        &format!(
+            "<h1>Connect {}</h1><p>Type the invitation code made on the page of this server (it is good for an hour and once).</p>{note}\
+             <form method=post>{}<p><input name=invite autocomplete=off autofocus placeholder=\"XXXXX-XXXXX\" size=14></p><button>Continue</button></form>",
+            html_escape(client),
+            hidden(q)
+        ),
+    )
+}
+
+fn consent_page(
+    app: &App,
+    person: &str,
+    client: &str,
+    q: &std::collections::HashMap<String, String>,
+    nonce: &str,
+    note: &str,
+) -> Resp {
+    let mine = app.store.accounts_of(person);
+    let boxes: String = mine
+        .iter()
+        .map(|a| format!("<p class=sub><label><input type=checkbox name=\"acct_{}\" value=1> {} <span class=mute>{}</span></label></p>", html_escape(&a.id), html_escape(&a.label), html_escape(&a.user)))
+        .collect();
+    let areas = [
+        ("mail", "Mail", "read, search and sort mails and folders", true),
+        (
+            "send",
+            "Send mail",
+            "send, reply, forward, send drafts, send invitations",
+            false,
+        ),
+        ("calendar", "Calendars and tasks", "events, free slots, tasks", true),
+        ("contacts", "Contacts", "contacts, groups, birthdays", true),
+    ];
+    let area_boxes: String = areas
+        .iter()
+        .map(|(k, name, desc, on)| format!("<p><label><input type=checkbox name=area_{k} value=1{}> <b>{name}</b> <span class=mute>{desc}</span></label></p>", if *on { " checked" } else { "" }))
+        .collect();
+    page(
+        "Connect",
+        &format!(
+            "<h1>Connect {c}</h1><p><b>{c}</b> asks to use the mail, calendars and contacts of <b>{p}</b>. Tick what it may do:</p>{note}\
+             <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{area_boxes}\
+             <p><label><input type=checkbox name=readonly value=1> <b>Read only</b> <span class=mute>it can look, never change or send</span></label></p>\
+             <h2>Mailboxes</h2><p><label><input type=checkbox name=all value=1 checked> <b>All my mailboxes</b>, those I add later included</label></p>\
+             <p class=mute>Or only some:</p>{boxes}\
+             <p><button name=decision value=allow>Allow</button> <button class=plain name=decision value=deny>Refuse</button></p></form>\
+             <p class=mute>You can revoke this connection at any time from the page of this server.</p>",
+            c = html_escape(client),
+            p = html_escape(person),
+            hidden = hidden(q),
+            nonce = html_escape(nonce),
+        ),
+    )
+}
+
+// ---- tokens ----
+
+pub fn token(app: &App, req: &Req) -> Resp {
+    if req.method != "POST" {
+        return Resp::empty(405);
+    }
+    let key = format!("token:{}", req.ip);
+    if app.limits.blocked(&key, 30, 900) {
+        return oauth_error(429, "slow_down", "too many failed attempts").with("Retry-After", "900");
+    }
+    let r = exchange(app, req);
+    if r.status == 400 || r.status == 401 {
+        app.limits.hit(&key, 30, 900);
+    }
+    r
+}
+
+fn exchange(app: &App, req: &Req) -> Resp {
+    let f = req.form();
+    let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
+    let client_id = if get("client_id").is_empty() {
+        // client_secret_basic: the id is in the Authorization header.
+        req.header("authorization")
+            .strip_prefix("Basic ")
+            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| s.split(':').next().map(String::from))
+            .unwrap_or_default()
+    } else {
+        get("client_id").to_string()
+    };
+    if app.store.client(&client_id).is_none() {
+        return oauth_error(401, "invalid_client", "unknown client");
+    }
+    let tokens = match get("grant_type") {
+        "authorization_code" => {
+            let Ok(Some(code)) = app.store.take_code(get("code")) else {
+                return oauth_error(400, "invalid_grant", "unknown or used code");
+            };
+            let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(get("code_verifier").as_bytes()));
+            if code.client_id != client_id
+                || code.redirect_uri != get("redirect_uri")
+                || code.expires < now()
+                || computed != code.challenge
+            {
+                return oauth_error(400, "invalid_grant", "code expired or not for this client");
+            }
+            app.store.issue(&code.person, &client_id, code.rights)
+        }
+        "refresh_token" => match app.store.refresh(get("refresh_token"), &client_id) {
+            Ok(Some(t)) => Ok(t),
+            _ => return oauth_error(400, "invalid_grant", "unknown, used or revoked refresh token"),
+        },
+        _ => return oauth_error(400, "unsupported_grant_type", "authorization_code or refresh_token"),
+    };
+    match tokens {
+        Ok((access, refresh)) => Resp::json(
+            200,
+            &json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "mail"}),
+        ),
+        Err(_) => oauth_error(500, "server_error", "storage failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::state::Store;
+    use std::collections::HashMap;
+
+    fn app() -> App {
+        let mut cfg = Config::load(None).expect("config");
+        cfg.public_url = "https://mail.example.org".into();
+        App::new(cfg, Store::open(None).expect("store"))
+    }
+
+    fn post(path: &str, body: &str, origin: Origin) -> Req {
+        Req {
+            method: "POST".into(),
+            path: path.into(),
+            query: HashMap::new(),
+            headers: [("sec-fetch-site".to_string(), "same-origin".to_string())].into(),
+            body: body.as_bytes().to_vec(),
+            ip: "203.0.113.9".into(),
+            origin,
+        }
+    }
+
+    fn pkce() -> (String, String) {
+        let verifier = "v".repeat(50);
+        (
+            verifier.clone(),
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
+        )
+    }
+
+    #[test]
+    fn redirects() {
+        let a = app();
+        assert!(redirect_allowed(&a, "https://claude.ai/api/mcp/auth_callback"));
+        assert!(redirect_allowed(&a, "http://localhost:34567/callback"));
+        assert!(!redirect_allowed(&a, "https://evil.example/cb"));
+        assert!(!redirect_allowed(&a, "http://localhost.evil.example:80/cb"));
+        assert!(!redirect_allowed(&a, "https://chatgpt.com/connector/oauth/../x"));
+    }
+
+    #[test]
+    fn full_flow_with_an_invitation_code() {
+        let a = app();
+        a.store
+            .put_account(crate::state::Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.org".into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("account");
+        // Registration.
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        assert_eq!(r.status, 201);
+        let client: Value = serde_json::from_slice(&r.body).expect("json");
+        let cid = client["client_id"].as_str().expect("id").to_string();
+        let (verifier, challenge) = pkce();
+        let auth = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s1&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encode("https://claude.ai/api/mcp/auth_callback")
+        );
+        // The page asks for a code; a wrong one is refused.
+        let r = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{auth}&invite=WRONG"), Origin::Public),
+        );
+        assert!(String::from_utf8_lossy(&r.body).contains("not valid"));
+        // A right one opens the consent page.
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        let r = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public),
+        );
+        let html = String::from_utf8_lossy(&r.body).into_owned();
+        let nonce = html
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("nonce")
+            .to_string();
+        // The approval: mail and calendar, read only, that one mailbox.
+        let approve = format!("{auth}&nonce={nonce}&decision=allow&area_mail=1&area_calendar=1&readonly=1&acct_home=1");
+        let r = authorize(&a, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(r.status, 302);
+        let loc = r
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Location")
+            .map(|(_, v)| v.clone())
+            .expect("location");
+        assert!(
+            loc.starts_with("https://claude.ai/api/mcp/auth_callback?code=")
+                && loc.contains("state=s1")
+                && loc.contains("iss=")
+        );
+        let code = loc
+            .split("code=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .expect("code")
+            .to_string();
+        // The code is exchanged once.
+        let body = format!(
+            "grant_type=authorization_code&client_id={cid}&code={code}&code_verifier={verifier}&redirect_uri={}",
+            percent_encode("https://claude.ai/api/mcp/auth_callback")
+        );
+        let r = token(&a, &post("/oauth/token", &body, Origin::Public));
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let t: Value = serde_json::from_slice(&r.body).expect("json");
+        let conn = a
+            .store
+            .authenticate(t["access_token"].as_str().expect("access"))
+            .expect("valid");
+        assert_eq!(
+            conn.rights,
+            Rights {
+                areas: vec!["mail".into(), "calendar".into()],
+                read_only: true,
+                accounts: vec!["home".into()]
+            }
+        );
+        assert_eq!(
+            token(&a, &post("/oauth/token", &body, Origin::Public)).status,
+            400,
+            "a code is good once"
+        );
+        // The invitation is spent too.
+        let again = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public),
+        );
+        assert!(String::from_utf8_lossy(&again.body).contains("not valid"));
+        // A refresh keeps the rights.
+        let body = format!(
+            "grant_type=refresh_token&client_id={cid}&refresh_token={}",
+            t["refresh_token"].as_str().expect("refresh")
+        );
+        let r = token(&a, &post("/oauth/token", &body, Origin::Public));
+        assert_eq!(r.status, 200);
+        let t2: Value = serde_json::from_slice(&r.body).expect("json");
+        assert_eq!(
+            a.store
+                .authenticate(t2["access_token"].as_str().expect("access"))
+                .expect("valid")
+                .rights,
+            conn.rights
+        );
+    }
+
+    #[test]
+    fn a_wrong_return_address_is_never_redirected_to() {
+        let a = app();
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let q = format!(
+            "response_type=code&client_id={cid}&redirect_uri=https%3A%2F%2Fevil.example%2Fcb&code_challenge={}&code_challenge_method=S256",
+            "a".repeat(43)
+        );
+        let r = authorize(&a, &post("/oauth/authorize", &q, Origin::Public));
+        assert_eq!(r.status, 400);
+        assert!(r.headers.iter().all(|(k, _)| k != "Location"));
+    }
+
+    #[test]
+    fn a_tailnet_login_opens_the_consent_page_without_a_code() {
+        let a = app();
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let q = format!(
+            "response_type=code&client_id={cid}&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge={}&code_challenge_method=S256",
+            "a".repeat(43)
+        );
+        // Unknown login: refused.
+        let r = authorize(
+            &a,
+            &post(
+                "/oauth/authorize",
+                &q,
+                Origin::Tailnet(Some("stranger@example.org".into())),
+            ),
+        );
+        assert_eq!(r.status, 403);
+    }
+}

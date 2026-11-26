@@ -1,0 +1,230 @@
+//! Task tools (CalDAV VTODO): list, create, complete and delete tasks.
+
+use super::calendar::parse_when;
+use super::{Args, Kind, Mailbox, Tool, opt, req};
+use crate::dav::{self, calendar_query};
+use crate::util::{self, Res, escape_text, fields, fold_all, unfold};
+use chrono::Utc;
+use serde_json::{Value, json};
+
+pub fn tools() -> Vec<Tool> {
+    use Kind::*;
+    macro_rules! tool {
+        ($name:literal, $kind:expr, $desc:literal, [$($p:expr),*], $f:expr) => {
+            Tool { name: $name, area: "calendar", kind: $kind, description: $desc, params: vec![$($p),*], run: $f }
+        };
+    }
+    vec![
+        tool!(
+            "list_tasks",
+            Read,
+            "List the tasks (calendar named Tasks): title, due date, status, uid.",
+            [opt("completed", "boolean", "Include completed tasks")],
+            list_tasks
+        ),
+        tool!(
+            "create_task",
+            Write,
+            "Create a task. due is YYYY-MM-DD or YYYY-MM-DDTHH:MM in the mailbox's time zone, optional.",
+            [
+                req("title", "string", "Title"),
+                opt("due", "string", "Due date"),
+                opt("description", "string", "Description"),
+                opt("reminder_minutes", "integer", "Reminder before the due time")
+            ],
+            create_task
+        ),
+        tool!(
+            "complete_task",
+            Write,
+            "Mark a task completed, or reopen it with completed=false.",
+            [
+                req("uid", "string", "The uid from list_tasks"),
+                opt("completed", "boolean", "false to reopen")
+            ],
+            complete_task
+        ),
+        tool!(
+            "delete_task",
+            Write,
+            "Delete a task. A copy is kept on the server running this program.",
+            [req("uid", "string", "The uid from list_tasks")],
+            delete_task
+        ),
+    ]
+}
+
+fn task_list(mb: &Mailbox) -> Res<(String, String)> {
+    mb.dav
+        .calendars()?
+        .into_iter()
+        .find(|(_, n)| ["tasks", "tâches", "taches"].contains(&n.trim().to_lowercase().as_str()))
+        .ok_or_else(|| "no calendar named Tasks was found".to_string())
+}
+
+/// (href, unfolded ics, etag) of every task.
+fn all_tasks(mb: &Mailbox) -> Res<Vec<(String, String, Option<String>)>> {
+    let (href, _) = task_list(mb)?;
+    Ok(mb
+        .dav
+        .objects(&href, &calendar_query("VTODO", None, false, true))?
+        .into_iter()
+        .filter_map(|i| i.data.map(|d| (i.href, unfold(&d), i.etag)))
+        .collect())
+}
+
+fn find(mb: &Mailbox, uid: &str) -> Res<(String, String, Option<String>)> {
+    all_tasks(mb)?
+        .into_iter()
+        .find(|(_, ics, _)| fields(ics, "UID").first().is_some_and(|u| u.trim() == uid))
+        .ok_or_else(|| format!("task not found: {uid}"))
+}
+
+fn due_text(ics: &str, mb: &Mailbox) -> String {
+    util::field_raw(ics, "DUE")
+        .and_then(|(p, v)| super::calendar::ical_date(&p, &v, mb.tz))
+        .map(|(d, all)| {
+            if all {
+                d.format("%Y-%m-%d").to_string()
+            } else {
+                d.format("%Y-%m-%dT%H:%M").to_string()
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn list_tasks(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let completed = a.bool("completed").unwrap_or(false);
+    let mut out = Vec::new();
+    for (_, ics, _) in all_tasks(mb)? {
+        let status = fields(&ics, "STATUS")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "NEEDS-ACTION".into());
+        if status == "COMPLETED" && !completed {
+            continue;
+        }
+        out.push(json!({"uid": fields(&ics, "UID").into_iter().next().unwrap_or_default(),
+                        "title": fields(&ics, "SUMMARY").into_iter().next().unwrap_or_default(),
+                        "due": due_text(&ics, mb), "status": status,
+                        "description": util::truncate(&fields(&ics, "DESCRIPTION").into_iter().next().unwrap_or_default(), 500)}));
+    }
+    out.sort_by(|x, y| {
+        let key = |v: &Value| {
+            (
+                v["due"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("9999")
+                    .to_string(),
+                v["title"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(x).cmp(&key(y))
+    });
+    Ok(Value::Array(out))
+}
+
+fn create_task(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let title = a.need("title")?;
+    let (href, _) = task_list(mb)?;
+    let uid = util::uuid4();
+    let now = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let mut l = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".into(),
+        "PRODID:-//mailcp//EN".into(),
+        "BEGIN:VTODO".into(),
+        format!("UID:{uid}"),
+        format!("DTSTAMP:{now}"),
+        format!("CREATED:{now}"),
+        format!("SUMMARY:{}", escape_text(title)),
+        "STATUS:NEEDS-ACTION".into(),
+    ];
+    let due = a.str("due");
+    if let Some(d) = due {
+        if d.len() <= 10 {
+            let day = parse_when(d, mb.tz)?;
+            l.push(format!("DUE;VALUE=DATE:{}", day.format("%Y%m%d")));
+        } else {
+            l.push(format!(
+                "DUE:{}",
+                parse_when(d, mb.tz)?.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ")
+            ));
+        }
+    }
+    if let Some(d) = a.str("description") {
+        l.push(format!("DESCRIPTION:{}", escape_text(d)));
+    }
+    if let (Some(m), Some(_)) = (a.int("reminder_minutes"), due) {
+        l.extend([
+            "BEGIN:VALARM".into(),
+            "ACTION:DISPLAY".into(),
+            "DESCRIPTION:Reminder".into(),
+            format!("TRIGGER;RELATED=END:-PT{m}M"),
+            "END:VALARM".into(),
+        ]);
+    }
+    l.extend(["END:VTODO".to_string(), "END:VCALENDAR".into()]);
+    mb.dav.put(
+        &format!("{}/{uid}.ics", href.trim_end_matches('/')),
+        &fold_all(&l),
+        "text/calendar; charset=utf-8",
+        None,
+        true,
+    )?;
+    Ok(json!(format!("task created: {title} (uid {uid})")))
+}
+
+fn complete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.need("uid")?;
+    let done = a.bool("completed").unwrap_or(true);
+    let (href, ics, etag) = find(mb, uid)?;
+    mb.backup(&format!("task-{uid}.ics"), &ics);
+    let now = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let mut lines: Vec<String> = ics
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            let n = l.split([';', ':']).next().unwrap_or("").to_ascii_uppercase();
+            !["STATUS", "COMPLETED", "PERCENT-COMPLETE", "LAST-MODIFIED"].contains(&n.as_str())
+        })
+        .map(str::to_string)
+        .collect();
+    let mut add = if done {
+        vec![
+            "STATUS:COMPLETED".to_string(),
+            format!("COMPLETED:{now}"),
+            "PERCENT-COMPLETE:100".into(),
+        ]
+    } else {
+        vec!["STATUS:NEEDS-ACTION".to_string()]
+    };
+    add.push(format!("LAST-MODIFIED:{now}"));
+    let end = lines
+        .iter()
+        .rposition(|l| l.to_uppercase().starts_with("END:VTODO"))
+        .ok_or("the task is damaged")?;
+    lines.splice(end..end, add);
+    mb.dav.put(
+        &href,
+        &fold_all(&lines),
+        "text/calendar; charset=utf-8",
+        etag.as_deref(),
+        false,
+    )?;
+    Ok(json!(if done { "task completed" } else { "task reopened" }))
+}
+
+fn delete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.need("uid")?;
+    let (href, ics, etag) = find(mb, uid)?;
+    mb.backup(&format!("task-{uid}.ics"), &ics);
+    mb.dav.delete(&href, etag.as_deref())?;
+    Ok(json!("task deleted. A copy was kept."))
+}
+
+#[allow(dead_code)]
+fn _ns() -> &'static str {
+    dav::NS_CAL
+}

@@ -1,0 +1,491 @@
+//! The page of the server, for the people who use it: their mailboxes, the connections they approved (revoked
+//! with one button), invitation codes for Claude on the web, and keys for local tools. It is reached through
+//! Home Assistant (ingress) or Tailscale serve, never through the public address.
+
+use crate::app::App;
+use crate::config::Config;
+use crate::http::{Origin, Req, Resp};
+use crate::imap::Imap;
+use crate::state::{AREAS, Account, Rights, now, slug};
+use crate::tools::Mailbox;
+use crate::util::{html_escape, truncate};
+use chrono::TimeZone;
+
+const MAX_MAILBOXES: usize = 10;
+
+const STYLE: &str = "\
+:root{color-scheme:light dark;--fg:#1c1c1e;--bg:#f6f6f8;--card:#fff;--mute:#6b6b73;--line:#dcdce2;--acc:#2f6fed;--bad:#c62828;--ok:#1b7f3b}\
+@media(prefers-color-scheme:dark){:root{--fg:#ececf0;--bg:#141417;--card:#1f1f24;--mute:#9a9aa5;--line:#34343c;--acc:#6b9bff;--bad:#ff7b72;--ok:#56d364}}\
+body{font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:1rem}\
+main{max-width:46rem;margin:0 auto}h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:2rem}\
+section,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:.7rem 0}\
+.mute{color:var(--mute)}.bad{color:var(--bad)}.ok{color:var(--ok)}code,.code{font:1.05rem ui-monospace,monospace;word-break:break-all}\
+.code{display:block;padding:.6rem;border:1px dashed var(--line);border-radius:8px;margin:.5rem 0}\
+input,select{font:inherit;padding:.35rem .5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);max-width:100%;box-sizing:border-box}\
+input[type=text],input[type=password],input[type=email]{width:100%}label{display:block;margin:.3rem 0}\
+button{font:inherit;padding:.4rem .9rem;border:0;border-radius:6px;background:var(--acc);color:#fff;cursor:pointer}\
+button.plain{background:transparent;color:var(--fg);border:1px solid var(--line)}button.danger{background:var(--bad)}\
+.row{display:flex;gap:.6rem;align-items:center;justify-content:space-between;flex-wrap:wrap}.sub{margin-left:1.4rem}\
+details{margin:.5rem 0}summary{cursor:pointer;color:var(--mute)}form{margin:0}";
+
+/// The frame of every page.
+pub fn shell(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+         <title>{}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>",
+        html_escape(title)
+    )
+}
+
+fn note_box(note: &str) -> String {
+    if note.is_empty() {
+        String::new()
+    } else {
+        format!("<section>{}</section>", html_escape(note))
+    }
+}
+
+fn ago(ts: i64) -> String {
+    if ts <= 0 {
+        return "never".into();
+    }
+    let d = now() - ts;
+    match d {
+        ..60 => "just now".into(),
+        60..3600 => format!("{} min ago", d / 60),
+        3600..86400 => format!("{} h ago", d / 3600),
+        _ => format!("{} days ago", d / 86400),
+    }
+}
+
+fn date(ts: i64) -> String {
+    chrono::Utc
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+fn checks(prefix: &str, areas: &[&str]) -> String {
+    let rows = [
+        ("mail", "Mail", "read, search, sort"),
+        ("send", "Send mail", "send, reply, forward, invitations"),
+        ("calendar", "Calendars and tasks", ""),
+        ("contacts", "Contacts", ""),
+    ];
+    rows.iter()
+        .map(|(k, name, desc)| {
+            format!(
+                "<label><input type=checkbox name={prefix}{k} value=1{}> {name} <span class=mute>{desc}</span></label>",
+                if areas.contains(k) { " checked" } else { "" }
+            )
+        })
+        .collect()
+}
+
+fn dashboard(app: &App, person: &str, note: &str, secret: Option<String>) -> Resp {
+    let cfg = &app.cfg;
+    let mut h = format!(
+        "<h1>Mail for assistants</h1><p class=mute>Signed in as <b>{}</b>.</p>{}",
+        html_escape(person),
+        note_box(note)
+    );
+    if let Some(s) = secret {
+        h.push_str(&s);
+    }
+
+    // Mailboxes.
+    h.push_str("<h2>Your mailboxes</h2>");
+    let mine = app.store.accounts_of(person);
+    if mine.is_empty() {
+        h.push_str("<section class=mute>No mailbox yet. Add one below.</section>");
+    }
+    for a in &mine {
+        let actions = if a.from_options {
+            "<span class=mute>set in the add-on options</span>".to_string()
+        } else {
+            format!(
+                "<form method=post action=accounts/remove onsubmit=\"return confirm('Remove this mailbox? Its connections lose it.')\"><input type=hidden name=id value=\"{id}\"><button class='plain danger'>Remove</button></form>",
+                id = html_escape(&a.id)
+            )
+        };
+        h.push_str(&format!(
+            "<section><div class=row><div><b>{}</b> <span class=mute>{} · id <code>{}</code></span></div><div class=row>\
+             <form method=post action=accounts/test><input type=hidden name=id value=\"{id}\"><button class=plain>Test</button></form>{actions}</div></div></section>",
+            html_escape(&a.label),
+            html_escape(&a.user),
+            html_escape(&a.id),
+            id = html_escape(&a.id),
+        ));
+    }
+    if mine.len() < MAX_MAILBOXES {
+        h.push_str(&format!(
+            "<section><b>Add a mailbox</b><form method=post action=accounts/add>\
+             <label>Name <input type=text name=label placeholder=\"Home, Work…\" required maxlength=60></label>\
+             <label>Address <input type=email name=user required></label>\
+             <label>Password <input type=password name=password autocomplete=new-password required></label>\
+             <p class=mute>An application password if the provider has two-step verification.</p>\
+             <details><summary>Servers and options</summary>\
+             <label>Name shown in sent mail <input type=text name=display_name></label>\
+             <label>IMAP server <input type=text name=imap_host placeholder=\"{ih}\"></label>\
+             <label>IMAP port <input type=text name=imap_port placeholder=\"{ip}\" size=6></label>\
+             <label>SMTP server <input type=text name=smtp_host placeholder=\"{sh}\"></label>\
+             <label>SMTP port <input type=text name=smtp_port placeholder=\"{sp}\" size=6></label>\
+             <label>Calendar and contacts server (CalDAV/CardDAV) <input type=text name=dav_url placeholder=\"{dv}\"></label>\
+             <label>Time zone <input type=text name=timezone placeholder=\"{tz}\"></label></details>\
+             <button>Add and test</button></form></section>",
+            ih = html_escape(&cfg.defaults.imap_host),
+            ip = cfg.defaults.imap_port,
+            sh = html_escape(&cfg.defaults.smtp_host),
+            sp = cfg.defaults.smtp_port,
+            dv = html_escape(&cfg.defaults.dav_url),
+            tz = cfg.timezone,
+        ));
+    }
+
+    // Connections.
+    h.push_str("<h2>Connections</h2>");
+    let conns = app.store.connections_of(person, app.is_admin(person));
+    if conns.is_empty() {
+        h.push_str("<section class=mute>No assistant is connected.</section>");
+    }
+    for c in conns {
+        let owner = if c.person == person {
+            String::new()
+        } else {
+            format!(" · of {}", html_escape(&c.person))
+        };
+        h.push_str(&format!(
+            "<section><div class=row><div><b>{}</b>{owner}<br><span class=mute>{} · since {} · used {}</span></div>\
+             <form method=post action=connections/revoke onsubmit=\"return confirm('Revoke this connection?')\"><input type=hidden name=id value=\"{id}\"><button class=danger>Revoke</button></form></div></section>",
+            html_escape(&c.client_name),
+            html_escape(&c.rights.summary()),
+            date(c.created),
+            ago(c.last_used),
+            id = html_escape(&c.id),
+        ));
+    }
+
+    // Claude on the web.
+    let url = if cfg.public_url.is_empty() {
+        "(set public_url in the options)".to_string()
+    } else {
+        format!("{}/mcp", cfg.public_url)
+    };
+    h.push_str(&format!(
+        "<h2>Connect Claude on the web</h2><section><p>In Claude, add a custom connector with this address:</p><span class=code>{}</span>\
+         <p>When Claude asks you to sign in, a page opens where you type an invitation code, then choose what it may do.</p>\
+         <form method=post action=invite><button>Make an invitation code</button></form>{}</section>",
+        html_escape(&url),
+        if cfg.consent_url.is_empty() { String::new() } else { format!("<p class=mute>This page, from your private network: {}</p>", html_escape(&cfg.consent_url)) }
+    ));
+
+    // Keys.
+    h.push_str(&format!(
+        "<h2>Keys for local tools</h2><section><p class=mute>For a tool that cannot sign in (a script, a command-line assistant): a key it sends as <code>Authorization: Bearer …</code>. It does not expire; revoke it above.</p>\
+         <form method=post action=keys/create><label>Name <input type=text name=name required maxlength=60></label>{}\
+         <label><input type=checkbox name=readonly value=1> Read only</label><button>Make a key</button></form></section>",
+        checks("area_", &["mail", "calendar", "contacts"])
+    ));
+    Resp::html(200, shell("Mail for assistants", &h))
+}
+
+fn secret_box(title: &str, value: &str, hint: &str) -> String {
+    format!(
+        "<section><b>{}</b><span class=code>{}</span><p class=mute>{}</p></section>",
+        html_escape(title),
+        html_escape(value),
+        html_escape(hint)
+    )
+}
+
+fn back(note: &str) -> Resp {
+    // A relative address: the page may be served under a prefix (Home Assistant ingress).
+    Resp::redirect(&format!(
+        "./?note={}",
+        crate::util::percent_encode(&truncate(note, 200))
+    ))
+}
+
+fn account_from_form(person: &str, f: &std::collections::HashMap<String, String>) -> Result<Account, String> {
+    let get = |k: &str| f.get(k).map(|s| s.trim().to_string()).unwrap_or_default();
+    let port = |k: &str| -> Result<u16, String> {
+        let v = get(k);
+        if v.is_empty() {
+            Ok(0)
+        } else {
+            v.parse().map_err(|_| format!("{k} must be a number"))
+        }
+    };
+    let (label, user, password) = (
+        get("label"),
+        get("user"),
+        f.get("password").cloned().unwrap_or_default(),
+    );
+    if label.is_empty() || user.is_empty() || password.is_empty() {
+        return Err("name, address and password are required".into());
+    }
+    if !user.contains('@') {
+        return Err("the address must look like name@domain".into());
+    }
+    let tz = get("timezone");
+    if !tz.is_empty() && tz.parse::<chrono_tz::Tz>().is_err() {
+        return Err(format!("unknown time zone: {tz}"));
+    }
+    let dav = get("dav_url");
+    if !dav.is_empty() && !dav.starts_with("https://") {
+        return Err("the calendar and contacts server must be an https:// address".into());
+    }
+    Ok(Account {
+        id: String::new(),
+        person: person.to_string(),
+        label: truncate(&label, 60),
+        user,
+        password,
+        display_name: get("display_name"),
+        imap_host: get("imap_host"),
+        imap_port: port("imap_port")?,
+        smtp_host: get("smtp_host"),
+        smtp_port: port("smtp_port")?,
+        dav_url: dav.trim_end_matches('/').to_string(),
+        timezone: tz,
+        from_options: false,
+    })
+}
+
+/// Tries to sign in to the mail server and to find the calendars: what the person needs to know before saving.
+fn check(a: &Account, cfg: &Config) -> Result<String, String> {
+    let mb = Mailbox::resolve(a, cfg);
+    Imap::connect(&mb.login)?.logout();
+    let cal = match mb.dav.calendars() {
+        Ok(c) => format!("{} calendar(s)", c.len()),
+        Err(e) => format!("calendars not reachable ({e})"),
+    };
+    Ok(format!("{}: mail login works; {cal}.", a.label))
+}
+
+pub fn handle(app: &App, req: &Req) -> Resp {
+    // The page is never on the public address.
+    let Some(person) = (match &req.origin {
+        Origin::Public => return Resp::text(404, "not found"),
+        _ => app.person_of(req),
+    }) else {
+        return Resp::text(
+            403,
+            "Your identity is not known here. For Tailscale, add your login to `tailnet_users` in the options.",
+        );
+    };
+    let path = req.path.trim_end_matches('/');
+    if req.method == "GET" && path.is_empty() {
+        let note = req.query.get("note").cloned().unwrap_or_default();
+        return dashboard(app, &person, &note, None);
+    }
+    if req.method != "POST" {
+        return Resp::text(404, "not found");
+    }
+    if !crate::oauth::same_origin(req) {
+        return Resp::text(403, "This request did not come from the page.");
+    }
+    let f = req.form();
+    let id = f.get("id").map(String::as_str).unwrap_or("");
+    match path {
+        "/accounts/add" => {
+            if app.store.accounts_of(&person).len() >= MAX_MAILBOXES {
+                return back("Too many mailboxes.");
+            }
+            let a = match account_from_form(&person, &f) {
+                Ok(a) => a,
+                Err(e) => return back(&e),
+            };
+            match check(&a, &app.cfg) {
+                Ok(msg) => match app.store.put_account(a) {
+                    Ok(saved) => back(&format!("Added. {msg} Its id is {}.", saved.id)),
+                    Err(e) => back(&e),
+                },
+                Err(e) => back(&format!("Not added: {e}")),
+            }
+        }
+        "/accounts/test" => match app.store.account(&person, id) {
+            Some(a) => match check(&a, &app.cfg) {
+                Ok(m) => back(&m),
+                Err(e) => back(&format!("{}: {e}", a.label)),
+            },
+            None => back("Unknown mailbox."),
+        },
+        "/accounts/remove" => match app.store.remove_account(&person, id) {
+            Ok(true) => back("Mailbox removed."),
+            Ok(false) => back("This mailbox cannot be removed here."),
+            Err(e) => back(&e),
+        },
+        "/connections/revoke" => match app.store.revoke(id, &person, app.is_admin(&person)) {
+            Ok(true) => back("Connection revoked."),
+            _ => back("Unknown connection."),
+        },
+        "/invite" => match app.store.invite_create(&person) {
+            Ok(Some(code)) => {
+                let shown = format!("{}-{}", &code[..5], &code[5..]);
+                dashboard(
+                    app,
+                    &person,
+                    "",
+                    Some(secret_box(
+                        "Invitation code",
+                        &shown,
+                        "Good for one hour, once. Type it on the page Claude opens; it is shown only now.",
+                    )),
+                )
+            }
+            Ok(None) => back("Too many invitations are waiting."),
+            Err(e) => back(&e),
+        },
+        "/keys/create" => {
+            let name = f.get("name").map(|s| s.trim()).unwrap_or("");
+            let areas: Vec<String> = AREAS
+                .iter()
+                .filter(|a| f.contains_key(&format!("area_{a}")))
+                .map(|a| a.to_string())
+                .collect();
+            if name.is_empty() || areas.is_empty() {
+                return back("A key needs a name and at least one area.");
+            }
+            let rights = Rights {
+                areas,
+                read_only: f.contains_key("readonly"),
+                accounts: vec![],
+            };
+            match app.store.issue_key(&person, name, rights) {
+                Ok(k) => dashboard(
+                    app,
+                    &person,
+                    "",
+                    Some(secret_box(
+                        &format!("Key “{name}”"),
+                        &k,
+                        "Shown only now. Send it as Authorization: Bearer <key> to /mcp.",
+                    )),
+                ),
+                Err(e) => back(&e),
+            }
+        }
+        _ => Resp::text(404, "not found"),
+    }
+}
+
+#[allow(dead_code)]
+fn _slug(s: &str) -> String {
+    slug(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Store;
+    use std::collections::HashMap;
+
+    fn app() -> App {
+        let cfg = Config::load(None).expect("config");
+        App::new(cfg, Store::open(None).expect("store"))
+    }
+
+    fn req(method: &str, path: &str, body: &str, origin: Origin) -> Req {
+        Req {
+            method: method.into(),
+            path: path.into(),
+            query: HashMap::new(),
+            headers: [("sec-fetch-site".to_string(), "same-origin".to_string())].into(),
+            body: body.as_bytes().to_vec(),
+            ip: "10.0.0.2".into(),
+            origin,
+        }
+    }
+
+    #[test]
+    fn the_page_is_not_on_the_public_address() {
+        let a = app();
+        assert_eq!(handle(&a, &req("GET", "/", "", Origin::Public)).status, 404);
+        assert_eq!(handle(&a, &req("GET", "/", "", Origin::Ingress(None))).status, 403);
+        assert_eq!(
+            handle(
+                &a,
+                &req("GET", "/", "", Origin::Tailnet(Some("nobody@example.org".into())))
+            )
+            .status,
+            403
+        );
+    }
+
+    #[test]
+    fn each_person_sees_only_their_own_things() {
+        let a = app();
+        for (p, l) in [("ann", "Ann home"), ("bob", "Bob home")] {
+            a.store
+                .put_account(Account {
+                    person: p.into(),
+                    label: l.into(),
+                    user: format!("{p}@example.org"),
+                    password: "pw".into(),
+                    ..Default::default()
+                })
+                .expect("put");
+        }
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        a.store.issue("bob", &cid, Rights::all()).expect("issue");
+        let r = handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into()))));
+        let html = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(html.contains("Ann home") && !html.contains("Bob home") && html.contains("No assistant is connected"));
+        // Ann cannot revoke Bob's connection.
+        let conn = a.store.connections_of("bob", false).remove(0);
+        handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/revoke",
+                &format!("id={}", conn.id),
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert_eq!(a.store.connections_of("bob", false).len(), 1);
+        handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/revoke",
+                &format!("id={}", conn.id),
+                Origin::Ingress(Some("bob".into())),
+            ),
+        );
+        assert!(a.store.connections_of("bob", false).is_empty());
+    }
+
+    #[test]
+    fn a_form_without_the_page_headers_is_refused() {
+        let a = app();
+        let mut r = req("POST", "/invite", "", Origin::Ingress(Some("ann".into())));
+        r.headers.clear();
+        assert_eq!(handle(&a, &r).status, 403);
+    }
+
+    #[test]
+    fn keys_and_invitations_are_shown_once() {
+        let a = app();
+        let r = handle(&a, &req("POST", "/invite", "", Origin::Ingress(Some("ann".into()))));
+        assert!(String::from_utf8_lossy(&r.body).contains("Invitation code"));
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/keys/create",
+                "name=script&area_mail=1",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        let html = String::from_utf8_lossy(&r.body).into_owned();
+        let key = html
+            .split("<span class=code>")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .expect("key")
+            .to_string();
+        assert_eq!(a.store.authenticate(&key).expect("valid").rights.areas, vec!["mail"]);
+    }
+}

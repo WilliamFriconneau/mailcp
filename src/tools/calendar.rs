@@ -1,0 +1,804 @@
+//! Calendar tools (CalDAV): list, create, change and delete events, free slots, invitations.
+
+use super::{Args, CALENDAR_WARNING, Kind, Mailbox, Tool, opt, req};
+use crate::dav::{calendar_query, event_by_uid};
+use crate::util::{self, Res, clean_text, escape_text, fields, fold_all, unescape_text, unfold};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+pub fn tools() -> Vec<Tool> {
+    use Kind::*;
+    macro_rules! tool {
+        ($name:literal, $kind:expr, $desc:literal, [$($p:expr),*], $f:expr) => {
+            Tool { name: $name, area: "calendar", kind: $kind, description: $desc, params: vec![$($p),*], run: $f }
+        };
+    }
+    vec![
+        tool!("calendars", Read, "List the calendars of the mailbox.", [], calendars),
+        tool!(
+            "list_events",
+            Read,
+            "Events of the calendars, oldest first, recurring events expanded. Ask for the next `days` days and, if needed, `past_days` back.",
+            [
+                opt(
+                    "days",
+                    "integer",
+                    "The next N days, 14 by default, 0 to 60; 0 means today only"
+                ),
+                opt("past_days", "integer", "Also the events of the last N days, 0 to 30"),
+                opt(
+                    "calendar",
+                    "string",
+                    "Only this calendar, by name (case does not matter)"
+                ),
+                opt(
+                    "details",
+                    "boolean",
+                    "Add description (4000 characters at most), uid, created and modified"
+                )
+            ],
+            list_events
+        ),
+        tool!(
+            "create_event",
+            Write,
+            "Create an event. start and end are YYYY-MM-DDTHH:MM in the mailbox's time zone, or YYYY-MM-DD with all_day=true. Without end: one hour (or one day).",
+            [
+                req("title", "string", "Title"),
+                req("start", "string", "Start"),
+                opt("end", "string", "End"),
+                opt(
+                    "calendar",
+                    "string",
+                    "Calendar name (see calendars); the first by default"
+                ),
+                opt("all_day", "boolean", "A whole-day event"),
+                opt("location", "string", "Place"),
+                opt("description", "string", "Description"),
+                opt(
+                    "reminder_minutes",
+                    "integer",
+                    "Reminder before the start, 30 by default, -1 for none"
+                ),
+                opt(
+                    "attendees",
+                    "strings",
+                    "Addresses of participants (they are listed, not mailed: use invite)"
+                )
+            ],
+            create_event
+        ),
+        tool!(
+            "update_event",
+            Write,
+            "Change an event (uid: see list_events with details=true). Only the given fields change; location or description set to an empty string clear it.",
+            [
+                req("uid", "string", "The uid of the event"),
+                opt("title", "string", "New title"),
+                opt("start", "string", "New start"),
+                opt("end", "string", "New end"),
+                opt("all_day", "boolean", "Whole-day or not"),
+                opt("location", "string", "New place, empty to clear"),
+                opt("description", "string", "New description, empty to clear")
+            ],
+            update_event
+        ),
+        tool!(
+            "delete_event",
+            Write,
+            "Delete an event (uid: see list_events with details=true). A copy is kept on the server running this program.",
+            [req("uid", "string", "The uid of the event")],
+            delete_event
+        ),
+        tool!(
+            "free_slots",
+            Read,
+            "Find free slots in the next days across all calendars, within working hours. Up to 20 slots {start, end}.",
+            [
+                opt("days", "integer", "Look at the next N days, 7 by default, 30 at most"),
+                opt("duration_minutes", "integer", "Minimum length, 60 by default"),
+                opt("day_start", "string", "Start of the day, HH:MM, 09:00 by default"),
+                opt("day_end", "string", "End of the day, HH:MM, 18:00 by default"),
+                opt("weekends", "boolean", "Include Saturdays and Sundays")
+            ],
+            free_slots
+        ),
+        tool!(
+            "invite",
+            Send,
+            "Mail an invitation (a calendar file attached, answerable with yes or no) for an existing event to the given addresses.",
+            [
+                req("uid", "string", "The uid of the event"),
+                req("attendees", "strings", "Addresses to invite"),
+                opt("message", "string", "A line of text for the mail")
+            ],
+            invite
+        ),
+    ]
+}
+
+// ---- dates ----
+
+const UTC_FMT: &str = "%Y%m%dT%H%M%SZ";
+
+/// A date written by the assistant: `YYYY-MM-DDTHH:MM[:SS]` in the mailbox's time zone, or with an offset.
+pub fn parse_when(s: &str, tz: Tz) -> Res<DateTime<Tz>> {
+    let s = s.trim();
+    if let Ok(d) = DateTime::parse_from_rfc3339(s) {
+        return Ok(d.with_timezone(&tz));
+    }
+    for f in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(n) = NaiveDateTime::parse_from_str(s, f) {
+            return tz
+                .from_local_datetime(&n)
+                .earliest()
+                .ok_or_else(|| format!("`{s}` does not exist in {tz} (clock change)"));
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return tz
+            .from_local_datetime(&d.and_time(NaiveTime::MIN))
+            .earliest()
+            .ok_or_else(|| format!("bad date {s}"));
+    }
+    Err(format!(
+        "`{s}` is not a date (use YYYY-MM-DDTHH:MM, or YYYY-MM-DD for a whole day)"
+    ))
+}
+
+/// The value of DTSTART, DTEND, DUE… as a date-time in `tz`, and whether it is a whole day.
+pub fn ical_date(params: &str, value: &str, tz: Tz) -> Option<(DateTime<Tz>, bool)> {
+    let v = value.trim();
+    if params.to_ascii_uppercase().contains("VALUE=DATE") && !params.to_ascii_uppercase().contains("DATE-TIME")
+        || v.len() == 8
+    {
+        let d = NaiveDate::parse_from_str(v.get(..8)?, "%Y%m%d").ok()?;
+        return Some((tz.from_local_datetime(&d.and_time(NaiveTime::MIN)).earliest()?, true));
+    }
+    let utc = v.ends_with('Z');
+    let n = NaiveDateTime::parse_from_str(v.trim_end_matches('Z'), "%Y%m%dT%H%M%S").ok()?;
+    if utc {
+        return Some((Utc.from_utc_datetime(&n).with_timezone(&tz), false));
+    }
+    let zone = params
+        .split(';')
+        .find_map(|p| p.strip_prefix("TZID="))
+        .and_then(|z| z.trim_matches('"').parse::<Tz>().ok())
+        .unwrap_or(tz);
+    Some((zone.from_local_datetime(&n).earliest()?.with_timezone(&tz), false))
+}
+
+fn weekday(d: &DateTime<Tz>) -> &'static str {
+    ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][d.weekday().num_days_from_monday() as usize]
+}
+
+fn iso(d: &DateTime<Tz>, all_day: bool) -> String {
+    if all_day {
+        d.format("%Y-%m-%d").to_string()
+    } else {
+        d.format("%Y-%m-%dT%H:%M%:z").to_string()
+    }
+}
+
+fn when(start: &DateTime<Tz>, end: &DateTime<Tz>, all_day: bool) -> String {
+    let one = |d: &DateTime<Tz>| {
+        if all_day {
+            format!("{} {}", weekday(d), d.format("%d/%m"))
+        } else {
+            format!("{} {}", weekday(d), d.format("%d/%m %H:%M"))
+        }
+    };
+    let (a, b) = (one(start), one(end));
+    if a == b { a } else { format!("from {a} to {b}") }
+}
+
+// ---- events ----
+
+pub struct Event {
+    pub calendar: String,
+    pub title: String,
+    pub start: DateTime<Tz>,
+    pub end: DateTime<Tz>,
+    pub all_day: bool,
+    pub location: String,
+    pub uid: String,
+    pub description: String,
+    pub created: String,
+    pub modified: String,
+}
+
+fn stamp(params: &str, v: &str, tz: Tz) -> String {
+    ical_date(params, v, tz)
+        .map(|(d, _)| d.format("%Y-%m-%dT%H:%M%:z").to_string())
+        .unwrap_or_default()
+}
+
+/// The VEVENT blocks of an iCalendar text.
+fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
+    let (open, close) = (format!("BEGIN:{kind}"), format!("END:{kind}"));
+    let mut out = Vec::new();
+    let mut rest = ics;
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        let Some(j) = after.find(&close) else { break };
+        out.push(&after[..j]);
+        rest = &after[j + close.len()..];
+    }
+    out
+}
+
+/// A block without its alarms: their lines must not be read as the event's own.
+fn without_alarms(block: &str) -> String {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    for l in block.split('\n') {
+        if l.starts_with("BEGIN:VALARM") {
+            depth += 1;
+        } else if l.starts_with("END:VALARM") {
+            depth -= 1;
+        } else if depth == 0 {
+            out.push(l);
+        }
+    }
+    out.join("\n")
+}
+
+fn parse_events(ics: &str, calendar: &str, tz: Tz) -> Vec<Event> {
+    let ics = unfold(ics);
+    blocks(&ics, "VEVENT")
+        .into_iter()
+        .filter_map(|b| {
+            let b = without_alarms(b);
+            let (p0, v0) = util::field_raw(&b, "DTSTART")?;
+            let (start, all_day) = ical_date(&p0, &v0, tz)?;
+            let mut end = util::field_raw(&b, "DTEND")
+                .and_then(|(p, v)| ical_date(&p, &v, tz))
+                .map(|(d, _)| d)
+                .unwrap_or(start);
+            if all_day && end > start {
+                end -= Duration::days(1);
+            }
+            let first = |n: &str| fields(&b, n).into_iter().next().unwrap_or_default();
+            let created = util::field_raw(&b, "CREATED")
+                .map(|(p, v)| stamp(&p, &v, tz))
+                .unwrap_or_default();
+            let modified = util::field_raw(&b, "LAST-MODIFIED")
+                .map(|(p, v)| stamp(&p, &v, tz))
+                .unwrap_or_default();
+            Some(Event {
+                calendar: calendar.to_string(),
+                title: first("SUMMARY").trim().to_string(),
+                start,
+                end,
+                all_day,
+                location: first("LOCATION"),
+                uid: util::field_raw(&b, "UID")
+                    .map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default(),
+                description: first("DESCRIPTION"),
+                created,
+                modified,
+            })
+        })
+        .collect()
+}
+
+/// Events overlapping [from, to], recurring ones expanded by the server.
+pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Vec<Event>> {
+    let q = calendar_query(
+        "VEVENT",
+        Some((&from.format(UTC_FMT).to_string(), &to.format(UTC_FMT).to_string())),
+        true,
+        false,
+    );
+    let mut out = Vec::new();
+    for (href, name) in mb.dav.calendars()? {
+        if only.is_some_and(|o| !name.trim().eq_ignore_ascii_case(o.trim())) {
+            continue;
+        }
+        // A calendar that fails (a tasks list, say) must not hide the others.
+        let Ok(items) = mb.dav.objects(&href, &q) else { continue };
+        for i in items {
+            if let Some(d) = i.data {
+                out.extend(parse_events(&d, &name, mb.tz));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn calendars(mb: &Mailbox, _a: &Args) -> Res<Value> {
+    Ok(Value::Array(
+        mb.dav
+            .calendars()?
+            .into_iter()
+            .map(|(href, name)| json!({"name": name, "ref": href}))
+            .collect(),
+    ))
+}
+
+fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let past = a.int("past_days").unwrap_or(0);
+    if !(0..=30).contains(&past) {
+        return Err(format!(
+            "past_days must be a whole number between 0 and 30 (got {past})"
+        ));
+    }
+    let days = a.int("days").unwrap_or(14).clamp(0, 60);
+    let details = a.bool("details").unwrap_or(false);
+    let now = Utc::now();
+    let today = now.with_timezone(&mb.tz).date_naive();
+    let threshold = today - Duration::days(past);
+    let midnight = |d: NaiveDate| {
+        mb.tz
+            .from_local_datetime(&d.and_time(NaiveTime::MIN))
+            .earliest()
+            .map(|x| x.with_timezone(&Utc))
+            .unwrap_or(now)
+    };
+    let from = if past > 0 { midnight(threshold) } else { now };
+    let to = if days > 0 {
+        now + Duration::days(days)
+    } else {
+        midnight(today + Duration::days(1))
+    };
+    let mut events = fetch_events(mb, from, to, a.str("calendar"))?;
+    events.retain(|e| e.end.date_naive() >= threshold && e.start.with_timezone(&Utc) <= to);
+    events.sort_by(|x, y| (x.start, &x.title).cmp(&(y.start, &y.title)));
+    let mut seen = HashSet::new();
+    let mut out = vec![json!({"warning": CALENDAR_WARNING})];
+    for e in events {
+        if !seen.insert((
+            e.calendar.clone(),
+            e.title.clone(),
+            e.start,
+            e.end,
+            if details { e.uid.clone() } else { String::new() },
+        )) {
+            continue;
+        }
+        let mut r = json!({"calendar": e.calendar, "title": e.title, "start": iso(&e.start, e.all_day),
+                           "end": iso(&e.end, e.all_day), "all_day": e.all_day, "location": e.location,
+                           "when": when(&e.start, &e.end, e.all_day)});
+        if details {
+            r["description"] = json!(clean_text(&e.description, 4000));
+            r["uid"] = json!(e.uid);
+            r["created"] = json!(e.created);
+            r["modified"] = json!(e.modified);
+        }
+        out.push(r);
+    }
+    if out.len() == 1 {
+        out.clear();
+    }
+    Ok(Value::Array(out))
+}
+
+// ---- writing ----
+
+fn now_stamp() -> String {
+    Utc::now().format(UTC_FMT).to_string()
+}
+
+/// `(";VALUE=DATE", "20261120")` or `("", "20261120T133000Z")`.
+fn ical_value(d: &DateTime<Tz>, all_day: bool) -> (&'static str, String) {
+    if all_day {
+        (";VALUE=DATE", d.format("%Y%m%d").to_string())
+    } else {
+        ("", d.with_timezone(&Utc).format(UTC_FMT).to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn vevent(
+    uid: &str,
+    title: &str,
+    start: &DateTime<Tz>,
+    end: &DateTime<Tz>,
+    all_day: bool,
+    location: &str,
+    description: &str,
+    reminder: Option<i64>,
+    attendees: &[String],
+) -> String {
+    let (ps, s) = ical_value(start, all_day);
+    let (pe, e) = ical_value(end, all_day);
+    let now = now_stamp();
+    let mut l = vec![
+        "BEGIN:VCALENDAR".to_string(),
+        "VERSION:2.0".into(),
+        "PRODID:-//mailcp//EN".into(),
+        "BEGIN:VEVENT".into(),
+        format!("UID:{uid}"),
+        format!("DTSTAMP:{now}"),
+        format!("CREATED:{now}"),
+        format!("LAST-MODIFIED:{now}"),
+        "SEQUENCE:0".into(),
+        format!("DTSTART{ps}:{s}"),
+        format!("DTEND{pe}:{e}"),
+        format!("SUMMARY:{}", escape_text(title)),
+    ];
+    if !location.is_empty() {
+        l.push(format!("LOCATION:{}", escape_text(location)));
+    }
+    if !description.is_empty() {
+        l.push(format!("DESCRIPTION:{}", escape_text(description)));
+    }
+    for p in attendees {
+        l.push(format!("ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:{p}"));
+    }
+    if let Some(m) = reminder.filter(|m| *m >= 0) {
+        l.extend([
+            "BEGIN:VALARM".into(),
+            "ACTION:DISPLAY".into(),
+            "DESCRIPTION:Reminder".into(),
+            format!("TRIGGER:-PT{m}M"),
+            "END:VALARM".into(),
+        ]);
+    }
+    l.extend(["END:VEVENT".to_string(), "END:VCALENDAR".into()]);
+    fold_all(&l)
+}
+
+fn pick_calendar(mb: &Mailbox, name: Option<&str>) -> Res<(String, String)> {
+    let cals = mb.dav.calendars()?;
+    let tasks = |n: &str| ["tasks", "tâches", "taches"].contains(&n.trim().to_lowercase().as_str());
+    match name {
+        None => cals
+            .into_iter()
+            .find(|(_, n)| !tasks(n))
+            .ok_or_else(|| "no calendar".to_string()),
+        Some(w) => {
+            let names: Vec<String> = cals.iter().map(|(_, n)| n.clone()).collect();
+            cals.into_iter()
+                .find(|(_, n)| n.trim().eq_ignore_ascii_case(w.trim()))
+                .ok_or_else(|| format!("unknown calendar: {w}. Existing: {}", names.join(", ")))
+        }
+    }
+}
+
+fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let title = a.need("title")?;
+    let all_day = a.bool("all_day").unwrap_or(false);
+    let start = parse_when(a.need("start")?, mb.tz)?;
+    let end = match a.str("end") {
+        Some(e) => {
+            let e = parse_when(e, mb.tz)?;
+            // A whole-day event ends the next day, exclusive.
+            if all_day && e.date_naive() == start.date_naive() {
+                e + Duration::days(1)
+            } else {
+                e
+            }
+        }
+        None if all_day => start + Duration::days(1),
+        None => start + Duration::hours(1),
+    };
+    if end < start {
+        return Err("the event ends before it starts".into());
+    }
+    let (href, name) = pick_calendar(mb, a.str("calendar"))?;
+    let uid = util::uuid4();
+    let reminder = match a.int("reminder_minutes") {
+        Some(m) => Some(m),
+        None if a.value("reminder_minutes").is_some_and(Value::is_null) => None,
+        None => Some(30),
+    };
+    let body = vevent(
+        &uid,
+        title,
+        &start,
+        &end,
+        all_day,
+        a.or("location", ""),
+        a.or("description", ""),
+        reminder,
+        &a.strings("attendees").unwrap_or_default(),
+    );
+    mb.dav.put(
+        &format!("{}/{uid}.ics", href.trim_end_matches('/')),
+        &body,
+        "text/calendar; charset=utf-8",
+        None,
+        true,
+    )?;
+    Ok(json!(format!("event created in \"{name}\": {title} (uid {uid})")))
+}
+
+/// An event by its exact UID: (href, etag, ics, calendar name). The server may ignore the filter, so the UID line of
+/// each answer is checked and no other event is ever returned.
+pub fn find_event(mb: &Mailbox, uid: &str) -> Res<(String, Option<String>, String, String)> {
+    let q = event_by_uid(uid);
+    for (href, name) in mb.dav.calendars()? {
+        let Ok(items) = mb.dav.objects(&href, &q) else { continue };
+        for i in items {
+            let Some(data) = i.data else { continue };
+            if unfold(&data).split('\n').any(|l| l.trim() == format!("UID:{uid}")) {
+                return Ok((i.href, i.etag, data, name));
+            }
+        }
+    }
+    Err(format!("event not found: {uid}"))
+}
+
+/// Removes the lines of the event whose property is in `drop` and adds `add` before END:VEVENT.
+fn rewrite(ics: &str, add: &[String], drop: &[&str]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let (mut inside, mut alarm) = (false, 0);
+    for l in unfold(ics).split('\n').filter(|l| !l.is_empty()) {
+        if l.starts_with("BEGIN:VEVENT") {
+            inside = true;
+        }
+        if l.starts_with("BEGIN:VALARM") {
+            alarm += 1;
+        }
+        let name = l.split([';', ':']).next().unwrap_or("").to_ascii_uppercase();
+        if inside && alarm == 0 && drop.contains(&name.as_str()) {
+            continue;
+        }
+        if l.starts_with("END:VALARM") {
+            alarm -= 1;
+        }
+        if l.starts_with("END:VEVENT") {
+            out.extend(add.iter().cloned());
+            inside = false;
+        }
+        out.push(l.to_string());
+    }
+    fold_all(&out)
+}
+
+fn update_event(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.need("uid")?;
+    let (href, etag, ics, name) = find_event(mb, uid)?;
+    mb.backup(&format!("event-{uid}.ics"), &ics);
+    let plain = unfold(&ics);
+    let all_day = a.bool("all_day").unwrap_or_else(|| {
+        util::field_raw(&plain, "DTSTART").is_some_and(|(p, _)| p.to_ascii_uppercase().contains("VALUE=DATE"))
+    });
+    let seq = fields(&plain, "SEQUENCE")
+        .first()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map_or(1, |n| n + 1);
+    let mut add = vec![format!("LAST-MODIFIED:{}", now_stamp()), format!("SEQUENCE:{seq}")];
+    let mut drop = vec!["LAST-MODIFIED", "SEQUENCE"];
+    if let Some(t) = a.str("title") {
+        drop.push("SUMMARY");
+        add.push(format!("SUMMARY:{}", escape_text(t)));
+    }
+    if let Some(s) = a.str("start") {
+        let (p, v) = ical_value(&parse_when(s, mb.tz)?, all_day);
+        drop.push("DTSTART");
+        add.push(format!("DTSTART{p}:{v}"));
+    }
+    if let Some(e) = a.str("end") {
+        let (p, v) = ical_value(&parse_when(e, mb.tz)?, all_day);
+        drop.push("DTEND");
+        add.push(format!("DTEND{p}:{v}"));
+    }
+    for (key, prop) in [("location", "LOCATION"), ("description", "DESCRIPTION")] {
+        if let Some(v) = a.str_raw(key) {
+            drop.push(prop);
+            if !v.is_empty() {
+                add.push(format!("{prop}:{}", escape_text(v)));
+            }
+        }
+    }
+    let body = rewrite(&ics, &add, &drop);
+    mb.dav
+        .put(&href, &body, "text/calendar; charset=utf-8", etag.as_deref(), false)?;
+    Ok(json!(format!(
+        "event changed in \"{name}\" (uid {uid}). The previous version was kept."
+    )))
+}
+
+fn delete_event(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.need("uid")?;
+    let (href, etag, ics, name) = find_event(mb, uid)?;
+    mb.backup(&format!("event-{uid}.ics"), &ics);
+    mb.dav.delete(&href, etag.as_deref())?;
+    Ok(json!(format!("event deleted from \"{name}\". A copy was kept.")))
+}
+
+fn hhmm(s: &str, default: (u32, u32)) -> Res<(u32, u32)> {
+    if s.is_empty() {
+        return Ok(default);
+    }
+    let (h, m) = s
+        .split_once(':')
+        .ok_or_else(|| format!("`{s}` is not a time (HH:MM)"))?;
+    match (h.trim().parse::<u32>(), m.trim().parse::<u32>()) {
+        (Ok(h), Ok(m)) if h < 24 && m < 60 => Ok((h, m)),
+        _ => Err(format!("`{s}` is not a time (HH:MM)")),
+    }
+}
+
+fn free_slots(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let days = a.int("days").unwrap_or(7).clamp(1, 30);
+    let need = Duration::minutes(a.int("duration_minutes").unwrap_or(60).max(1));
+    let (h1, m1) = hhmm(a.or("day_start", ""), (9, 0))?;
+    let (h2, m2) = hhmm(a.or("day_end", ""), (18, 0))?;
+    let weekends = a.bool("weekends").unwrap_or(false);
+    let now = Utc::now();
+    let events = fetch_events(mb, now, now + Duration::days(days + 1), None)?;
+    let busy: Vec<(DateTime<Tz>, DateTime<Tz>)> = events
+        .iter()
+        .map(|e| {
+            let end = if e.all_day { e.end + Duration::days(1) } else { e.end };
+            (e.start, end)
+        })
+        .collect();
+    let at = |d: NaiveDate, h: u32, m: u32| {
+        mb.tz
+            .from_local_datetime(&d.and_hms_opt(h, m, 0).unwrap_or_default())
+            .earliest()
+    };
+    let today = now.with_timezone(&mb.tz).date_naive();
+    let soonest = now.with_timezone(&mb.tz) + Duration::minutes(15);
+    let mut out = Vec::new();
+    'days: for k in 0..=days {
+        let day = today + Duration::days(k);
+        if !weekends && day.weekday().num_days_from_monday() >= 5 {
+            continue;
+        }
+        let (Some(open), Some(close)) = (at(day, h1, m1), at(day, h2, m2)) else {
+            continue;
+        };
+        let mut cur = open.max(soonest);
+        let mut day_busy: Vec<_> = busy.iter().filter(|(s, e)| *e > cur && *s < close).collect();
+        day_busy.sort();
+        for (s, e) in day_busy {
+            if *s - cur >= need {
+                out.push(json!({"start": iso(&cur, false), "end": iso(s, false)}));
+            }
+            cur = cur.max(*e);
+        }
+        if close - cur >= need {
+            out.push(json!({"start": iso(&cur, false), "end": iso(&close, false)}));
+        }
+        if out.len() >= 20 {
+            break 'days;
+        }
+    }
+    out.truncate(20);
+    Ok(Value::Array(out))
+}
+
+fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.need("uid")?;
+    let attendees = a
+        .strings("attendees")
+        .filter(|v| !v.is_empty())
+        .ok_or("`attendees` is required")?;
+    let (_, _, ics, _) = find_event(mb, uid)?;
+    let plain = unfold(&ics);
+    let mut lines: Vec<String> = plain
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            let n = l.split([';', ':']).next().unwrap_or("").to_ascii_uppercase();
+            !["METHOD", "ORGANIZER", "ATTENDEE"].contains(&n.as_str())
+        })
+        .map(str::to_string)
+        .collect();
+    let v = lines.iter().position(|l| l == "VERSION:2.0").map_or(1, |i| i + 1);
+    lines.insert(v, "METHOD:REQUEST".into());
+    let end = lines
+        .iter()
+        .rposition(|l| l.to_uppercase().starts_with("END:VEVENT"))
+        .ok_or("the event is damaged")?;
+    let cn = if mb.display_name.is_empty() {
+        String::new()
+    } else {
+        format!(";CN={}", mb.display_name.replace([';', ':', ','], " "))
+    };
+    let mut add = vec![format!("ORGANIZER{cn}:mailto:{}", mb.user)];
+    add.extend(
+        attendees
+            .iter()
+            .map(|p| format!("ATTENDEE;ROLE=REQ-PARTICIPANT;RSVP=TRUE:mailto:{p}")),
+    );
+    lines.splice(end..end, add);
+    let title = fields(&plain, "SUMMARY").into_iter().next().unwrap_or_default();
+    let message = a
+        .str("message")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Invitation: {title}"));
+    let dests = super::mail::send_with_file(
+        mb,
+        &attendees.join(", "),
+        &format!("Invitation: {title}"),
+        &message,
+        "invitation.ics",
+        fold_all(&lines).into_bytes(),
+        "text/calendar; method=REQUEST; charset=utf-8",
+    )?;
+    Ok(json!(format!(
+        "invitation sent to {} for \"{title}\"",
+        dests.join(", ")
+    )))
+}
+
+#[allow(dead_code)]
+fn _keep(_: &str) -> String {
+    unescape_text("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Timelike;
+
+    const PARIS: Tz = chrono_tz::Europe::Paris;
+
+    #[test]
+    fn reads_dates() {
+        let (d, all) = ical_date("", "20261126T130000Z", PARIS).expect("utc");
+        assert!(!all);
+        assert_eq!(d.hour(), 14);
+        let (d, all) = ical_date(";VALUE=DATE", "20261126", PARIS).expect("day");
+        assert!(all);
+        assert_eq!(d.format("%Y-%m-%d").to_string(), "2026-11-26");
+        let (d, _) = ical_date(";TZID=America/New_York", "20261126T090000", PARIS).expect("tzid");
+        assert_eq!(d.hour(), 15);
+    }
+
+    #[test]
+    fn reads_what_the_assistant_writes() {
+        assert_eq!(parse_when("2026-11-26T14:30", PARIS).expect("local").hour(), 14);
+        assert_eq!(parse_when("2026-11-26T14:30:00Z", PARIS).expect("utc").hour(), 15);
+        assert!(parse_when("next friday", PARIS).is_err());
+    }
+
+    #[test]
+    fn expanded_events_and_alarms() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:abc\r\nDTSTART:20261126T130000Z\r\nDTEND:20261126T140000Z\r\nSUMMARY:Team\\, weekly\r\nBEGIN:VALARM\r\nTRIGGER:-PT30M\r\nDESCRIPTION:ring\r\nEND:VALARM\r\nDESCRIPTION:Agenda\\nitems\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let e = parse_events(ics, "Work", PARIS).remove(0);
+        assert_eq!(e.title, "Team, weekly");
+        assert_eq!(e.description, "Agenda\nitems");
+        assert_eq!(e.uid, "abc");
+    }
+
+    #[test]
+    fn an_all_day_event_ends_the_day_before_its_exclusive_end() {
+        let ics =
+            "BEGIN:VEVENT\nUID:x\nDTSTART;VALUE=DATE:20261126\nDTEND;VALUE=DATE:20261128\nSUMMARY:Trip\nEND:VEVENT";
+        let e = parse_events(ics, "C", PARIS).remove(0);
+        assert_eq!(iso(&e.end, true), "2026-11-27");
+    }
+
+    #[test]
+    fn rewriting_keeps_alarms_and_replaces_fields() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nSUMMARY:Old\r\nBEGIN:VALARM\r\nSUMMARY:keep\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let out = rewrite(ics, &["SUMMARY:New".into()], &["SUMMARY"]);
+        assert!(out.contains("SUMMARY:New") && out.contains("SUMMARY:keep") && !out.contains("SUMMARY:Old"));
+    }
+
+    #[test]
+    fn a_created_event_reads_back() {
+        let s = parse_when("2026-11-26T14:00", PARIS).expect("s");
+        let body = vevent(
+            "u1",
+            "Dentist; 2nd",
+            &s,
+            &(s + Duration::hours(1)),
+            false,
+            "",
+            "",
+            Some(30),
+            &[],
+        );
+        let e = parse_events(&body, "C", PARIS).remove(0);
+        assert_eq!(
+            (e.title.as_str(), e.start.hour(), e.end.hour()),
+            ("Dentist; 2nd", 14, 15)
+        );
+    }
+}

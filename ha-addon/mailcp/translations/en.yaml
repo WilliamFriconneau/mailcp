@@ -1,0 +1,37 @@
+configuration:
+  timezone:
+    name: Time zone
+    description: The time zone events and tasks are read and written in (for example Europe/Paris). A mailbox can override it.
+  public_url:
+    name: Public address
+    description: The address Claude on the web reaches this server at, without a path (for example https://mail.example.ts.net). Needed for sign-in.
+  consent_url:
+    name: Private address of the page
+    description: Optional. The address of the page from your private network (Tailscale serve on port 8796). Shown on the page.
+  identity_trust:
+    name: Trusted proxy addresses
+    description: The addresses of the machine running Tailscale serve. Only requests from them are believed when they say which Tailscale user is visiting.
+  tailnet_users:
+    name: Tailscale users
+    description: Tailscale logins allowed to use the page, one per line. Write login=person to give the page of an existing person (a Home Assistant user name); without it the login is its own person.
+  admins:
+    name: Administrators
+    description: People (Home Assistant user names) who also see and can revoke every connection.
+  extra_redirects:
+    name: More redirect addresses
+    description: Return addresses of other assistants allowed to register, besides Claude, ChatGPT and Le Chat.
+  imap_host:
+    name: Default IMAP server
+    description: Used by a mailbox that does not name its own. mailbox.org by default.
+  imap_port:
+    name: Default IMAP port
+  smtp_host:
+    name: Default SMTP server
+  smtp_port:
+    name: Default SMTP port
+  dav_url:
+    name: Default calendar and contacts server
+    description: A CalDAV and CardDAV address starting with https://.
+  accounts:
+    name: Mailboxes
+    description: Mailboxes set here (the people can also add their own on the page). person is the Home Assistant user name that owns it.

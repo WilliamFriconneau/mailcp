@@ -1,0 +1,238 @@
+//! HTTP in and out without a socket in the way of the logic: a request and a response are plain values, and a
+//! small server loop (one thread per request) turns them into bytes.
+
+use crate::util;
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::Arc;
+
+const MAX_BODY: u64 = 14 * 1024 * 1024;
+
+/// Which door the request came through, and what that door proves about the visitor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The public address: nothing is believed about the visitor.
+    Public,
+    /// Behind Tailscale serve: the tailnet login, if the sender is the trusted proxy.
+    Tailnet(Option<String>),
+    /// Behind Home Assistant ingress: the Home Assistant user name, if the sender is the trusted proxy.
+    Ingress(Option<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Req {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    /// Lowercase names.
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub ip: String,
+    pub origin: Origin,
+}
+
+impl Req {
+    pub fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map_or("", String::as_str)
+    }
+
+    pub fn form(&self) -> HashMap<String, String> {
+        util::form(&String::from_utf8_lossy(&self.body))
+    }
+
+    pub fn json(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+
+    /// `Authorization: Bearer …`
+    pub fn bearer(&self) -> Option<String> {
+        let h = self.header("authorization").trim();
+        let (scheme, token) = h.split_once(' ')?;
+        (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim().to_string())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Resp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Resp {
+    pub fn json(status: u16, v: &serde_json::Value) -> Resp {
+        Resp {
+            status,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("Cache-Control".into(), "no-store".into()),
+            ],
+            body: v.to_string().into_bytes(),
+        }
+    }
+
+    pub fn html(status: u16, body: String) -> Resp {
+        Resp {
+            status,
+            headers: vec![
+                ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                ("Cache-Control".into(), "no-store".into()),
+                ("X-Frame-Options".into(), "DENY".into()),
+                ("Referrer-Policy".into(), "no-referrer".into()),
+                (
+                    "Content-Security-Policy".into(),
+                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'".into(),
+                ),
+            ],
+            body: body.into_bytes(),
+        }
+    }
+
+    pub fn text(status: u16, body: &str) -> Resp {
+        Resp {
+            status,
+            headers: vec![("Content-Type".into(), "text/plain; charset=utf-8".into())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn empty(status: u16) -> Resp {
+        Resp {
+            status,
+            headers: vec![],
+            body: vec![],
+        }
+    }
+
+    pub fn redirect(to: &str) -> Resp {
+        Resp::empty(302).with("Location", to)
+    }
+
+    pub fn with(mut self, name: &str, value: &str) -> Resp {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+pub type Handler = Arc<dyn Fn(Req) -> Resp + Send + Sync>;
+
+/// What a listener believes about the proxy in front of it.
+#[derive(Clone)]
+pub struct Door {
+    pub kind: DoorKind,
+    /// Addresses whose identity headers are believed.
+    pub trusted: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DoorKind {
+    Public,
+    Tailnet,
+    Ingress,
+}
+
+fn peer_ip(rq: &tiny_http::Request) -> String {
+    rq.remote_addr().map(|a| a.ip().to_string()).unwrap_or_default()
+}
+
+fn is_private(ip: &str) -> bool {
+    ip.parse::<std::net::IpAddr>().is_ok_and(|a| match a {
+        std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(),
+        std::net::IpAddr::V6(v) => v.is_loopback() || (v.segments()[0] & 0xfe00) == 0xfc00,
+    })
+}
+
+type Built = Result<(tiny_http::Request, Req), Box<(tiny_http::Request, Resp)>>;
+
+fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
+    let mut headers = HashMap::new();
+    for h in rq.headers() {
+        headers.insert(
+            h.field.as_str().as_str().to_ascii_lowercase(),
+            h.value.as_str().to_string(),
+        );
+    }
+    let url = rq.url().to_string();
+    let (path, q) = url.split_once('?').unwrap_or((&url, ""));
+    let (path, query) = (util::percent_decode(path), util::form(q));
+    let mut body = Vec::new();
+    if let Some(n) = rq.body_length()
+        && n as u64 > MAX_BODY
+    {
+        return Err(Box::new((rq, Resp::text(413, "request too large"))));
+    }
+    let _ = rq.as_reader().take(MAX_BODY + 1).read_to_end(&mut body);
+    if body.len() as u64 > MAX_BODY {
+        return Err(Box::new((rq, Resp::text(413, "request too large"))));
+    }
+    let peer = peer_ip(&rq);
+    let trusted = door.trusted.iter().any(|t| t == &peer);
+    // Behind a proxy the visitor's address is in X-Forwarded-For; it is only believed from a private sender.
+    let ip = if is_private(&peer) {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.split(',').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(peer.clone())
+    } else {
+        peer.clone()
+    };
+    let origin = match door.kind {
+        DoorKind::Public => Origin::Public,
+        DoorKind::Tailnet => Origin::Tailnet(
+            trusted
+                .then(|| headers.get("tailscale-user-login").map(|s| s.to_lowercase()))
+                .flatten()
+                .filter(|s| !s.is_empty()),
+        ),
+        DoorKind::Ingress => Origin::Ingress(
+            trusted
+                .then(|| {
+                    headers
+                        .get("x-remote-user-name")
+                        .or_else(|| headers.get("x-remote-user-id"))
+                        .map(|s| s.to_lowercase())
+                })
+                .flatten()
+                .filter(|s| !s.is_empty()),
+        ),
+    };
+    let req = Req {
+        method: rq.method().as_str().to_ascii_uppercase(),
+        path,
+        query,
+        headers,
+        body,
+        ip,
+        origin,
+    };
+    Ok((rq, req))
+}
+
+fn send(rq: tiny_http::Request, r: Resp) {
+    let mut response = tiny_http::Response::from_data(r.body).with_status_code(r.status);
+    for (k, v) in r.headers {
+        if let Ok(h) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+            response.add_header(h);
+        }
+    }
+    let _ = rq.respond(response);
+}
+
+/// Serves forever: one thread per request, so a slow mailbox never holds the others.
+pub fn serve(listen: &str, door: Door, handler: Handler) -> Result<(), String> {
+    let server = tiny_http::Server::http(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
+    for rq in server.incoming_requests() {
+        let (door, handler) = (door.clone(), handler.clone());
+        std::thread::spawn(move || match build(rq, &door) {
+            Ok((rq, req)) => {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(req)))
+                    .unwrap_or_else(|_| Resp::text(500, "internal error"));
+                send(rq, r);
+            }
+            Err(b) => send(b.0, b.1),
+        });
+    }
+    Ok(())
+}

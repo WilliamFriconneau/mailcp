@@ -1,0 +1,37 @@
+[package]
+name = "mailcp"
+version = "20261126.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "AGPL-3.0-or-later"
+description = "An MCP server for one mailbox: mail (IMAP/SMTP), calendars and tasks (CalDAV), contacts (CardDAV), reachable by Claude on the web through OAuth"
+repository = "https://github.com/WilliamFriconneau/mailcp"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "ring", "webpki-roots"] }
+mail-parser = "1"
+quick-xml = "0.42"
+rand = "0.9"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tiny_http = "0.12"
+webpki-roots = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

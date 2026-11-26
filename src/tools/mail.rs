@@ -1,0 +1,1046 @@
+//! Mail tools: read, search, draft, send, reply, forward, sort, and the folders.
+
+use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, opt, req};
+use crate::imap::{self, Imap, Seg, t};
+use crate::util::{self, Res};
+use base64::Engine as _;
+use lettre::address::Envelope;
+use lettre::message::header::{self, ContentType};
+use lettre::message::{Attachment, Mailboxes, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{Address, Message, SmtpTransport, Transport};
+use mail_parser::MessageParser;
+use serde_json::{Value, json};
+use std::str::FromStr;
+use std::time::Duration;
+
+pub fn tools() -> Vec<Tool> {
+    use Kind::*;
+    macro_rules! tool {
+        ($name:literal, $kind:expr, $desc:literal, [$($p:expr),*], $f:expr) => {
+            Tool { name: $name, area: "mail", kind: $kind, description: $desc, params: vec![$($p),*], run: $f }
+        };
+    }
+    vec![
+        tool!(
+            "list_mails",
+            Read,
+            "List the recent mails of a folder (sender, subject, date, read or not, uid), newest first. Does not mark anything as read.",
+            [
+                opt("folder", "string", "Folder name, INBOX by default"),
+                opt("days", "integer", "How many days back, 3 by default"),
+                opt("unread_only", "boolean", "Only unread mails"),
+                opt(
+                    "limit",
+                    "integer",
+                    "At most this many mails, 25 by default, 100 at most"
+                )
+            ],
+            list_mails
+        ),
+        tool!(
+            "search_mails",
+            Read,
+            "Search mails by sender, recipient, subject, text, dates, flags. Returns uid, date, sender, subject, read or not, newest first.",
+            [
+                opt(
+                    "text",
+                    "string",
+                    "Text to find anywhere in the mail (sender, subject, body)"
+                ),
+                opt("from", "string", "Sender contains"),
+                opt("to", "string", "Recipient contains"),
+                opt("subject", "string", "Subject contains"),
+                opt("since", "string", "From this day on, YYYY-MM-DD"),
+                opt("before", "string", "Before this day, YYYY-MM-DD"),
+                opt("unread", "boolean", "Only unread mails"),
+                opt("flagged", "boolean", "Only starred mails"),
+                opt("has_attachments", "boolean", "Only mails with attachments"),
+                opt("folder", "string", "Folder name, INBOX by default"),
+                opt("limit", "integer", "At most this many, 30 by default, 100 at most")
+            ],
+            search_mails
+        ),
+        tool!(
+            "read_mail",
+            Read,
+            "Read one mail (headers and text, 12000 characters at most) without marking it as read. Attachments: get_attachments.",
+            [
+                req("uid", "string", "The uid from list_mails or search_mails"),
+                opt("folder", "string", "Folder name, INBOX by default")
+            ],
+            read_mail
+        ),
+        tool!(
+            "get_attachments",
+            Read,
+            "List the attachments of a mail (name, type, size). With `name`, also returns that attachment's content in base64 (5 MB at most).",
+            [
+                req("uid", "string", "The uid of the mail"),
+                opt("name", "string", "Name of the attachment to download"),
+                opt("folder", "string", "Folder name, INBOX by default")
+            ],
+            get_attachments
+        ),
+        tool!(
+            "create_draft",
+            Write,
+            "Put a draft in the Drafts folder (send it later with send_draft). Nothing is sent.",
+            [
+                req("to", "string", "One or more addresses, comma separated"),
+                req("subject", "string", "Subject"),
+                req("body", "string", "Plain text body"),
+                opt("cc", "string", "Copy, comma separated"),
+                opt(
+                    "reply_to_uid",
+                    "string",
+                    "The uid of the mail this answers (keeps the thread)"
+                ),
+                opt("folder", "string", "Folder of the mail answered, INBOX by default")
+            ],
+            create_draft
+        ),
+        tool!(
+            "send_mail",
+            Send,
+            "Send a mail from this mailbox. A copy is kept in Sent.",
+            [
+                req("to", "string", "One or more addresses, comma separated"),
+                req("subject", "string", "Subject"),
+                req("body", "string", "Plain text body"),
+                opt("cc", "string", "Copy, comma separated"),
+                opt("bcc", "string", "Hidden copy, comma separated"),
+                opt("html", "string", "A formatted version of the body"),
+                opt(
+                    "attachments",
+                    "attachments",
+                    "Files to attach: {name, content_base64, type}"
+                )
+            ],
+            send_mail
+        ),
+        tool!(
+            "reply_mail",
+            Send,
+            "Reply to a mail (same thread, the original quoted). Marks the original as answered.",
+            [
+                req("uid", "string", "The uid of the mail to answer"),
+                req("body", "string", "Plain text body of the reply"),
+                opt("reply_all", "boolean", "Also answer the other recipients"),
+                opt("folder", "string", "Folder of the mail, INBOX by default"),
+                opt("html", "string", "A formatted version of the reply"),
+                opt("attachments", "attachments", "Files to attach")
+            ],
+            reply_mail
+        ),
+        tool!(
+            "forward_mail",
+            Send,
+            "Forward a mail with its attachments to one or more addresses.",
+            [
+                req("uid", "string", "The uid of the mail"),
+                req("to", "string", "One or more addresses, comma separated"),
+                opt("comment", "string", "A line written above the forwarded mail"),
+                opt("folder", "string", "Folder of the mail, INBOX by default")
+            ],
+            forward_mail
+        ),
+        tool!(
+            "send_draft",
+            Send,
+            "Send a draft that is already in Drafts, then remove it from Drafts.",
+            [req("uid", "string", "The uid of the draft in Drafts")],
+            send_draft
+        ),
+        tool!(
+            "list_folders",
+            Read,
+            "List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive).",
+            [],
+            list_folders
+        ),
+        tool!(
+            "create_folder",
+            Write,
+            "Create a mail folder (a sub-folder is written Parent/Child).",
+            [req("name", "string", "Folder name")],
+            create_folder
+        ),
+        tool!(
+            "rename_folder",
+            Write,
+            "Rename a mail folder.",
+            [req("from", "string", "Current name"), req("to", "string", "New name")],
+            rename_folder
+        ),
+        tool!(
+            "delete_folder",
+            Write,
+            "Delete a mail folder, only if it is empty (move or archive its mails first).",
+            [req("name", "string", "Folder name")],
+            delete_folder
+        ),
+        tool!(
+            "move_mail",
+            Write,
+            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role.",
+            [
+                req("uid", "string", "The uid of the mail"),
+                req("to", "string", "Destination folder"),
+                opt("folder", "string", "Current folder, INBOX by default")
+            ],
+            move_mail
+        ),
+        tool!(
+            "archive_mail",
+            Write,
+            "Move a mail to Archive (created if missing).",
+            [
+                req("uid", "string", "The uid of the mail"),
+                opt("folder", "string", "Current folder, INBOX by default")
+            ],
+            archive_mail
+        ),
+        tool!(
+            "trash_mail",
+            Write,
+            "Move a mail to the trash. It is not erased: it can be found there.",
+            [
+                req("uid", "string", "The uid of the mail"),
+                opt("folder", "string", "Current folder, INBOX by default")
+            ],
+            trash_mail
+        ),
+        tool!(
+            "mark_mail",
+            Write,
+            "Mark a mail read or unread, starred or not. A parameter left out changes nothing.",
+            [
+                req("uid", "string", "The uid of the mail"),
+                opt("read", "boolean", "true: read, false: unread"),
+                opt("flagged", "boolean", "true: starred, false: not starred"),
+                opt("folder", "string", "Folder, INBOX by default")
+            ],
+            mark_mail
+        ),
+        tool!(
+            "mark_folder_read",
+            Write,
+            "Mark every mail of a folder as read.",
+            [opt("folder", "string", "Folder, INBOX by default")],
+            mark_folder_read
+        ),
+        tool!(
+            "tag_mail",
+            Write,
+            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore).",
+            [
+                req("uid", "string", "The uid of the mail"),
+                req("label", "string", "The label"),
+                opt("remove", "boolean", "true to remove it"),
+                opt("folder", "string", "Folder, INBOX by default")
+            ],
+            tag_mail
+        ),
+        tool!(
+            "mailbox_quota",
+            Read,
+            "Space used and available in the mailbox, if the server says.",
+            [],
+            quota
+        ),
+    ]
+}
+
+// ---- helpers ----
+
+fn folder_arg<'a>(a: &'a Args) -> &'a str {
+    a.or("folder", "INBOX")
+}
+
+/// Opens the folder: `write` selects it for changes.
+fn open(mb: &Mailbox, folder: &str, write: bool) -> Res<crate::imap::Lease> {
+    let mut c = mb.imap()?;
+    c.select(folder, write)?;
+    Ok(c)
+}
+
+fn parse(raw: &[u8]) -> Res<mail_parser::Message<'_>> {
+    MessageParser::new()
+        .parse(raw)
+        .ok_or_else(|| "this mail cannot be read".to_string())
+}
+
+fn display(l: Option<mail_parser::AddressList<'_>>) -> String {
+    l.map(|l| {
+        l.mailboxes()
+            .map(|m| match (m.name().filter(|n| !n.is_empty()), m.address()) {
+                (Some(n), Some(a)) => format!("{n} <{a}>"),
+                (None, Some(a)) => a.to_string(),
+                (Some(n), None) => n.to_string(),
+                (None, None) => String::new(),
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+    .unwrap_or_default()
+}
+
+fn addresses(l: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
+    l.map(|l| l.mailboxes().filter_map(|m| m.address().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn heads_json(c: &mut Imap, uids: &[u32]) -> Res<Value> {
+    let mut out = Vec::new();
+    for h in c.fetch_headers(uids)? {
+        let m = MessageParser::new().parse_headers(&h.raw);
+        let (date, from, to, subject) = match &m {
+            Some(m) => (
+                m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
+                display(m.from()),
+                display(m.to()),
+                m.subject().unwrap_or("").to_string(),
+            ),
+            None => Default::default(),
+        };
+        out.push(
+            json!({"uid": h.uid, "date": date, "from": from, "to": to, "subject": subject,
+                        "read": h.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
+                        "starred": h.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"))}),
+        );
+    }
+    out.reverse();
+    Ok(Value::Array(out))
+}
+
+fn imap_date(day: &str) -> Res<String> {
+    let d = chrono::NaiveDate::parse_from_str(&day[..day.len().min(10)], "%Y-%m-%d")
+        .map_err(|_| format!("`{day}` is not a date (use YYYY-MM-DD)"))?;
+    Ok(d.format("%d-%b-%Y").to_string())
+}
+
+fn limit_of(a: &Args, default: i64) -> usize {
+    a.int("limit").unwrap_or(default).clamp(1, 100) as usize
+}
+
+fn last_n(mut v: Vec<u32>, n: usize) -> Vec<u32> {
+    if v.len() > n {
+        v.drain(..v.len() - n);
+    }
+    v
+}
+
+// ---- reading ----
+
+fn list_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let mut c = open(mb, folder_arg(a), false)?;
+    let days = a.int("days").unwrap_or(3).max(1);
+    let since = (chrono::Utc::now() - chrono::Duration::days(days))
+        .format("%d-%b-%Y")
+        .to_string();
+    let unread = if a.bool("unread_only").unwrap_or(false) {
+        " UNSEEN"
+    } else {
+        ""
+    };
+    let uids = c.uid_search(vec![imap::t(&format!("SINCE {since}{unread}"))])?;
+    heads_json(&mut c, &last_n(uids, limit_of(a, 25)))
+}
+
+fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let mut c = open(mb, folder_arg(a), false)?;
+    let mut crit: Vec<Seg> = vec![t("CHARSET UTF-8")];
+    let flag = |crit: &mut Vec<Seg>, s: &str| crit.push(Seg::T(format!(" {s}")));
+    if let Some(d) = a.str("since") {
+        flag(&mut crit, &format!("SINCE {}", imap_date(d)?));
+    }
+    if let Some(d) = a.str("before") {
+        flag(&mut crit, &format!("BEFORE {}", imap_date(d)?));
+    }
+    if a.bool("unread").unwrap_or(false) {
+        flag(&mut crit, "UNSEEN");
+    }
+    if a.bool("flagged").unwrap_or(false) {
+        flag(&mut crit, "FLAGGED");
+    }
+    for (key, name) in [("from", "FROM"), ("to", "TO"), ("subject", "SUBJECT"), ("text", "TEXT")] {
+        if let Some(v) = a.str(key) {
+            flag(&mut crit, name);
+            crit.push(t(" "));
+            crit.extend(imap::string(v));
+        }
+    }
+    if a.bool("has_attachments").unwrap_or(false) {
+        flag(&mut crit, "HEADER Content-Type \"multipart/mixed\"");
+    }
+    if crit.len() == 1 {
+        flag(&mut crit, "ALL");
+    }
+    let uids = c.uid_search(crit)?;
+    heads_json(&mut c, &last_n(uids, limit_of(a, 30)))
+}
+
+fn body_of(m: &mail_parser::Message<'_>) -> String {
+    m.body_text(0).map(|b| b.into_owned()).unwrap_or_default()
+}
+
+fn attachments_of<'m>(m: &'m mail_parser::Message<'m>) -> Vec<mail_parser::MessagePart<'m>> {
+    m.attachments().filter(|p| p.attachment_name().is_some()).collect()
+}
+
+fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let folder = folder_arg(a);
+    let mut c = open(mb, folder, false)?;
+    let h = c
+        .fetch_message(uid)?
+        .ok_or_else(|| format!("mail {uid} not found in {folder}"))?;
+    let m = parse(&h.raw)?;
+    let names: Vec<String> = attachments_of(&m)
+        .iter()
+        .filter_map(|p| p.attachment_name().map(str::to_string))
+        .collect();
+    let text = [
+        MAIL_WARNING.to_string(),
+        format!("From: {}", display(m.from())),
+        format!("To: {}", display(m.to())),
+        format!("Cc: {}", display(m.cc())),
+        format!("Date: {}", m.date().map(|d| d.to_rfc822()).unwrap_or_default()),
+        format!("Subject: {}", m.subject().unwrap_or("")),
+        format!(
+            "Attachments: {}",
+            if names.is_empty() {
+                "none".into()
+            } else {
+                names.join(", ")
+            }
+        ),
+        String::new(),
+        util::plain_text(&body_of(&m), 12000),
+    ]
+    .join("\n");
+    Ok(Value::String(text))
+}
+
+fn get_attachments(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let wanted = a.str("name");
+    let mut c = open(mb, folder_arg(a), false)?;
+    let h = c.fetch_message(uid)?.ok_or_else(|| format!("mail {uid} not found"))?;
+    drop(c);
+    let m = parse(&h.raw)?;
+    let mut out = Vec::new();
+    for p in attachments_of(&m) {
+        let name = p.attachment_name().unwrap_or("").to_string();
+        let data = p.decoded();
+        let ty = p
+            .content_type()
+            .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let mut r = json!({"name": name, "type": ty, "size": data.len()});
+        if wanted == Some(name.as_str()) {
+            if data.len() <= mb.max_attachment {
+                r["content_base64"] = json!(base64::engine::general_purpose::STANDARD.encode(&*data));
+            } else {
+                r["error"] = json!(format!("more than {} MB", mb.max_attachment / 1_000_000));
+            }
+        }
+        out.push(r);
+    }
+    Ok(Value::Array(out))
+}
+
+// ---- composing and sending ----
+
+struct Att {
+    name: String,
+    data: Vec<u8>,
+    ty: String,
+}
+
+struct Out<'a> {
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: String,
+    html: String,
+    attachments: Vec<Att>,
+    in_reply_to: String,
+    references: String,
+    extra: Option<&'a str>,
+}
+
+fn attachments_arg(mb: &Mailbox, a: &Args) -> Res<Vec<Att>> {
+    let mut out = Vec::new();
+    if let Some(Value::Array(list)) = a.value("attachments") {
+        for item in list {
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or("an attachment needs a `name`")?;
+            let b64 = item
+                .get("content_base64")
+                .and_then(Value::as_str)
+                .ok_or("an attachment needs `content_base64`")?;
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|_| format!("`content_base64` of {name} is not valid base64"))?;
+            if data.len() > mb.max_attachment {
+                return Err(format!(
+                    "attachment too big (over {} MB): {name}",
+                    mb.max_attachment / 1_000_000
+                ));
+            }
+            out.push(Att {
+                name: name.to_string(),
+                data,
+                ty: item
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("application/octet-stream")
+                    .to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn mailboxes(s: &str) -> Res<Mailboxes> {
+    Mailboxes::from_str(s).map_err(|e| format!("bad address list `{s}`: {e}"))
+}
+
+fn sender(mb: &Mailbox) -> Res<lettre::message::Mailbox> {
+    let addr = Address::from_str(&mb.user).map_err(|e| format!("`{}` is not an address: {e}", mb.user))?;
+    Ok(lettre::message::Mailbox::new(
+        Some(mb.display_name.clone()).filter(|n| !n.is_empty()),
+        addr,
+    ))
+}
+
+fn compose(mb: &Mailbox, o: &Out) -> Res<Message> {
+    let domain = mb.user.rsplit('@').next().unwrap_or("localhost");
+    let mut b = Message::builder()
+        .from(sender(mb)?)
+        .subject(o.subject.clone())
+        .date_now()
+        .message_id(Some(format!("<{}@{domain}>", util::uuid4())));
+    if !o.to.is_empty() {
+        b = b.mailbox(header::To::from(mailboxes(&o.to)?));
+    }
+    if !o.cc.is_empty() {
+        b = b.mailbox(header::Cc::from(mailboxes(&o.cc)?));
+    }
+    if !o.bcc.is_empty() {
+        b = b.mailbox(header::Bcc::from(mailboxes(&o.bcc)?));
+    }
+    if !o.in_reply_to.is_empty() {
+        b = b.in_reply_to(o.in_reply_to.clone());
+    }
+    if !o.references.is_empty() {
+        b = b.references(o.references.clone());
+    }
+    let text = |s: &str| SinglePart::plain(s.to_string());
+    let msg = if o.attachments.is_empty() {
+        if o.html.is_empty() {
+            b.header(ContentType::TEXT_PLAIN).body(o.body.clone())
+        } else {
+            b.multipart(MultiPart::alternative_plain_html(o.body.clone(), o.html.clone()))
+        }
+    } else {
+        let mut mixed = if o.html.is_empty() {
+            MultiPart::mixed().singlepart(text(&o.body))
+        } else {
+            MultiPart::mixed().multipart(MultiPart::alternative_plain_html(o.body.clone(), o.html.clone()))
+        };
+        for att in &o.attachments {
+            let ty = ContentType::parse(&att.ty)
+                .unwrap_or_else(|_| ContentType::parse("application/octet-stream").unwrap_or(ContentType::TEXT_PLAIN));
+            mixed = mixed.singlepart(Attachment::new(att.name.clone()).body(att.data.clone(), ty));
+        }
+        b.multipart(mixed)
+    };
+    let msg = msg.map_err(|e| format!("cannot build the mail: {e}"))?;
+    let _ = o.extra;
+    Ok(msg)
+}
+
+/// The raw message without any Bcc header: that one is for the envelope only.
+fn without_bcc(raw: &[u8]) -> Vec<u8> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+    let (head, rest) = raw.split_at(split);
+    let head = String::from_utf8_lossy(head).into_owned();
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in head.split("\r\n") {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if skipping {
+                continue;
+            }
+        } else {
+            skipping = line.to_ascii_lowercase().starts_with("bcc:");
+            if skipping {
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    let mut v = out.trim_end_matches("\r\n").as_bytes().to_vec();
+    v.extend_from_slice(rest);
+    v
+}
+
+fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
+    Ok(SmtpTransport::relay(&mb.smtp_host)
+        .map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?
+        .port(mb.smtp_port)
+        .credentials(Credentials::new(mb.login.user.clone(), mb.login.password.clone()))
+        .timeout(Some(Duration::from_secs(60)))
+        .build())
+}
+
+/// Sends an already formatted message to the envelope, and keeps a copy in Sent.
+fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Vec<String>> {
+    let dests: Vec<String> = envelope.to().iter().map(ToString::to_string).collect();
+    if dests.is_empty() {
+        return Err("no recipient".into());
+    }
+    transport(mb)?
+        .send_raw(envelope, raw)
+        .map_err(|e| format!("the server refused the mail: {e}"))?;
+    let mut c = mb.imap()?;
+    let sent = c.special("\\Sent", "Sent")?;
+    // The mail is gone already; a failed copy must not look like a failed send.
+    if let Err(e) = c.append(&sent, "\\Seen", raw) {
+        eprintln!("copy to {sent} failed: {e}");
+    }
+    Ok(dests)
+}
+
+fn send(mb: &Mailbox, o: &Out) -> Res<Vec<String>> {
+    let msg = compose(mb, o)?;
+    let raw = without_bcc(&msg.formatted());
+    deliver(mb, msg.envelope(), &raw)
+}
+
+/// Sends a short text mail with one file attached (an invitation, say) and returns the recipients.
+pub fn send_with_file(
+    mb: &Mailbox,
+    to: &str,
+    subject: &str,
+    body: &str,
+    name: &str,
+    data: Vec<u8>,
+    ty: &str,
+) -> Res<Vec<String>> {
+    send(
+        mb,
+        &Out {
+            to: to.into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: subject.into(),
+            body: body.into(),
+            html: String::new(),
+            attachments: vec![Att {
+                name: name.into(),
+                data,
+                ty: ty.into(),
+            }],
+            in_reply_to: String::new(),
+            references: String::new(),
+            extra: None,
+        },
+    )
+}
+
+fn send_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let o = Out {
+        to: a.need("to")?.into(),
+        cc: a.or("cc", "").into(),
+        bcc: a.or("bcc", "").into(),
+        subject: a.str_raw("subject").unwrap_or("").into(),
+        body: a.str_raw("body").unwrap_or("").into(),
+        html: a.or("html", "").into(),
+        attachments: attachments_arg(mb, a)?,
+        in_reply_to: String::new(),
+        references: String::new(),
+        extra: None,
+    };
+    let d = send(mb, &o)?;
+    Ok(json!(format!("mail sent to {}: \"{}\"", d.join(", "), o.subject)))
+}
+
+fn quote(m: &mail_parser::Message<'_>) -> String {
+    let body = util::plain_text(&body_of(m), 6000);
+    format!(
+        "\n\nOn {}, {} wrote:\n{}",
+        m.date().map(|d| d.to_rfc822()).unwrap_or_default(),
+        display(m.from()),
+        body.split('\n')
+            .map(|l| format!("> {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    )
+}
+
+fn prefixed(subject: &str, prefixes: &[&str], add: &str) -> String {
+    let low = subject.trim_start().to_lowercase();
+    if prefixes.iter().any(|p| low.starts_with(p)) {
+        subject.to_string()
+    } else {
+        format!("{add} {subject}")
+    }
+}
+
+fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let mut c = open(mb, folder_arg(a), true)?;
+    let h = c.fetch_message(uid)?.ok_or_else(|| format!("mail {uid} not found"))?;
+    let m = parse(&h.raw)?;
+    let reply_to = addresses(m.reply_to());
+    let to = if reply_to.is_empty() {
+        addresses(m.from())
+    } else {
+        reply_to
+    };
+    let me = mb.user.to_lowercase();
+    let cc: Vec<String> = if a.bool("reply_all").unwrap_or(false) {
+        addresses(m.to())
+            .into_iter()
+            .chain(addresses(m.cc()))
+            .filter(|x| x.to_lowercase() != me && !to.contains(x))
+            .collect()
+    } else {
+        vec![]
+    };
+    let id = m
+        .message_id()
+        .map(|i| format!("<{}>", i.trim_matches(['<', '>'])))
+        .unwrap_or_default();
+    let refs = m
+        .references()
+        .map(|r| {
+            r.iter()
+                .map(|x| format!("<{}>", x.trim_matches(['<', '>'])))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let subject = prefixed(m.subject().unwrap_or(""), &["re:", "réf:", "ref:"], "Re:");
+    let o = Out {
+        to: to.join(", "),
+        cc: cc.join(", "),
+        bcc: String::new(),
+        subject: subject.clone(),
+        body: format!("{}{}", a.str_raw("body").unwrap_or(""), quote(&m)),
+        html: a.or("html", "").into(),
+        attachments: attachments_arg(mb, a)?,
+        in_reply_to: id.clone(),
+        references: format!("{refs} {id}").trim().to_string(),
+        extra: None,
+    };
+    let dests = send(mb, &o)?;
+    c.store(uid, "+FLAGS", "\\Answered")?;
+    Ok(json!(format!("reply sent to {}: \"{subject}\"", dests.join(", "))))
+}
+
+fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let mut c = open(mb, folder_arg(a), true)?;
+    let h = c.fetch_message(uid)?.ok_or_else(|| format!("mail {uid} not found"))?;
+    let m = parse(&h.raw)?;
+    let mut atts = Vec::new();
+    for p in attachments_of(&m) {
+        let data = p.decoded().into_owned();
+        if data.len() <= mb.max_attachment {
+            atts.push(Att {
+                name: p.attachment_name().unwrap_or("attachment").to_string(),
+                ty: p
+                    .content_type()
+                    .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                data,
+            });
+        }
+    }
+    let n = atts.len();
+    let subject = prefixed(m.subject().unwrap_or(""), &["fwd:", "fw:", "tr:"], "Fwd:");
+    let head = format!(
+        "\n\n---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n\n",
+        display(m.from()),
+        m.date().map(|d| d.to_rfc822()).unwrap_or_default(),
+        m.subject().unwrap_or(""),
+        display(m.to())
+    );
+    let o = Out {
+        to: a.need("to")?.into(),
+        cc: String::new(),
+        bcc: String::new(),
+        subject,
+        body: format!(
+            "{}{head}{}",
+            a.str_raw("comment").unwrap_or(""),
+            util::plain_text(&body_of(&m), 20000)
+        ),
+        html: String::new(),
+        attachments: atts,
+        in_reply_to: String::new(),
+        references: String::new(),
+        extra: None,
+    };
+    let d = send(mb, &o)?;
+    c.store(uid, "+FLAGS", "$Forwarded")?;
+    Ok(json!(format!("mail forwarded to {} ({n} attachment(s))", d.join(", "))))
+}
+
+fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let mut in_reply_to = String::new();
+    if let Some(Ok(uid)) = a.str("reply_to_uid").map(|_| a.uid("reply_to_uid")) {
+        let mut c = open(mb, folder_arg(a), false)?;
+        let raw = c.fetch_header_fields(uid, "MESSAGE-ID")?;
+        if let Some(m) = MessageParser::new().parse_headers(&raw)
+            && let Some(id) = m.message_id()
+        {
+            in_reply_to = format!("<{}>", id.trim_matches(['<', '>']));
+        }
+    }
+    let o = Out {
+        to: a.need("to")?.into(),
+        cc: a.or("cc", "").into(),
+        bcc: String::new(),
+        subject: a.str_raw("subject").unwrap_or("").into(),
+        body: a.str_raw("body").unwrap_or("").into(),
+        html: String::new(),
+        attachments: vec![],
+        references: in_reply_to.clone(),
+        in_reply_to,
+        extra: None,
+    };
+    let msg = compose(mb, &o)?;
+    let mut c = mb.imap()?;
+    let drafts = c.special("\\Drafts", "Drafts")?;
+    c.append(&drafts, "\\Draft", &msg.formatted())?;
+    Ok(json!(format!(
+        "draft put in {drafts} for {}: \"{}\". Nothing was sent.",
+        o.to, o.subject
+    )))
+}
+
+fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let mut c = mb.imap()?;
+    let drafts = c.special("\\Drafts", "Drafts")?;
+    c.select(&drafts, true)?;
+    let h = c
+        .fetch_message(uid)?
+        .ok_or_else(|| format!("draft {uid} not found in {drafts}"))?;
+    let m = parse(&h.raw)?;
+    let to: Vec<Address> = addresses(m.to())
+        .into_iter()
+        .chain(addresses(m.cc()))
+        .chain(addresses(m.bcc()))
+        .filter_map(|x| Address::from_str(&x).ok())
+        .collect();
+    if to.is_empty() {
+        return Err("the draft has no recipient".into());
+    }
+    let from = Address::from_str(&mb.user).map_err(|e| e.to_string())?;
+    let envelope = Envelope::new(Some(from), to).map_err(|e| format!("bad recipients: {e}"))?;
+    // A new date and identity: the draft may be old; and no Bcc header goes out.
+    let raw = without_bcc(&h.raw);
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let domain = mb.user.rsplit('@').next().unwrap_or("localhost");
+    let mut fresh = String::new();
+    let mut skipping = false;
+    for line in head.split("\r\n") {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if skipping {
+                continue;
+            }
+        } else {
+            let low = line.to_ascii_lowercase();
+            skipping = low.starts_with("date:") || low.starts_with("message-id:");
+            if skipping {
+                continue;
+            }
+        }
+        fresh.push_str(line);
+        fresh.push_str("\r\n");
+    }
+    fresh.push_str(&format!(
+        "Date: {}\r\nMessage-ID: <{}@{domain}>",
+        chrono::Utc::now().to_rfc2822(),
+        util::uuid4()
+    ));
+    let mut out = fresh.into_bytes();
+    out.extend_from_slice(&raw[split..]);
+    let dests = deliver(mb, &envelope, &out)?;
+    c.select(&drafts, true)?;
+    c.store(uid, "+FLAGS", "\\Deleted")?;
+    c.expunge()?;
+    Ok(json!(format!("draft sent to {}", dests.join(", "))))
+}
+
+// ---- folders and sorting ----
+
+fn list_folders(mb: &Mailbox, _a: &Args) -> Res<Value> {
+    let mut c = mb.imap()?;
+    let mut out = Vec::new();
+    for f in c.list()? {
+        if f.attrs.iter().any(|a| a.eq_ignore_ascii_case("\\Noselect")) {
+            continue;
+        }
+        let (mails, unread) = c.status(&f.name).unwrap_or((0, 0));
+        let role = ["Sent", "Drafts", "Trash", "Junk", "Archive"]
+            .iter()
+            .find(|r| f.attrs.iter().any(|a| a.eq_ignore_ascii_case(&format!("\\{r}"))))
+            .copied()
+            .unwrap_or("");
+        out.push(json!({"folder": f.name, "mails": mails, "unread": unread, "role": role}));
+    }
+    Ok(Value::Array(out))
+}
+
+fn create_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let name = a.need("name")?;
+    mb.imap()?.create(name)?;
+    Ok(json!(format!("folder created: {name}")))
+}
+
+fn rename_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let (from, to) = (a.need("from")?, a.need("to")?);
+    mb.imap()?.rename(from, to)?;
+    Ok(json!(format!("folder renamed: {from} -> {to}")))
+}
+
+fn delete_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let name = a.need("name")?;
+    let mut c = mb.imap()?;
+    let (n, _) = c.status(name).map_err(|_| format!("folder not found: {name}"))?;
+    if n > 0 {
+        return Err(format!("folder \"{name}\" is not empty ({n} mails): refused"));
+    }
+    c.delete_folder(name)?;
+    Ok(json!(format!("empty folder deleted: {name}")))
+}
+
+/// `Sent`, `Trash`… name a role when no folder has that name.
+fn resolve_role(c: &mut Imap, name: &str) -> Res<String> {
+    let role = match name.to_ascii_lowercase().as_str() {
+        "sent" => "\\Sent",
+        "drafts" => "\\Drafts",
+        "trash" => "\\Trash",
+        "junk" | "spam" => "\\Junk",
+        "archive" => "\\Archive",
+        _ => return Ok(name.to_string()),
+    };
+    c.special(role, name)
+}
+
+fn move_to(mb: &Mailbox, uid: u32, from: &str, to: &str) -> Res<String> {
+    let mut c = mb.imap()?;
+    let to = resolve_role(&mut c, to)?;
+    c.select(from, true)?;
+    c.move_uid(uid, &to)?;
+    Ok(to)
+}
+
+fn move_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let (uid, to) = (a.uid("uid")?, a.need("to")?);
+    let to = move_to(mb, uid, folder_arg(a), to)?;
+    Ok(json!(format!("mail {uid} moved to {to}")))
+}
+
+fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let archive = {
+        let mut c = mb.imap()?;
+        let name = c.special("\\Archive", "Archive")?;
+        if c.status(&name).is_err() {
+            c.create(&name)?;
+        }
+        name
+    };
+    move_to(mb, uid, folder_arg(a), &archive)?;
+    Ok(json!(format!("mail {uid} archived in {archive}")))
+}
+
+fn trash_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let trash = move_to(mb, uid, folder_arg(a), "trash")?;
+    Ok(json!(format!("mail {uid} moved to the trash ({trash})")))
+}
+
+fn mark_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let uid = a.uid("uid")?;
+    let mut c = open(mb, folder_arg(a), true)?;
+    for (key, flag) in [("read", "\\Seen"), ("flagged", "\\Flagged")] {
+        if let Some(on) = a.bool(key) {
+            c.store(uid, if on { "+FLAGS" } else { "-FLAGS" }, flag)?;
+        }
+    }
+    Ok(json!(format!("mail {uid} updated")))
+}
+
+fn mark_folder_read(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let folder = folder_arg(a);
+    let mut c = open(mb, folder, true)?;
+    c.store_all("+FLAGS", "\\Seen")?;
+    Ok(json!(format!("every mail of \"{folder}\" is marked read")))
+}
+
+fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let (uid, label) = (a.uid("uid")?, a.need("label")?);
+    if label.is_empty() || label.len() > 40 || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("label: letters, digits, dash and underscore only (40 at most)".into());
+    }
+    let remove = a.bool("remove").unwrap_or(false);
+    let mut c = open(mb, folder_arg(a), true)?;
+    c.store(uid, if remove { "-FLAGS" } else { "+FLAGS" }, label)?;
+    Ok(json!(format!(
+        "label {}: {label}",
+        if remove { "removed" } else { "added" }
+    )))
+}
+
+fn quota(mb: &Mailbox, _a: &Args) -> Res<Value> {
+    Ok(match mb.imap()?.quota()? {
+        Some((used, total)) => json!({"used_mb": (used as f64 / 1024.0 * 10.0).round() / 10.0,
+                                      "total_mb": (total as f64 / 1024.0 * 10.0).round() / 10.0}),
+        None => json!({"note": "the server does not report a quota"}),
+    })
+}
+
+#[allow(dead_code)]
+fn _unused(_: &P) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_the_bcc_header_only() {
+        let raw = b"From: a@x.org\r\nBcc: hidden@x.org,\r\n other@x.org\r\nTo: b@x.org\r\nSubject: hi\r\n\r\nBcc: not a header\r\n";
+        let out = String::from_utf8(without_bcc(raw)).expect("utf8");
+        assert!(!out.contains("hidden@x.org") && !out.contains("other@x.org"));
+        assert!(out.contains("To: b@x.org") && out.contains("Bcc: not a header"));
+    }
+
+    #[test]
+    fn subjects_get_one_prefix() {
+        assert_eq!(prefixed("Hello", &["re:"], "Re:"), "Re: Hello");
+        assert_eq!(prefixed("RE: Hello", &["re:"], "Re:"), "RE: Hello");
+    }
+
+    #[test]
+    fn dates_for_search() {
+        assert_eq!(imap_date("2026-11-05").expect("date"), "05-Nov-2026");
+        assert!(imap_date("tomorrow").is_err());
+    }
+}
