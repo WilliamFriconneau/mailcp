@@ -11,7 +11,7 @@
 
 use crate::app::{App, Consent};
 use crate::http::{Origin, Req, Resp};
-use crate::state::{ACCESS_TTL, AREAS, CODE_TTL, Code, Rights, now};
+use crate::state::{ACCESS_TTL, CODE_TTL, Code, Rights, now};
 use crate::util::{self, html_escape, percent_encode, sha256_hex};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -244,32 +244,18 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 .remove(nonce.as_str());
             return back("error=access_denied");
         }
-        let mine = app.store.accounts_of(&person);
-        let areas: Vec<String> = AREAS
-            .iter()
-            .filter(|a| q.contains_key(&format!("area_{a}")))
-            .map(|a| a.to_string())
-            .collect();
-        let all = q.contains_key("all");
-        let accounts: Vec<String> = mine
-            .iter()
-            .filter(|a| q.contains_key(&format!("acct_{}", a.id)))
-            .map(|a| a.id.clone())
-            .collect();
-        if areas.is_empty() || (!all && accounts.is_empty()) {
-            return consent_page(
-                app,
-                &person,
-                &client.name,
-                &q,
-                nonce,
-                "<p class=bad><b>Tick at least one area and one mailbox.</b> Without them the assistant gets nothing.</p>",
-            );
-        }
-        let rights = Rights {
-            areas,
-            read_only: q.contains_key("readonly"),
-            accounts: if all { vec![] } else { accounts },
+        let rights = match crate::web::rights_from_form(&q, &app.store.accounts_of(&person)) {
+            Ok(r) => r,
+            Err(e) => {
+                return consent_page(
+                    app,
+                    &person,
+                    &client.name,
+                    &q,
+                    nonce,
+                    &format!("<p class=bad><b>{}</b></p>", html_escape(&e)),
+                );
+            }
         };
         let code = util::token();
         let stored = app.store.put_code(
@@ -388,33 +374,17 @@ fn consent_page(
     note: &str,
 ) -> Resp {
     let mine = app.store.accounts_of(person);
-    let boxes: String = mine
-        .iter()
-        .map(|a| format!("<p class=sub><label><input type=checkbox name=\"acct_{}\" value=1> {} <span class=mute>{}</span></label></p>", html_escape(&a.id), html_escape(&a.label), html_escape(&a.user)))
-        .collect();
-    let areas = [
-        ("mail", "Mail", "read, search and sort mails and folders", true),
-        (
-            "send",
-            "Send mail",
-            "send, reply, forward, send drafts, send invitations",
-            false,
-        ),
-        ("calendar", "Calendars and tasks", "events, free slots, tasks", true),
-        ("contacts", "Contacts", "contacts, groups, birthdays", true),
-    ];
-    let area_boxes: String = areas
-        .iter()
-        .map(|(k, name, desc, on)| format!("<p><label><input type=checkbox name=area_{k} value=1{}> <b>{name}</b> <span class=mute>{desc}</span></label></p>", if *on { " checked" } else { "" }))
-        .collect();
+    let defaults = Rights {
+        areas: vec!["mail".into(), "calendar".into(), "contacts".into()],
+        read_only: false,
+        accounts: vec![],
+    };
+    let fields = crate::web::rights_fields(&defaults, &mine);
     page(
         "Connect",
         &format!(
             "<h1>Connect {c}</h1><p><b>{c}</b> asks to use the mail, calendars and contacts of <b>{p}</b>. Tick what it may do:</p>{note}\
-             <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{area_boxes}\
-             <p><label><input type=checkbox name=readonly value=1> <b>Read only</b> <span class=mute>it can look, never change or send</span></label></p>\
-             <h2>Mailboxes</h2><p><label><input type=checkbox name=all value=1 checked> <b>All my mailboxes</b>, those I add later included</label></p>\
-             <p class=mute>Or only some:</p>{boxes}\
+             <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{fields}\
              <p><button name=decision value=allow>Allow</button> <button class=plain name=decision value=deny>Refuse</button></p></form>\
              <p class=mute>You can revoke this connection at any time from the page of this server.</p>",
             c = html_escape(client),

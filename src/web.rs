@@ -25,7 +25,7 @@ input,select{font:inherit;padding:.35rem .5rem;border:1px solid var(--line);bord
 input[type=text],input[type=password],input[type=email]{width:100%}label{display:block;margin:.3rem 0}\
 button{font:inherit;padding:.4rem .9rem;border:0;border-radius:6px;background:var(--acc);color:#fff;cursor:pointer}\
 button.plain{background:transparent;color:var(--fg);border:1px solid var(--line)}button.danger{background:var(--bad)}\
-.row{display:flex;gap:.6rem;align-items:center;justify-content:space-between;flex-wrap:wrap}.sub{margin-left:1.4rem}\
+p.tight{margin:.25rem 0}.needsw{transition:opacity .15s}form:has(input[name=readonly]:checked) .needsw{opacity:.35;pointer-events:none;text-decoration:line-through}.row{display:flex;gap:.6rem;align-items:center;justify-content:space-between;flex-wrap:wrap}.sub{margin-left:1.4rem}\
 details{margin:.5rem 0}summary{cursor:pointer;color:var(--mute)}form{margin:0}";
 
 /// The frame of every page.
@@ -66,21 +66,70 @@ fn date(ts: i64) -> String {
         .unwrap_or_default()
 }
 
-fn checks(prefix: &str, areas: &[&str]) -> String {
+/// The rights part of a form: areas, read only, mailboxes. The same names serve the consent page, the edit form of a
+/// connection and the key form, and `rights_from_form` reads them back.
+pub fn rights_fields(r: &Rights, accounts: &[Account]) -> String {
     let rows = [
-        ("mail", "Mail", "read, search, sort"),
-        ("send", "Send mail", "send, reply, forward, invitations"),
-        ("calendar", "Calendars and tasks", ""),
-        ("contacts", "Contacts", ""),
+        ("mail", "Mail", "read, search and sort mails and folders", ""),
+        (
+            "send",
+            "Send mail",
+            "send, reply, forward, send drafts, send invitations",
+            " needsw",
+        ),
+        ("calendar", "Calendars and tasks", "events, free slots, tasks", ""),
+        ("contacts", "Contacts", "contacts, groups, birthdays", ""),
     ];
-    rows.iter()
-        .map(|(k, name, desc)| {
-            format!(
-                "<label><input type=checkbox name={prefix}{k} value=1{}> {name} <span class=mute>{desc}</span></label>",
-                if areas.contains(k) { " checked" } else { "" }
-            )
-        })
-        .collect()
+    let mut h = String::new();
+    for (k, name, desc, class) in rows {
+        h.push_str(&format!(
+            "<p class=\"tight{class}\"><label><input type=checkbox name=area_{k} value=1{}> <b>{name}</b> <span class=mute>{desc}{}</span></label></p>",
+            if r.areas.iter().any(|a| a == k) { " checked" } else { "" },
+            if k == "send" { " (not with read only)" } else { "" },
+        ));
+    }
+    h.push_str(&format!(
+        "<p class=tight><label><input type=checkbox name=readonly value=1{}> <b>Read only</b> <span class=mute>it can look, never change or send</span></label></p>",
+        if r.read_only { " checked" } else { "" }
+    ));
+    h.push_str(&format!(
+        "<p class=tight><label><input type=checkbox name=all value=1{}> <b>All mailboxes</b>, those added later included</label></p>",
+        if r.accounts.is_empty() { " checked" } else { "" }
+    ));
+    for a in accounts {
+        h.push_str(&format!(
+            "<p class=\"tight sub\"><label><input type=checkbox name=\"acct_{}\" value=1{}> {} <span class=mute>{}</span></label></p>",
+            html_escape(&a.id),
+            if r.accounts.contains(&a.id) { " checked" } else { "" },
+            html_escape(&a.label),
+            html_escape(&a.user)
+        ));
+    }
+    h
+}
+
+pub fn rights_from_form(q: &std::collections::HashMap<String, String>, accounts: &[Account]) -> Result<Rights, String> {
+    let read_only = q.contains_key("readonly");
+    let areas: Vec<String> = AREAS
+        .iter()
+        // A read-only connection never sends, whatever the form says.
+        .filter(|a| q.contains_key(&format!("area_{a}")) && !(read_only && **a == "send"))
+        .map(|a| a.to_string())
+        .collect();
+    let all = q.contains_key("all");
+    let chosen: Vec<String> = accounts
+        .iter()
+        .filter(|a| q.contains_key(&format!("acct_{}", a.id)))
+        .map(|a| a.id.clone())
+        .collect();
+    if areas.is_empty() || (!all && chosen.is_empty()) {
+        return Err("Tick at least one area and one mailbox: without them the assistant gets nothing.".into());
+    }
+    Ok(Rights {
+        areas,
+        read_only,
+        accounts: if all { vec![] } else { chosen },
+    })
 }
 
 fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<String>) -> Resp {
@@ -155,14 +204,17 @@ fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<Stri
         } else {
             format!(" · of {}", html_escape(&c.person))
         };
+        let theirs = app.store.accounts_of(&c.person);
         h.push_str(&format!(
             "<section><div class=row><div><b>{}</b>{owner}<br><span class=mute>{} · since {} · used {}</span></div>\
-             <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><label><input type=checkbox name=confirm value=1 required> sure</label><button class=danger>Revoke</button></form></div></section>",
+             <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><label><input type=checkbox name=confirm value=1 required> sure</label><button class=danger>Revoke</button></form></div>\
+             <details><summary>Change what it may do</summary><form method=post action=connections/update><input type=hidden name=id value=\"{id}\">{fields}<button>Save</button></form></details></section>",
             html_escape(&c.client_name),
             html_escape(&c.rights.summary()),
             date(c.created),
             ago(c.last_used),
             id = html_escape(&c.id),
+            fields = rights_fields(&c.rights, &theirs),
         ));
     }
 
@@ -183,9 +235,11 @@ fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<Stri
     // Keys.
     h.push_str(&format!(
         "<h2>Keys for local tools</h2><section><p class=mute>For a tool that cannot sign in (a script, a command-line assistant): a key it sends as <code>Authorization: Bearer …</code>. It does not expire; revoke it above.</p>\
-         <form method=post action=keys/create><label>Name <input type=text name=name required maxlength=60></label>{}\
-         <label><input type=checkbox name=readonly value=1> Read only</label><button>Make a key</button></form></section>",
-        checks("area_", &["mail", "calendar", "contacts"])
+         <form method=post action=keys/create><label>Name <input type=text name=name required maxlength=60></label>{}<button>Make a key</button></form></section>",
+        rights_fields(
+            &Rights { areas: vec!["mail".into(), "calendar".into(), "contacts".into()], read_only: false, accounts: vec![] },
+            &mine
+        )
     ));
     Resp::html(200, shell("Mail for assistants", &absolute(&h, &prefix(req))))
 }
@@ -339,6 +393,23 @@ pub fn handle(app: &App, req: &Req) -> Resp {
             },
             None => back(req, "Unknown mailbox."),
         },
+        "/connections/update" => {
+            let Some(c) = app
+                .store
+                .connections_of(&person, app.is_admin(&person))
+                .into_iter()
+                .find(|c| c.id == id)
+            else {
+                return back(req, "Unknown connection.");
+            };
+            match rights_from_form(&f, &app.store.accounts_of(&c.person)) {
+                Ok(r) => match app.store.update_rights(&c.id, r) {
+                    Ok(true) => back(req, "Rights changed. It applies at once."),
+                    _ => back(req, "Unknown connection."),
+                },
+                Err(e) => back(req, &e),
+            }
+        }
         "/accounts/remove" | "/connections/revoke" if !f.contains_key("confirm") => {
             back(req, "Tick the box to confirm.")
         }
@@ -371,18 +442,12 @@ pub fn handle(app: &App, req: &Req) -> Resp {
         },
         "/keys/create" => {
             let name = f.get("name").map(|s| s.trim()).unwrap_or("");
-            let areas: Vec<String> = AREAS
-                .iter()
-                .filter(|a| f.contains_key(&format!("area_{a}")))
-                .map(|a| a.to_string())
-                .collect();
-            if name.is_empty() || areas.is_empty() {
-                return back(req, "A key needs a name and at least one area.");
+            if name.is_empty() {
+                return back(req, "A key needs a name.");
             }
-            let rights = Rights {
-                areas,
-                read_only: f.contains_key("readonly"),
-                accounts: vec![],
+            let rights = match rights_from_form(&f, &app.store.accounts_of(&person)) {
+                Ok(r) => r,
+                Err(e) => return back(req, &e),
             };
             match app.store.issue_key(&person, name, rights) {
                 Ok(k) => dashboard(
@@ -514,6 +579,80 @@ mod tests {
     }
 
     #[test]
+    fn read_only_never_sends_and_rights_can_be_changed_afterwards() {
+        let a = app();
+        a.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.org".into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("put");
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        let (token, _) = a
+            .store
+            .issue(
+                "ann",
+                &cid,
+                Rights {
+                    areas: vec!["mail".into(), "send".into()],
+                    read_only: false,
+                    accounts: vec![],
+                },
+            )
+            .expect("issue");
+        let conn = a.store.connections_of("ann", false).remove(0);
+        // Read only ticked together with Send: send is dropped.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/update",
+                &format!("id={}&area_mail=1&area_send=1&readonly=1&all=1", conn.id),
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert_eq!(r.status, 302);
+        let now = a.store.authenticate(&token).expect("still valid");
+        assert_eq!(
+            now.rights,
+            Rights {
+                areas: vec!["mail".into()],
+                read_only: true,
+                accounts: vec![]
+            }
+        );
+        // Nothing ticked: refused, rights unchanged.
+        handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/update",
+                &format!("id={}&all=1", conn.id),
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert_eq!(a.store.authenticate(&token).expect("valid").rights.areas, vec!["mail"]);
+        // Someone else cannot change it.
+        handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/update",
+                &format!("id={}&area_contacts=1&all=1", conn.id),
+                Origin::Ingress(Some("bob".into())),
+            ),
+        );
+        assert_eq!(a.store.authenticate(&token).expect("valid").rights.areas, vec!["mail"]);
+        // The page offers the change.
+        let html = String::from_utf8_lossy(&handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into())))).body)
+            .into_owned();
+        assert!(html.contains("connections/update") && html.contains("needsw"));
+    }
+
+    #[test]
     fn a_form_without_the_page_headers_is_refused() {
         let a = app();
         let mut r = req("POST", "/invite", "", Origin::Ingress(Some("ann".into())));
@@ -531,7 +670,7 @@ mod tests {
             &req(
                 "POST",
                 "/keys/create",
-                "name=script&area_mail=1",
+                "name=script&area_mail=1&all=1",
                 Origin::Ingress(Some("ann".into())),
             ),
         );

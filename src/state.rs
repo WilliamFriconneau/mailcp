@@ -484,6 +484,17 @@ impl Store {
         v
     }
 
+    /// Changes what a connection may do. It applies at once: rights are read at every call.
+    pub fn update_rights(&self, conn_id: &str, rights: Rights) -> Res<bool> {
+        self.write(|d| match d.connections.get_mut(conn_id) {
+            Some(c) => {
+                c.rights = rights;
+                true
+            }
+            None => false,
+        })
+    }
+
     pub fn revoke(&self, conn_id: &str, person: &str, all: bool) -> Res<bool> {
         self.write(|d| {
             let ok = d.connections.get(conn_id).is_some_and(|c| all || c.person == person);
