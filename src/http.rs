@@ -220,6 +220,17 @@ fn send(rq: tiny_http::Request, r: Resp) {
     let _ = rq.respond(response);
 }
 
+/// Home Assistant shows the page in a frame of its own: the page may be framed by its own origin (and only that).
+fn allow_framing(mut r: Resp) -> Resp {
+    r.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-frame-options"));
+    for (k, v) in &mut r.headers {
+        if k.eq_ignore_ascii_case("content-security-policy") {
+            *v = v.replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+        }
+    }
+    r
+}
+
 /// Serves forever: one thread per request, so a slow mailbox never holds the others.
 pub fn serve(listen: &str, door: Door, handler: Handler) -> Result<(), String> {
     let server = tiny_http::Server::http(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
@@ -229,7 +240,14 @@ pub fn serve(listen: &str, door: Door, handler: Handler) -> Result<(), String> {
             Ok((rq, req)) => {
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(req)))
                     .unwrap_or_else(|_| Resp::text(500, "internal error"));
-                send(rq, r);
+                send(
+                    rq,
+                    if door.kind == DoorKind::Ingress {
+                        allow_framing(r)
+                    } else {
+                        r
+                    },
+                );
             }
             Err(b) => send(b.0, b.1),
         });

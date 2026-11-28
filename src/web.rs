@@ -83,7 +83,7 @@ fn checks(prefix: &str, areas: &[&str]) -> String {
         .collect()
 }
 
-fn dashboard(app: &App, person: &str, note: &str, secret: Option<String>) -> Resp {
+fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<String>) -> Resp {
     let cfg = &app.cfg;
     let mut h = format!(
         "<h1>Mail for assistants</h1><p class=mute>Signed in as <b>{}</b>.</p>{}",
@@ -105,7 +105,7 @@ fn dashboard(app: &App, person: &str, note: &str, secret: Option<String>) -> Res
             "<span class=mute>set in the add-on options</span>".to_string()
         } else {
             format!(
-                "<form method=post action=accounts/remove onsubmit=\"return confirm('Remove this mailbox? Its connections lose it.')\"><input type=hidden name=id value=\"{id}\"><button class='plain danger'>Remove</button></form>",
+                "<form method=post action=accounts/remove><input type=hidden name=id value=\"{id}\"><label><input type=checkbox name=confirm value=1 required> sure</label><button class='plain danger'>Remove</button></form>",
                 id = html_escape(&a.id)
             )
         };
@@ -157,7 +157,7 @@ fn dashboard(app: &App, person: &str, note: &str, secret: Option<String>) -> Res
         };
         h.push_str(&format!(
             "<section><div class=row><div><b>{}</b>{owner}<br><span class=mute>{} · since {} · used {}</span></div>\
-             <form method=post action=connections/revoke onsubmit=\"return confirm('Revoke this connection?')\"><input type=hidden name=id value=\"{id}\"><button class=danger>Revoke</button></form></div></section>",
+             <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><label><input type=checkbox name=confirm value=1 required> sure</label><button class=danger>Revoke</button></form></div></section>",
             html_escape(&c.client_name),
             html_escape(&c.rights.summary()),
             date(c.created),
@@ -187,7 +187,34 @@ fn dashboard(app: &App, person: &str, note: &str, secret: Option<String>) -> Res
          <label><input type=checkbox name=readonly value=1> Read only</label><button>Make a key</button></form></section>",
         checks("area_", &["mail", "calendar", "contacts"])
     ));
-    Resp::html(200, shell("Mail for assistants", &h))
+    Resp::html(200, shell("Mail for assistants", &absolute(&h, &prefix(req))))
+}
+
+/// The address of the page as the browser sees it: Home Assistant ingress serves it under a prefix it names in a header.
+fn prefix(req: &Req) -> String {
+    let p = req.header("x-ingress-path").trim_end_matches('/');
+    if p.starts_with("/api/hassio_ingress/") && !p.contains(['"', '<', '>', ' ']) {
+        p.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Form addresses are written relative; they are made absolute so they hold wherever the page is shown.
+fn absolute(html: &str, prefix: &str) -> String {
+    let mut out = html.to_string();
+    for a in [
+        "accounts/remove",
+        "accounts/test",
+        "accounts/add",
+        "connections/revoke",
+        "keys/create",
+        "invite",
+    ] {
+        out = out.replace(&format!("action={a}>"), &format!("action=\"{prefix}/{a}\">"));
+        out = out.replace(&format!("action={a} "), &format!("action=\"{prefix}/{a}\" "));
+    }
+    out
 }
 
 fn secret_box(title: &str, value: &str, hint: &str) -> String {
@@ -199,10 +226,10 @@ fn secret_box(title: &str, value: &str, hint: &str) -> String {
     )
 }
 
-fn back(note: &str) -> Resp {
-    // A relative address: the page may be served under a prefix (Home Assistant ingress).
+fn back(req: &Req, note: &str) -> Resp {
     Resp::redirect(&format!(
-        "./?note={}",
+        "{}/?note={}",
+        prefix(req),
         crate::util::percent_encode(&truncate(note, 200))
     ))
 }
@@ -278,7 +305,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
     let path = req.path.trim_end_matches('/');
     if req.method == "GET" && path.is_empty() {
         let note = req.query.get("note").cloned().unwrap_or_default();
-        return dashboard(app, &person, &note, None);
+        return dashboard(app, req, &person, &note, None);
     }
     if req.method != "POST" {
         return Resp::text(404, "not found");
@@ -291,41 +318,45 @@ pub fn handle(app: &App, req: &Req) -> Resp {
     match path {
         "/accounts/add" => {
             if app.store.accounts_of(&person).len() >= MAX_MAILBOXES {
-                return back("Too many mailboxes.");
+                return back(req, "Too many mailboxes.");
             }
             let a = match account_from_form(&person, &f) {
                 Ok(a) => a,
-                Err(e) => return back(&e),
+                Err(e) => return back(req, &e),
             };
             match check(&a, &app.cfg) {
                 Ok(msg) => match app.store.put_account(a) {
-                    Ok(saved) => back(&format!("Added. {msg} Its id is {}.", saved.id)),
-                    Err(e) => back(&e),
+                    Ok(saved) => back(req, &format!("Added. {msg} Its id is {}.", saved.id)),
+                    Err(e) => back(req, &e),
                 },
-                Err(e) => back(&format!("Not added: {e}")),
+                Err(e) => back(req, &format!("Not added: {e}")),
             }
         }
         "/accounts/test" => match app.store.account(&person, id) {
             Some(a) => match check(&a, &app.cfg) {
-                Ok(m) => back(&m),
-                Err(e) => back(&format!("{}: {e}", a.label)),
+                Ok(m) => back(req, &m),
+                Err(e) => back(req, &format!("{}: {e}", a.label)),
             },
-            None => back("Unknown mailbox."),
+            None => back(req, "Unknown mailbox."),
         },
+        "/accounts/remove" | "/connections/revoke" if !f.contains_key("confirm") => {
+            back(req, "Tick the box to confirm.")
+        }
         "/accounts/remove" => match app.store.remove_account(&person, id) {
-            Ok(true) => back("Mailbox removed."),
-            Ok(false) => back("This mailbox cannot be removed here."),
-            Err(e) => back(&e),
+            Ok(true) => back(req, "Mailbox removed."),
+            Ok(false) => back(req, "This mailbox cannot be removed here."),
+            Err(e) => back(req, &e),
         },
         "/connections/revoke" => match app.store.revoke(id, &person, app.is_admin(&person)) {
-            Ok(true) => back("Connection revoked."),
-            _ => back("Unknown connection."),
+            Ok(true) => back(req, "Connection revoked."),
+            _ => back(req, "Unknown connection."),
         },
         "/invite" => match app.store.invite_create(&person) {
             Ok(Some(code)) => {
                 let shown = format!("{}-{}", &code[..5], &code[5..]);
                 dashboard(
                     app,
+                    req,
                     &person,
                     "",
                     Some(secret_box(
@@ -335,8 +366,8 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                     )),
                 )
             }
-            Ok(None) => back("Too many invitations are waiting."),
-            Err(e) => back(&e),
+            Ok(None) => back(req, "Too many invitations are waiting."),
+            Err(e) => back(req, &e),
         },
         "/keys/create" => {
             let name = f.get("name").map(|s| s.trim()).unwrap_or("");
@@ -346,7 +377,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 .map(|a| a.to_string())
                 .collect();
             if name.is_empty() || areas.is_empty() {
-                return back("A key needs a name and at least one area.");
+                return back(req, "A key needs a name and at least one area.");
             }
             let rights = Rights {
                 areas,
@@ -356,6 +387,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
             match app.store.issue_key(&person, name, rights) {
                 Ok(k) => dashboard(
                     app,
+                    req,
                     &person,
                     "",
                     Some(secret_box(
@@ -364,7 +396,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                         "Shown only now. Send it as Authorization: Bearer <key> to /mcp.",
                     )),
                 ),
-                Err(e) => back(&e),
+                Err(e) => back(req, &e),
             }
         }
         _ => Resp::text(404, "not found"),
@@ -440,7 +472,7 @@ mod tests {
             &req(
                 "POST",
                 "/connections/revoke",
-                &format!("id={}", conn.id),
+                &format!("id={}&confirm=1", conn.id),
                 Origin::Ingress(Some("ann".into())),
             ),
         );
@@ -450,11 +482,35 @@ mod tests {
             &req(
                 "POST",
                 "/connections/revoke",
-                &format!("id={}", conn.id),
+                &format!("id={}&confirm=1", conn.id),
                 Origin::Ingress(Some("bob".into())),
             ),
         );
         assert!(a.store.connections_of("bob", false).is_empty());
+    }
+
+    #[test]
+    fn under_ingress_redirects_and_forms_keep_the_prefix() {
+        let a = app();
+        let mut r = req("POST", "/accounts/test", "id=x", Origin::Ingress(Some("ann".into())));
+        r.headers
+            .insert("x-ingress-path".into(), "/api/hassio_ingress/TOKEN".into());
+        let resp = handle(&a, &r);
+        let loc = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Location")
+            .map(|(_, v)| v.clone())
+            .expect("location");
+        assert!(loc.starts_with("/api/hassio_ingress/TOKEN/?note="), "{loc}");
+        let mut g = req("GET", "/", "", Origin::Ingress(Some("ann".into())));
+        g.headers
+            .insert("x-ingress-path".into(), "/api/hassio_ingress/TOKEN".into());
+        let html = String::from_utf8_lossy(&handle(&a, &g).body).into_owned();
+        assert!(html.contains("action=\"/api/hassio_ingress/TOKEN/invite\""), "{html}");
+        // A hostile prefix is ignored.
+        g.headers.insert("x-ingress-path".into(), "/x\"><script>".into());
+        assert!(!String::from_utf8_lossy(&handle(&a, &g).body).contains("<script>"));
     }
 
     #[test]
