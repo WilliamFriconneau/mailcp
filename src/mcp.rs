@@ -36,17 +36,24 @@ fn rpc_result(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-pub fn challenge(app: &App) -> String {
+pub fn challenge(app: &App, person: Option<&str>) -> String {
+    let suffix = person.map(|p| format!("/mcp/{p}")).unwrap_or_default();
     format!(
-        "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\"",
+        "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource{suffix}\"",
         app.cfg.public_url()
     )
 }
 
-pub fn handle(app: &App, req: &Req) -> Resp {
+/// `person`: the address was /mcp/<person>; only that person's connections are served there.
+pub fn handle(app: &App, req: &Req, person: Option<&str>) -> Resp {
+    let person = person.map(str::to_lowercase);
     let Some(conn) = req.bearer().and_then(|t| app.store.authenticate(&t)) else {
-        return Resp::json(401, &json!({"error": "unauthorized"})).with("WWW-Authenticate", &challenge(app));
+        return Resp::json(401, &json!({"error": "unauthorized"}))
+            .with("WWW-Authenticate", &challenge(app, person.as_deref()));
     };
+    if person.as_ref().is_some_and(|p| *p != conn.person) {
+        return Resp::json(403, &json!({"error": "this connection belongs to another person"}));
+    }
     match req.method.as_str() {
         "POST" => {}
         // No server-initiated stream: the answer to each call comes with it.
@@ -211,6 +218,31 @@ mod tests {
         assert!(ro.contains(&"read_mail") && ro.contains(&"list_events"));
         assert!(!ro.contains(&"send_mail") && !ro.contains(&"trash_mail") && !ro.contains(&"delete_contact"));
         assert!(names(&conn(&[], false)).is_empty());
+    }
+
+    #[test]
+    fn an_address_with_a_name_serves_that_person_only() {
+        let app = crate::app::App::new(
+            crate::config::Config::load(None).expect("config"),
+            crate::state::Store::open(None).expect("store"),
+        );
+        let key = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let req = |name: Option<&str>| {
+            let r = crate::http::Req {
+                method: "POST".into(),
+                path: "/mcp".into(),
+                query: Default::default(),
+                headers: [("authorization".to_string(), format!("Bearer {key}"))].into(),
+                body: br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_vec(),
+                ip: "1.2.3.4".into(),
+                origin: crate::http::Origin::Public,
+            };
+            handle(&app, &r, name).status
+        };
+        assert_eq!(
+            (req(None), req(Some("ann")), req(Some("ANN")), req(Some("bob"))),
+            (200, 200, 200, 403)
+        );
     }
 
     #[test]

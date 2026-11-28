@@ -54,10 +54,11 @@ fn public(app: &App) -> String {
     app.cfg.public_url()
 }
 
-pub fn protected_resource(app: &App) -> Resp {
+pub fn protected_resource(app: &App, person: Option<&str>) -> Resp {
+    let suffix = person.map(|p| format!("/{}", p.to_lowercase())).unwrap_or_default();
     Resp::json(
         200,
-        &json!({"resource": format!("{}/mcp", public(app)), "authorization_servers": [public(app)],
+        &json!({"resource": format!("{}/mcp{suffix}", public(app)), "authorization_servers": [public(app)],
                 "bearer_methods_supported": ["header"], "scopes_supported": ["mail"]}),
     )
 }
@@ -293,12 +294,33 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         return back(&format!("code={code}"));
     }
 
-    // The first step: who is asking.
+    // The first step: who is asking. A connector added with /mcp/<person> is for that person only.
+    let wanted: Option<String> = get("resource")
+        .strip_prefix(&format!("{}/mcp/", public(app)))
+        .map(|n| n.trim_end_matches('/').to_lowercase());
+    let wrong_person = |p: &str| {
+        wanted.as_ref().is_some_and(|w| w != p).then(|| {
+            error_page(
+                403,
+                &format!(
+                    "This connector is for {}, and this approval is for {p}. Add the connector with your own address.",
+                    wanted.clone().unwrap_or_default()
+                ),
+            )
+        })
+    };
+    if let Some(r) = tailnet_person.as_deref().and_then(wrong_person) {
+        return r;
+    }
     let person = if let Some(p) = tailnet_person {
         p
     } else if req.method == "POST" && q.contains_key("invite") {
         if app.limits.blocked(&ip_key, 10, 900) {
             return error_page(429, "Too many wrong codes. Try again in a quarter of an hour.");
+        }
+        // Looked at before it is used up: a code for someone else stays good.
+        if let Some(r) = app.store.invite_person(get("invite")).as_deref().and_then(wrong_person) {
+            return r;
         }
         match app.store.invite_take(get("invite")) {
             Ok(Some(p)) => p,
@@ -625,6 +647,42 @@ mod tests {
                 .rights,
             conn.rights
         );
+    }
+
+    #[test]
+    fn a_connector_for_one_person_refuses_the_code_of_another() {
+        let a = app();
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let q = format!(
+            "response_type=code&client_id={cid}&redirect_uri=https%3A%2F%2Fclaude.ai%2Fapi%2Fmcp%2Fauth_callback&code_challenge={}&code_challenge_method=S256&resource={}",
+            "a".repeat(43),
+            percent_encode("https://mail.example.org/mcp/bob")
+        );
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        let r = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{q}&invite={code}"), Origin::Public),
+        );
+        assert_eq!(r.status, 403);
+        assert!(String::from_utf8_lossy(&r.body).contains("for bob"));
+        // Ann's code was not burned, and works for Ann's own address.
+        let q2 = q.replace("mcp%2Fbob", "mcp%2Fann");
+        let r = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{q2}&invite={code}"), Origin::Public),
+        );
+        assert!(String::from_utf8_lossy(&r.body).contains("name=nonce"));
     }
 
     #[test]

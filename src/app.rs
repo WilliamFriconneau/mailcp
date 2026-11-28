@@ -83,14 +83,21 @@ impl App {
 
 pub fn route(app: &App, req: Req) -> Resp {
     let path = req.path.trim_end_matches('/');
+    // Each person has an address of their own: /mcp/<person>.
+    if let Some(name) = path.strip_prefix("/mcp/") {
+        return mcp::handle(app, &req, Some(name));
+    }
+    if let Some(name) = path.strip_prefix("/.well-known/oauth-protected-resource/mcp/") {
+        return oauth::protected_resource(app, Some(name));
+    }
     match path {
         "/health" => Resp::json(
             200,
             &serde_json::json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
         ),
-        "/mcp" => mcp::handle(app, &req),
+        "/mcp" => mcp::handle(app, &req, None),
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
-            oauth::protected_resource(app)
+            oauth::protected_resource(app, None)
         }
         "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration" => {
             oauth::authorization_server(app)

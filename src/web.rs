@@ -170,7 +170,7 @@ fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<Stri
     let url = if cfg.public_url().is_empty() {
         "(set public_url in the options)".to_string()
     } else {
-        format!("{}/mcp", cfg.public_url())
+        format!("{}/mcp/{person}", cfg.public_url())
     };
     h.push_str(&format!(
         "<h2>Connect Claude on the web</h2><section><p>In Claude, add a custom connector with this address:</p><span class=code>{}</span>\
@@ -393,7 +393,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                     Some(secret_box(
                         &format!("Key “{name}”"),
                         &k,
-                        "Shown only now. Send it as Authorization: Bearer <key> to /mcp.",
+                        "Shown only now. Send it as Authorization: Bearer <key> to /mcp (or /mcp/<your name>).",
                     )),
                 ),
                 Err(e) => back(req, &e),

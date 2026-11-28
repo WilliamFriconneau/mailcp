@@ -326,6 +326,16 @@ impl Store {
         )
     }
 
+    /// Whose invitation this is, without using it up.
+    pub fn invite_person(&self, code: &str) -> Option<String> {
+        let t = now();
+        self.lock()
+            .invites
+            .get(&Self::invite_key(code))
+            .filter(|(_, exp)| *exp > t)
+            .map(|(p, _)| p.clone())
+    }
+
     pub fn invite_take(&self, code: &str) -> Res<Option<String>> {
         self.write(|d| {
             let t = now();

@@ -7,14 +7,14 @@ Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for
 1. Start the add-on. Open **Mail** in the sidebar and add your mailbox (an application password if your provider has
    two-step verification). The add-on checks the login before it saves.
 2. Open the add-on log, approve the Tailscale node once (see below); the public address is then shown there.
-3. In Claude, add a custom connector with `<public address>/mcp`. When Claude asks you to sign in, make an invitation
+3. In Claude, add a custom connector with `<public address>/mcp/<your name>`. When Claude asks you to sign in, make an invitation
    code on the page (**Connect Claude on the web**) and type it on the page that opens, then choose what Claude may do.
 
 ## Exposing it with Tailscale
 
 By default the add-on joins your tailnet as its own node and publishes itself:
 
-- **Funnel** (public, port 443): `https://<node>.<tailnet>.ts.net/mcp` and the OAuth endpoints;
+- **Funnel** (public, port 443): `https://<node>.<tailnet>.ts.net/mcp/<person>` and the OAuth endpoints;
 - **Serve** (your tailnet only, port 8796): the page.
 
 The first start, open the add-on **Log**: it shows an address to approve the node once (or set **Tailscale auth key**
