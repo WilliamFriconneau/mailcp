@@ -126,6 +126,17 @@ pub fn plain_text(t: &str, max: usize) -> String {
 }
 
 /// At most `max` characters, then " (truncated)".
+/// A name given by a remote client, made safe to store, show and log: control characters (line breaks included) and
+/// the Unicode line and paragraph separators are removed, spaces are trimmed, and it is cut at `max` characters.
+pub fn clean_name(name: &str, max: usize) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .collect();
+    let cut: String = kept.trim().chars().take(max).collect();
+    cut.trim_end().to_string()
+}
+
 pub fn truncate(t: &str, max: usize) -> String {
     if t.chars().count() > max {
         let cut: String = t.chars().take(max).collect();
@@ -369,5 +380,16 @@ mod tests {
         let u = uuid4();
         assert_eq!(u.len(), 36);
         assert_eq!(&u[14..15], "4");
+    }
+
+    #[test]
+    fn a_client_name_loses_control_characters_and_is_cut() {
+        assert_eq!(
+            clean_name("  Claude\r\nFAKE: line\t\u{0}x\u{2028}y ", 80),
+            "ClaudeFAKE: linexy"
+        );
+        assert_eq!(clean_name(&"a".repeat(500), 80).chars().count(), 80);
+        assert_eq!(clean_name("\n\r", 80), "");
+        assert_eq!(clean_name("Écriture", 3), "Écr");
     }
 }

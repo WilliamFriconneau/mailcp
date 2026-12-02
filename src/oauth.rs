@@ -109,10 +109,8 @@ pub fn register(app: &App, req: &Req) -> Resp {
             &format!("this redirect address is not accepted: {bad}"),
         );
     }
-    let name = body["client_name"]
-        .as_str()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or("MCP client");
+    let clean = util::clean_name(body["client_name"].as_str().unwrap_or(""), 80);
+    let name = if clean.is_empty() { "MCP client" } else { clean.as_str() };
     match app.store.register_client(name, uris.clone()) {
         Ok(id) => Resp::json(
             201,
@@ -276,7 +274,11 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(nonce.as_str());
-        eprintln!("approved: {} for {person} ({})", client.name, rights.summary());
+        eprintln!(
+            "approved: {} for {person} ({})",
+            util::clean_name(&client.name, 80),
+            rights.summary()
+        );
         return back(&format!("code={code}"));
     }
 
