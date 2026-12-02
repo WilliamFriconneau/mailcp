@@ -88,6 +88,16 @@ impl Resp {
         }
     }
 
+    /// Narrows where a form of this page may send the browser (what is `'self' https:` for the consent page).
+    pub fn with_form_action(mut self, sources: &str) -> Resp {
+        for (k, v) in &mut self.headers {
+            if k.eq_ignore_ascii_case("content-security-policy") {
+                *v = v.replace("form-action 'self' https:;", &format!("form-action {sources};"));
+            }
+        }
+        self
+    }
+
     pub fn text(status: u16, body: &str) -> Resp {
         Resp {
             status,

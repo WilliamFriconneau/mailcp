@@ -12,6 +12,10 @@ use chrono::TimeZone;
 
 const MAX_MAILBOXES: usize = 10;
 
+/// Where the browser may be sent after a form of the page: the page itself and the sign-in pages of the providers (the
+/// Microsoft sign-in of personal accounts may pass through login.live.com).
+const FORM_ACTION: &str = "'self' https://accounts.google.com https://login.microsoftonline.com https://login.live.com";
+
 const STYLE: &str = "\
 :root{color-scheme:light dark;--fg:#1c1c1e;--bg:#f6f6f8;--card:#fff;--mute:#6b6b73;--line:#dcdce2;--acc:#2f6fed;--bad:#c62828;--ok:#1b7f3b}\
 @media(prefers-color-scheme:dark){:root{--fg:#ececf0;--bg:#141417;--card:#1f1f24;--mute:#9a9aa5;--line:#34343c;--acc:#6b9bff;--bad:#ff7b72;--ok:#56d364}}\
@@ -263,7 +267,8 @@ fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<Stri
             &mine
         )
     ));
-    Resp::html(200, shell("Mail for assistants", &absolute(&h, &prefix(req))))
+    // The forms of this page post to itself; the sign-in buttons are sent on to the two providers only.
+    Resp::html(200, shell("Mail for assistants", &absolute(&h, &prefix(req)))).with_form_action(FORM_ACTION)
 }
 
 /// The address of the page as the browser sees it: Home Assistant ingress serves it under a prefix it names in a header.
@@ -895,6 +900,34 @@ mod tests {
     fn page(a: &App, person: &str) -> String {
         String::from_utf8_lossy(&handle(a, &req("GET", "/", "", Origin::Ingress(Some(person.into())))).body)
             .into_owned()
+    }
+
+    #[test]
+    fn the_page_may_only_send_forms_to_itself_and_the_two_providers() {
+        let a = app_with_clients();
+        let r = handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into()))));
+        let csp = r
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Content-Security-Policy")
+            .map(|(_, v)| v.clone())
+            .expect("csp");
+        assert!(
+            csp.contains("form-action 'self' https://accounts.google.com https://login.microsoftonline.com"),
+            "{csp}"
+        );
+        assert!(
+            !csp.contains("https:;") && !csp.contains("https: "),
+            "no blanket https: in {csp}"
+        );
+        // The consent page of the MCP sign-in keeps what it needs: it sends the browser back to the assistant.
+        let consent = Resp::html(200, String::new());
+        assert!(
+            consent
+                .headers
+                .iter()
+                .any(|(_, v)| v.contains("form-action 'self' https:;"))
+        );
     }
 
     #[test]
