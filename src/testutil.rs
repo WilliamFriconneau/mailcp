@@ -55,3 +55,27 @@ pub fn fake_server_with(make: impl FnOnce(u16) -> Vec<(u16, String)>) -> (String
 pub fn fake_server(answers: Vec<(u16, String)>) -> (String, Seen) {
     fake_server_with(|_| answers)
 }
+
+/// A Graph client on a fake server (`base`), tokens from `token_url`.
+pub fn graph_on(base: &str, token_url: &str) -> crate::graph::Graph {
+    let s = crate::auth::Session::new(
+        crate::auth::Provider::Microsoft,
+        crate::auth::Endpoints {
+            auth_url: String::new(),
+            token_url: token_url.into(),
+            userinfo_url: String::new(),
+        },
+        crate::auth::Client {
+            id: "x".into(),
+            secret: String::new(),
+        },
+        ("ann", "w"),
+        &crate::state::OAuthLink {
+            provider: "microsoft".into(),
+            refresh_token: "r".into(),
+            needs_reconnect: false,
+        },
+        None,
+    );
+    crate::graph::Graph::with_base(s, &format!("{base}/v1.0"))
+}

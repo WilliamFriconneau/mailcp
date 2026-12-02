@@ -142,12 +142,23 @@ fn list_tasks(mb: &Mailbox, a: &Args) -> Res<Value> {
     guard(mb)?;
     let completed = a.bool("completed").unwrap_or(false);
     if let Some(g) = &mb.graph {
-        let mut out: Vec<Value> = graph_tasks(g)?
+        let mut out = Vec::new();
+        let mut skipped = Vec::new();
+        for (l, t) in graph_tasks(g)?
             .iter()
             .filter(|(_, t)| completed || graph::task_status(t) != "COMPLETED")
-            .map(|(l, t)| graph::task_from_graph(t, l, mb.tz))
-            .collect::<Res<_>>()?;
+        {
+            match graph::task_from_graph(t, l, mb.tz) {
+                Ok(v) => out.push(v),
+                Err(reason) => {
+                    skipped.push(json!({"id": format!("{l}~{}", t["id"].as_str().unwrap_or("")), "reason": reason}))
+                }
+            }
+        }
         sort_tasks(&mut out);
+        if !skipped.is_empty() {
+            out.push(json!({"skipped": skipped}));
+        }
         return Ok(Value::Array(out));
     }
     let mut out = Vec::new();
@@ -308,4 +319,31 @@ fn delete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
 #[allow(dead_code)]
 fn _ns() -> &'static str {
     dav::NS_CAL
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_in_an_unknown_zone_is_skipped_and_reported_and_the_others_are_listed() {
+        let (tokens, _) =
+            crate::testutil::fake_server(vec![(200, r#"{"access_token":"at","expires_in":3600}"#.into())]);
+        let lists = r#"{"value":[{"id":"L1","displayName":"Tasks","wellknownListName":"defaultList"}]}"#.to_string();
+        let tasks = json!({"value": [
+            {"id": "ok", "title": "Fine", "status": "notStarted"},
+            {"id": "bad", "title": "Odd", "status": "notStarted",
+             "dueDateTime": {"dateTime": "2026-12-05T10:00:00.0000000", "timeZone": "Mars Standard Time"}}
+        ]})
+        .to_string();
+        let (base, _) = crate::testutil::fake_server(vec![(200, lists), (200, tasks)]);
+        let mb = Mailbox::for_graph_test(crate::testutil::graph_on(&base, &format!("{tokens}/token")));
+        let out = list_tasks(&mb, &Args(&json!({}))).expect("listed");
+        let all = out.as_array().expect("array");
+        assert_eq!(all[0]["title"], "Fine");
+        let last = all.last().expect("last");
+        assert_eq!(last["skipped"][0]["id"], "L1~bad");
+        assert!(last["skipped"][0]["reason"].as_str().unwrap_or("").contains("Mars"));
+        assert_eq!(all.len(), 2);
+    }
 }

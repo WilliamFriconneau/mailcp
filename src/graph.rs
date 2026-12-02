@@ -350,37 +350,11 @@ pub fn zone_of(name: &str) -> Res<Tz> {
     if let Ok(z) = n.parse::<Tz>() {
         return Ok(z);
     }
-    let iana = match n {
-        "GMT Standard Time" => "Europe/London",
-        "Greenwich Standard Time" => "Atlantic/Reykjavik",
-        "W. Europe Standard Time" => "Europe/Berlin",
-        "Romance Standard Time" => "Europe/Paris",
-        "Central Europe Standard Time" => "Europe/Budapest",
-        "Central European Standard Time" => "Europe/Warsaw",
-        "E. Europe Standard Time" => "Europe/Chisinau",
-        "GTB Standard Time" => "Europe/Bucharest",
-        "FLE Standard Time" => "Europe/Helsinki",
-        "Russian Standard Time" => "Europe/Moscow",
-        "Turkey Standard Time" => "Europe/Istanbul",
-        "Eastern Standard Time" => "America/New_York",
-        "Central Standard Time" => "America/Chicago",
-        "Mountain Standard Time" => "America/Denver",
-        "US Mountain Standard Time" => "America/Phoenix",
-        "Pacific Standard Time" => "America/Los_Angeles",
-        "Alaskan Standard Time" => "America/Anchorage",
-        "Hawaiian Standard Time" => "Pacific/Honolulu",
-        "Atlantic Standard Time" => "America/Halifax",
-        "Newfoundland Standard Time" => "America/St_Johns",
-        "Canada Central Standard Time" => "America/Regina",
-        "Central Standard Time (Mexico)" => "America/Mexico_City",
-        "SA Pacific Standard Time" => "America/Bogota",
-        "E. South America Standard Time" => "America/Sao_Paulo",
-        "India Standard Time" => "Asia/Kolkata",
-        "China Standard Time" => "Asia/Shanghai",
-        "Tokyo Standard Time" => "Asia/Tokyo",
-        "AUS Eastern Standard Time" => "Australia/Sydney",
-        _ => return Err(format!("the time zone `{n}` of this item is not known to this server")),
-    };
+    let iana = crate::winzones::WINDOWS_ZONES
+        .iter()
+        .find(|(w, _)| w.eq_ignore_ascii_case(n))
+        .map(|(_, i)| *i)
+        .ok_or_else(|| format!("the time zone `{n}` of this item is not known to this server"))?;
     iana.parse::<Tz>()
         .map_err(|_| format!("the time zone `{n}` is not known to this server"))
 }
@@ -1008,6 +982,24 @@ mod tests {
     }
 
     #[test]
+    fn every_zone_of_the_cldr_table_resolves_to_a_known_iana_zone() {
+        assert!(crate::winzones::WINDOWS_ZONES.len() > 100);
+        for (w, i) in crate::winzones::WINDOWS_ZONES {
+            assert!(i.parse::<Tz>().is_ok(), "{w} -> {i}");
+            assert!(zone_of(w).is_ok(), "{w}");
+        }
+        assert_eq!(zone_of("Singapore Standard Time").expect("z").name(), "Asia/Singapore");
+        assert_eq!(
+            zone_of("Cape Verde Standard Time").expect("z").name(),
+            "Atlantic/Cape_Verde"
+        );
+        assert_eq!(
+            zone_of("Line Islands Standard Time").expect("z").name(),
+            "Pacific/Kiritimati"
+        );
+    }
+
+    #[test]
     fn windows_zone_names_are_mapped_and_an_unknown_one_is_an_error_never_utc() {
         for (name, want) in [
             ("Romance Standard Time", "Europe/Paris"),
@@ -1175,29 +1167,6 @@ mod tests {
         assert!(g.url("me/events").is_err());
     }
 
-    fn graph_on(base: &str, token_url: &str) -> Graph {
-        let s = crate::auth::Session::new(
-            crate::auth::Provider::Microsoft,
-            crate::auth::Endpoints {
-                auth_url: String::new(),
-                token_url: token_url.into(),
-                userinfo_url: String::new(),
-            },
-            crate::auth::Client {
-                id: "x".into(),
-                secret: String::new(),
-            },
-            ("ann", "w"),
-            &crate::state::OAuthLink {
-                provider: "microsoft".into(),
-                refresh_token: "r".into(),
-                needs_reconnect: false,
-            },
-            None,
-        );
-        Graph::with_base(s, &format!("{base}/v1.0"))
-    }
-
     #[test]
     fn a_list_that_never_ends_is_an_error_and_not_a_silent_cut() {
         let (tokens, _) =
@@ -1216,7 +1185,7 @@ mod tests {
                 })
                 .collect()
         });
-        let g = graph_on(&base, &format!("{tokens}/token"));
+        let g = crate::testutil::graph_on(&base, &format!("{tokens}/token"));
         let e = g.calendars().expect_err("too long");
         assert!(e.contains("too many results") && e.contains("cut short"), "{e}");
         assert_eq!(seen.lock().expect("seen").len(), MAX_PAGES);
@@ -1237,7 +1206,7 @@ mod tests {
                 ),
             ]
         });
-        let cals = graph_on(&base, &format!("{tokens}/token"))
+        let cals = crate::testutil::graph_on(&base, &format!("{tokens}/token"))
             .calendars()
             .expect("two pages");
         assert_eq!(cals.len(), 2);
@@ -1257,7 +1226,7 @@ mod tests {
             ),
             (200, r#"{"value":[{"id":"a","name":"One"}]}"#.into()),
         ]);
-        let g = graph_on(&base, &format!("{tokens}/token"));
+        let g = crate::testutil::graph_on(&base, &format!("{tokens}/token"));
         assert_eq!(g.calendars().expect("retried").len(), 1);
         let seen = seen.lock().expect("seen");
         assert!(seen[0].contains("Bearer at-old") && seen[1].contains("Bearer at-new"));
@@ -1269,7 +1238,7 @@ mod tests {
             (200, r#"{"access_token":"a2","expires_in":3600}"#.into()),
         ]);
         let (base, seen) = crate::testutil::fake_server(vec![(401, "{}".into()), (401, "{}".into())]);
-        let e = graph_on(&base, &format!("{tokens}/token"))
+        let e = crate::testutil::graph_on(&base, &format!("{tokens}/token"))
             .calendars()
             .expect_err("refused twice");
         assert!(e.contains("reconnect"), "{e}");

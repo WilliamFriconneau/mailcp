@@ -292,9 +292,13 @@ fn parse_events(ics: &str, calendar: &str, tz: Tz) -> Vec<Event> {
 }
 
 /// Events overlapping [from, to], recurring ones expanded by the server.
-pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Vec<Event>> {
+/// The events found, and the items that could not be read (`{"id", "reason"}`), left out rather than failing the list.
+pub type Fetched = (Vec<Event>, Vec<Value>);
+
+pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Fetched> {
     if let Some(g) = &mb.graph {
         let mut out = Vec::new();
+        let mut skipped = Vec::new();
         for (id, name, _) in g.calendars()? {
             if only.is_some_and(|o| !name.trim().eq_ignore_ascii_case(o.trim())) {
                 continue;
@@ -304,10 +308,13 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
                 continue;
             };
             for v in &items {
-                out.push(graph::event_from_graph(v, &name, mb.tz)?);
+                match graph::event_from_graph(v, &name, mb.tz) {
+                    Ok(e) => out.push(e),
+                    Err(reason) => skipped.push(json!({"id": v["id"].as_str().unwrap_or(""), "reason": reason})),
+                }
             }
         }
-        return Ok(out);
+        return Ok((out, skipped));
     }
     let q = calendar_query(
         "VEVENT",
@@ -328,7 +335,7 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
             }
         }
     }
-    Ok(out)
+    Ok((out, Vec::new()))
 }
 
 fn calendars(mb: &Mailbox, _a: &Args) -> Res<Value> {
@@ -374,7 +381,7 @@ fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {
     } else {
         midnight(today + Duration::days(1))
     };
-    let mut events = fetch_events(mb, from, to, a.str("calendar"))?;
+    let (mut events, skipped) = fetch_events(mb, from, to, a.str("calendar"))?;
     events.retain(|e| e.end.date_naive() >= threshold && e.start.with_timezone(&Utc) <= to);
     events.sort_by(|x, y| (x.start, &x.title).cmp(&(y.start, &y.title)));
     let mut seen = HashSet::new();
@@ -402,6 +409,9 @@ fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {
     }
     if out.len() == 1 {
         out.clear();
+    }
+    if !skipped.is_empty() {
+        out.push(json!({"skipped": skipped}));
     }
     Ok(Value::Array(out))
 }
@@ -729,7 +739,7 @@ fn free_slots(mb: &Mailbox, a: &Args) -> Res<Value> {
     let (h2, m2) = hhmm(a.or("day_end", ""), (18, 0))?;
     let weekends = a.bool("weekends").unwrap_or(false);
     let now = Utc::now();
-    let events = fetch_events(mb, now, now + Duration::days(days + 1), None)?;
+    let (events, skipped) = fetch_events(mb, now, now + Duration::days(days + 1), None)?;
     let busy: Vec<(DateTime<Tz>, DateTime<Tz>)> = events
         .iter()
         .map(|e| {
@@ -770,6 +780,10 @@ fn free_slots(mb: &Mailbox, a: &Args) -> Res<Value> {
         }
     }
     out.truncate(20);
+    // An event that could not be read may hide a busy time: say so, the slots are then not certain.
+    if !skipped.is_empty() {
+        out.push(json!({"skipped": skipped}));
+    }
     Ok(Value::Array(out))
 }
 
@@ -862,6 +876,48 @@ mod tests {
     use chrono::Timelike;
 
     const PARIS: Tz = chrono_tz::Europe::Paris;
+
+    #[test]
+    fn an_event_in_an_unknown_zone_is_skipped_and_reported_and_the_others_are_listed() {
+        let now = Utc::now() + Duration::hours(2);
+        let at = |h: i64| {
+            (now + Duration::hours(h))
+                .format("%Y-%m-%dT%H:%M:%S.0000000")
+                .to_string()
+        };
+        let ev = |id: &str, z: &str| {
+            json!({"id": id, "subject": id, "isAllDay": false,
+                   "start": {"dateTime": at(0), "timeZone": z},
+                   "end": {"dateTime": at(1), "timeZone": z}})
+        };
+        let calendars = r#"{"value":[{"id":"C1","name":"Work","isDefaultCalendar":true}]}"#.to_string();
+        let view = json!({"value": [ev("good", "UTC"), ev("bad", "Mars Standard Time")]}).to_string();
+        for tool in ["list", "slots"] {
+            let (tokens, _) =
+                crate::testutil::fake_server(vec![(200, r#"{"access_token":"at","expires_in":3600}"#.into())]);
+            let (base, _) = crate::testutil::fake_server(vec![(200, calendars.clone()), (200, view.clone())]);
+            let mb = Mailbox::for_graph_test(crate::testutil::graph_on(&base, &format!("{tokens}/token")));
+            let out = if tool == "list" {
+                list_events(&mb, &Args(&json!({"days": 2}))).expect("listed")
+            } else {
+                free_slots(&mb, &Args(&json!({"days": 2, "weekends": true}))).expect("slots")
+            };
+            let all = out.as_array().expect("array");
+            let last = all.last().expect("last");
+            assert_eq!(last["skipped"][0]["id"], "bad", "{tool}");
+            assert!(
+                last["skipped"][0]["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Mars Standard Time"),
+                "{tool}"
+            );
+            if tool == "list" {
+                assert!(all.iter().any(|e| e["title"] == "good"));
+                assert!(!all.iter().any(|e| e["title"] == "bad"));
+            }
+        }
+    }
 
     #[test]
     fn reads_dates() {

@@ -17,6 +17,7 @@ mod testutil;
 mod tools;
 mod util;
 mod web;
+mod winzones;
 mod xml;
 
 use app::App;

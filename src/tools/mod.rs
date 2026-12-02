@@ -53,6 +53,34 @@ pub struct Mailbox {
 }
 
 impl Mailbox {
+    /// A Microsoft mailbox on a fake Graph server, for the tests of the tools.
+    #[cfg(test)]
+    pub fn for_graph_test(g: Graph) -> Mailbox {
+        Mailbox {
+            id: "t".into(),
+            user: "ann@example.org".into(),
+            display_name: String::new(),
+            login: Login {
+                host: String::new(),
+                port: 0,
+                user: String::new(),
+                password: String::new(),
+                xoauth: false,
+            },
+            smtp_host: String::new(),
+            smtp_port: 0,
+            dav: dav::dav_for("https://dav.example.org", "u", "p"),
+            card_dav: dav::dav_for("https://dav.example.org", "u", "p"),
+            graph: Some(Arc::new(g)),
+            provider: Some(Provider::Microsoft),
+            session: None,
+            setup_error: None,
+            tz: chrono_tz::Europe::Paris,
+            backups: PathBuf::new(),
+            max_attachment: 0,
+        }
+    }
+
     pub fn resolve(a: &Account, cfg: &Config, store: &Arc<Store>) -> Mailbox {
         let d: &ServerDefaults = &cfg.defaults;
         let pick = |own: &str, default: &str| {
