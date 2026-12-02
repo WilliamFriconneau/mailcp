@@ -10,6 +10,7 @@ mod httpc;
 mod imap;
 mod mcp;
 mod oauth;
+mod seal;
 mod state;
 mod tools;
 mod util;

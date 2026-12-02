@@ -2,6 +2,7 @@
 //! connections people approved. One JSON file, written whole after every change, readable by this program only.
 //! Tokens and codes are kept as hashes: a copy of the file cannot be used to connect.
 
+use crate::seal::{self, SealKey};
 use crate::util::{self, Res, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -161,6 +162,8 @@ struct Data {
 
 pub struct Store {
     path: Option<PathBuf>,
+    /// Seals the passwords and refresh tokens in the file; none for a store kept in memory.
+    key: Option<SealKey>,
     data: Mutex<Data>,
 }
 
@@ -179,18 +182,45 @@ pub fn slug(s: &str) -> String {
 
 impl Store {
     pub fn open(dir: Option<PathBuf>) -> Res<Store> {
-        let path = dir.map(|d| d.join("state.json"));
-        let data = match &path {
-            Some(p) if p.exists() => {
-                let raw = std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?;
-                serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", p.display()))?
+        let path = dir.as_ref().map(|d| d.join("state.json"));
+        let mut key = None;
+        let mut data = Data::default();
+        let mut migrate = false;
+        if let (Some(dir), Some(p)) = (&dir, &path) {
+            let raw = if p.exists() {
+                Some(std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?)
+            } else {
+                None
+            };
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+            let sealed_in_file = raw.as_ref().is_some_and(|r| r.contains(seal::PREFIX));
+            let k = seal::load_key(&dir.join("state.key"), sealed_in_file)?;
+            if let Some(raw) = raw {
+                data = serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", p.display()))?;
+                // Secrets are clear in memory; one still in clear in the file (an earlier version) is sealed by
+                // the rewrite that follows.
+                for a in &mut data.accounts {
+                    migrate |= (!a.password.is_empty() && !seal::is_sealed(&a.password))
+                        || a.oauth
+                            .as_ref()
+                            .is_some_and(|l| !l.refresh_token.is_empty() && !seal::is_sealed(&l.refresh_token));
+                    a.password = seal::unseal(&k, &a.password)?;
+                    if let Some(l) = a.oauth.as_mut() {
+                        l.refresh_token = seal::unseal(&k, &l.refresh_token)?;
+                    }
+                }
             }
-            _ => Data::default(),
-        };
-        Ok(Store {
+            key = Some(k);
+        }
+        let store = Store {
             path,
+            key,
             data: Mutex::new(data),
-        })
+        };
+        if migrate {
+            store.write(|_| ())?;
+        }
+        Ok(store)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
@@ -203,7 +233,18 @@ impl Store {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
         let tmp = p.with_extension("json.tmp");
-        let body = serde_json::to_vec_pretty(d).map_err(|e| e.to_string())?;
+        let mut value = serde_json::to_value(d).map_err(|e| e.to_string())?;
+        if let Some(key) = &self.key {
+            for a in value["accounts"].as_array_mut().into_iter().flatten() {
+                if let Some(pw) = a["password"].as_str().map(str::to_string) {
+                    a["password"] = serde_json::Value::String(seal::seal(key, &pw)?);
+                }
+                if let Some(t) = a["oauth"]["refresh_token"].as_str().map(str::to_string) {
+                    a["oauth"]["refresh_token"] = serde_json::Value::String(seal::seal(key, &t)?);
+                }
+            }
+        }
+        let body = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
         write_private(&tmp, &body)?;
         std::fs::rename(&tmp, p).map_err(|e| format!("cannot write {}: {e}", p.display()))
     }
@@ -618,6 +659,97 @@ mod tests {
         let raw = r#"{"id":"a","person":"ann","label":"A","user":"a@example.org","password":"pw"}"#;
         let a: Account = serde_json::from_str(raw).expect("old state");
         assert!(a.oauth.is_none() && a.password == "pw");
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mailcp-state-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        d
+    }
+
+    fn secret_account() -> Account {
+        Account {
+            person: "ann".into(),
+            label: "Gmail".into(),
+            user: "ann@example.org".into(),
+            password: "app-password-fake".into(),
+            oauth: Some(OAuthLink {
+                provider: "google".into(),
+                refresh_token: "1//refresh-fake".into(),
+                needs_reconnect: false,
+            }),
+            ..Account::default()
+        }
+    }
+
+    #[test]
+    fn secrets_are_encrypted_in_the_file_and_read_back_in_clear() {
+        let dir = temp("enc");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        s.set_refresh_token("ann", "gmail", "1//rotated-fake").expect("rotate");
+        let raw = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(raw.contains("enc:v1:"));
+        for clear in ["app-password-fake", "1//refresh-fake", "1//rotated-fake"] {
+            assert!(!raw.contains(clear), "{clear} must not be in the file");
+        }
+        assert!(raw.contains("ann@example.org"), "only the secrets are sealed");
+        drop(s);
+        let again = Store::open(Some(dir.clone())).expect("reopen");
+        let a = again.account("ann", "gmail").expect("account");
+        assert_eq!(a.password, "app-password-fake");
+        assert_eq!(a.oauth.expect("link").refresh_token, "1//rotated-fake");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_state_file_from_an_earlier_version_is_read_then_rewritten_encrypted() {
+        let dir = temp("legacy");
+        let legacy = r#"{"accounts":[{"id":"home","person":"ann","label":"Home","user":"a@example.org","password":"old-clear-password"}],
+            "clients":{},"codes":{},"connections":{},"access":{},"refresh":{},"invites":{}}"#;
+        std::fs::write(dir.join("state.json"), legacy).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        assert_eq!(s.account("ann", "home").expect("a").password, "old-clear-password");
+        let raw = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!raw.contains("old-clear-password") && raw.contains("enc:v1:"));
+        assert!(dir.join("state.key").exists());
+        drop(s);
+        assert_eq!(
+            Store::open(Some(dir.clone()))
+                .expect("again")
+                .account("ann", "home")
+                .expect("a")
+                .password,
+            "old-clear-password"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lost_or_wrong_key_is_an_error_not_an_empty_start() {
+        let dir = temp("lost");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let key = std::fs::read(dir.join("state.key")).expect("key");
+        std::fs::remove_file(dir.join("state.key")).expect("rm");
+        let e = Store::open(Some(dir.clone())).err().expect("no key");
+        assert!(e.contains("state.key") && e.contains("missing"), "{e}");
+        assert!(
+            !dir.join("state.key").exists(),
+            "no new key was made over sealed secrets"
+        );
+        std::fs::write(dir.join("state.key"), vec![7u8; 32]).expect("other key");
+        assert!(
+            Store::open(Some(dir.clone()))
+                .err()
+                .expect("wrong key")
+                .contains("cannot be decrypted")
+        );
+        std::fs::write(dir.join("state.key"), key).expect("restore");
+        assert!(Store::open(Some(dir.clone())).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
