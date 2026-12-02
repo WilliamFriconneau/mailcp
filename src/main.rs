@@ -7,9 +7,11 @@ mod dav;
 mod graph;
 mod http;
 mod httpc;
+mod i18n;
 mod imap;
 mod mcp;
 mod oauth;
+mod provider;
 mod seal;
 mod state;
 #[cfg(test)]
