@@ -639,8 +639,8 @@ fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
         ),
         html_escape(&url),
         l.t(
-            "Quand Claude demande de se connecter, une page s'ouvre où l'on saisit un code d'invitation. L'accès est complet par défaut ; les restrictions sont dans les réglages avancés de cette page.",
-            "When Claude asks you to sign in, a page opens where you type an invitation code. Access is full by default; restrictions are in the advanced settings of that page.",
+            "Quand Claude demande de se connecter, une page s'ouvre où l'on saisit un code d'invitation. Sur la page de consentement, tous les outils sont proposés par défaut ; vous choisissez le niveau, les zones et les boîtes.",
+            "When Claude asks you to sign in, a page opens where you type an invitation code. On the consent page every tool is offered by default; you choose the level, the areas and the mailboxes.",
         ),
         l.t("Créer un code d'invitation", "Make an invitation code"),
         if cfg.consent_url().is_empty() {
