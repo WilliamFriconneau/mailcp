@@ -19,5 +19,7 @@ jobs:
       - name: The versions agree
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          # The add-on version drops a trailing ".0" (20261202.2 for 20261202.2.0).
+          v=${v%.0}
           grep -q "^version: \"$v\"" ha-addon/mailcp/config.yaml
           grep -q "MAILCP_VERSION: \"$v\"" ha-addon/mailcp/build.yaml
