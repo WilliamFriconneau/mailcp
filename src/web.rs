@@ -244,16 +244,16 @@ pub fn rights_fields(l: Lang, c: &Choice, accounts: &[Account]) -> String {
             Level::Drafts,
             l.t("Brouillons sans envoi", "Drafts, no sending"),
             l.t(
-                "Il lit, trie et prépare des brouillons ; aucun mail ne part sans vous, aucune invitation non plus.",
-                "It reads, sorts and prepares drafts; no mail leaves without you, and no invitation either.",
+                "L'assistant lit, trie et prépare des brouillons ; aucun mail ne part sans vous, aucune invitation non plus.",
+                "The assistant reads, sorts and prepares drafts; no mail leaves without you, and no invitation either.",
             ),
         ),
         level(
             Level::ReadOnly,
             l.t("Lecture seule", "Read only"),
             l.t(
-                "Il peut consulter, rien d'autre : il ne modifie ni n'envoie rien.",
-                "It can look, nothing else: it changes and sends nothing.",
+                "L'assistant peut seulement consulter : il ne modifie ni n'envoie rien.",
+                "The assistant can only look: it changes and sends nothing.",
             ),
         ),
     ));
@@ -302,8 +302,8 @@ pub fn rights_fields(l: Lang, c: &Choice, accounts: &[Account]) -> String {
             "All mailboxes, future ones included"
         ),
         l.t(
-            "Elle suivra les boîtes que vous ajouterez plus tard.",
-            "It will follow the mailboxes you add later."
+            "La connexion suivra les boîtes que vous ajouterez plus tard.",
+            "The connection will follow the mailboxes you add later."
         ),
     ));
     h.push_str("<div class=boxlist>");
@@ -334,18 +334,18 @@ pub fn rights_fields(l: Lang, c: &Choice, accounts: &[Account]) -> String {
         "<div class=\"sum s-full\"><b>{}</b> {}</div><div class=\"sum s-drafts\"><b>{}</b> {}</div><div class=\"sum s-readonly\"><b>{}</b> {}</div>",
         l.t("Résumé.", "Summary."),
         l.t(
-            "Peut lire, classer, rédiger, envoyer et supprimer, dans les zones cochées.",
-            "Can read, sort, write, send and delete, in the ticked areas.",
+            "L'assistant peut lire, classer, rédiger, envoyer et supprimer, dans les zones cochées.",
+            "The assistant can read, sort, write, send and delete, in the ticked areas.",
         ),
         l.t("Résumé.", "Summary."),
         l.t(
-            "Peut lire, classer et créer des brouillons, dans les zones cochées. Ne peut rien envoyer.",
-            "Can read, sort and create drafts, in the ticked areas. Cannot send anything.",
+            "L'assistant peut lire, classer et créer des brouillons, dans les zones cochées. Il ne peut rien envoyer.",
+            "The assistant can read, sort and create drafts, in the ticked areas. It cannot send anything.",
         ),
         l.t("Résumé.", "Summary."),
         l.t(
-            "Peut seulement consulter, dans toutes les zones. Ne peut rien modifier ni envoyer.",
-            "Can only look, in every area. Cannot change or send anything.",
+            "L'assistant peut seulement consulter, dans toutes les zones. Il ne peut rien modifier ni envoyer.",
+            "The assistant can only look, in every area. It cannot change or send anything.",
         ),
     ));
     h.push_str("</div>");
