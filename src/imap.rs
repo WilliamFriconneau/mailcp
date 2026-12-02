@@ -407,10 +407,6 @@ impl Imap {
         self.run(vec![Seg::T(format!("STORE 1:* {op} ({flags})"))]).map(|_| ())
     }
 
-    pub fn expunge(&mut self) -> Res<()> {
-        self.run(vec![t("EXPUNGE")]).map(|_| ())
-    }
-
     /// Moves a message of the selected folder. Nothing is lost on a refusal: the copy comes first.
     pub fn move_uid(&mut self, uid: u32, to: &str) -> Res<()> {
         if self.has("MOVE") {
@@ -419,14 +415,12 @@ impl Imap {
                 .map(|_| ())
                 .map_err(|e| format!("move to {to} refused: {e}"));
         }
+        // Checked before the copy, so that a refusal leaves nothing behind.
+        let expunge = uid_expunge(&self.caps, uid)?;
         self.run(vec![Seg::T(format!("UID COPY {uid} ")), folder(to)])
             .map_err(|e| format!("copy to {to} refused: {e}"))?;
         self.store(uid, "+FLAGS", "\\Deleted")?;
-        if self.has("UIDPLUS") {
-            self.run(vec![Seg::T(format!("UID EXPUNGE {uid}"))]).map(|_| ())
-        } else {
-            self.expunge()
-        }
+        self.run(vec![Seg::T(expunge)]).map(|_| ())
     }
 
     /// Copies a message of the selected folder to another folder (on Gmail, a folder is a label: this adds it).
@@ -438,12 +432,9 @@ impl Imap {
 
     /// Removes a message from the selected folder (on Gmail, from a label folder this removes the label only).
     pub fn remove_uid(&mut self, uid: u32) -> Res<()> {
+        let expunge = uid_expunge(&self.caps, uid)?;
         self.store(uid, "+FLAGS", "\\Deleted")?;
-        if self.has("UIDPLUS") {
-            self.run(vec![Seg::T(format!("UID EXPUNGE {uid}"))]).map(|_| ())
-        } else {
-            self.expunge()
-        }
+        self.run(vec![Seg::T(expunge)]).map(|_| ())
     }
 
     pub fn list(&mut self) -> Res<Vec<FolderInfo>> {
@@ -786,9 +777,31 @@ impl Pool {
     }
 }
 
+/// The command that removes one message flagged \\Deleted. Without UIDPLUS the only choice is the global EXPUNGE, which
+/// would also purge the messages the person flagged \\Deleted: refused instead.
+fn uid_expunge(caps: &[String], uid: u32) -> Res<String> {
+    if caps.iter().any(|c| c == "UIDPLUS") {
+        Ok(format!("UID EXPUNGE {uid}"))
+    } else {
+        Err("this server does not support UIDPLUS: deletion refused so as not to purge other messages".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_uidplus_no_global_expunge_is_ever_issued() {
+        let with = vec!["IMAP4REV1".to_string(), "UIDPLUS".to_string()];
+        assert_eq!(uid_expunge(&with, 42).expect("ok"), "UID EXPUNGE 42");
+        let without = vec!["IMAP4REV1".to_string(), "IDLE".to_string()];
+        let e = uid_expunge(&without, 42).expect_err("refused");
+        assert!(
+            e.contains("does not support UIDPLUS") && e.contains("not to purge other messages"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn utf7_round_trip() {

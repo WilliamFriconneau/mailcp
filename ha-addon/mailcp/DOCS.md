@@ -150,6 +150,10 @@ the same account.
 - **After a send:** once the SMTP server has accepted a mail, a later failure (copy in Sent, Answered or Forwarded flag,
   removal of the sent draft) never turns the answer into an error: the answer says the mail was sent and adds a warning, so
   that the assistant does not send it twice.
+- **Deleting and moving mail:** a server with `MOVE` moves the mail directly. Otherwise the add-on copies, flags `\Deleted`
+  and removes that one message with `UID EXPUNGE` (capability `UIDPLUS`). A server with neither is refused (*this server does
+  not support UIDPLUS: deletion refused so as not to purge other messages*): the add-on never issues a global `EXPUNGE`, which
+  would also purge mail you flagged `\Deleted` yourself.
 - Google offers no tasks over CalDAV: `list_tasks`, `create_task`, `complete_task` and `delete_task` answer with an error.
 - **Not yet checked against real accounts** (written from the providers' documentation, tested with fake servers only):
   the XOAUTH2 login on Gmail and Outlook, Google's CalDAV discovery and `expand` of recurring events, Google CardDAV paths,
