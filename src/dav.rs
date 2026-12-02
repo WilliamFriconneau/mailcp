@@ -1,6 +1,7 @@
 //! WebDAV, CalDAV and CardDAV over HTTPS with basic authentication: one request function, the discovery of the
 //! home sets, and the listing of collections. Writes are retried when the server says it is busy.
 
+use crate::auth::{Resource, Session};
 use crate::httpc;
 use crate::util::{self, Res, xml_escape};
 use crate::xml::{self, DavItem};
@@ -31,10 +32,20 @@ impl Resp {
     }
 }
 
+enum Auth {
+    /// The whole `Authorization` header value.
+    Basic(String),
+    /// A signed-in Google mailbox: a fresh access token at every request.
+    Bearer(Arc<Session>),
+}
+
 pub struct Dav {
     base: String,
-    auth: String,
+    auth: Auth,
     homes: Mutex<HashMap<&'static str, String>>,
+    /// Where discovery starts when the server has no well-known address, and where the home is if discovery fails:
+    /// kind -> (principal, fallback home).
+    hints: HashMap<&'static str, (String, String)>,
 }
 
 /// One Dav per login, so the connections and the discovery are shared by the calls of the same mailbox.
@@ -48,15 +59,46 @@ pub fn dav_for(base: &str, user: &str, password: &str) -> Arc<Dav> {
         .clone()
 }
 
+/// One Dav per signed-in mailbox and server. `hints`: (kind, principal, fallback home) for a server whose discovery
+/// does not start from a well-known address (Google CalDAV).
+pub fn dav_oauth(base: &str, session: &Arc<Session>, hints: &[(&'static str, String, String)]) -> Arc<Dav> {
+    static ALL: OnceLock<Mutex<HashMap<String, Arc<Dav>>>> = OnceLock::new();
+    let all = ALL.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = format!("{base}\noauth\n{}", session.serial);
+    let mut m = all.lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(key)
+        .or_insert_with(|| {
+            let mut d = Dav::with_auth(base, Auth::Bearer(session.clone()));
+            d.hints = hints.iter().map(|(k, p, f)| (*k, (p.clone(), f.clone()))).collect();
+            Arc::new(d)
+        })
+        .clone()
+}
+
 impl Dav {
     pub fn new(base: &str, user: &str, password: &str) -> Dav {
-        Dav {
-            base: base.trim_end_matches('/').to_string(),
-            auth: format!(
+        Dav::with_auth(
+            base,
+            Auth::Basic(format!(
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
-            ),
+            )),
+        )
+    }
+
+    fn with_auth(base: &str, auth: Auth) -> Dav {
+        Dav {
+            base: base.trim_end_matches('/').to_string(),
+            auth,
             homes: Mutex::new(HashMap::new()),
+            hints: HashMap::new(),
+        }
+    }
+
+    fn authorization(&self) -> Res<String> {
+        match &self.auth {
+            Auth::Basic(h) => Ok(h.clone()),
+            Auth::Bearer(s) => Ok(format!("Bearer {}", s.token(Resource::Dav)?)),
         }
     }
 
@@ -88,7 +130,7 @@ impl Dav {
     ) -> Res<Resp> {
         let url = self.url(path)?;
         let mut hs: Vec<(String, String)> = vec![
-            ("Authorization".into(), self.auth.clone()),
+            ("Authorization".into(), self.authorization()?),
             ("Content-Type".into(), ctype.into()),
         ];
         if let Some(d) = depth {
@@ -166,9 +208,10 @@ impl Dav {
         } else {
             ("/.well-known/carddav", "/carddav/", "addressbook-home-set", NS_CARD)
         };
+        let hint = self.hints.get(kind);
         let found = self
-            .discover(well_known, prop, ns)
-            .unwrap_or_else(|| fallback.to_string());
+            .discover(well_known, hint.map(|h| h.0.as_str()), prop, ns)
+            .unwrap_or_else(|| hint.map_or(fallback, |h| h.1.as_str()).to_string());
         self.homes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -176,7 +219,7 @@ impl Dav {
         found
     }
 
-    fn discover(&self, well_known: &str, prop: &str, ns: &str) -> Option<String> {
+    fn discover(&self, well_known: &str, principal_hint: Option<&str>, prop: &str, ns: &str) -> Option<String> {
         let ask = |path: &str, body: &str| -> Option<(String, Option<String>)> {
             let mut r = self.xml_request("PROPFIND", path, body, "0").ok()?;
             // The well-known address usually redirects; follow it once, by hand.
@@ -187,14 +230,19 @@ impl Dav {
             (r.status < 300).then_some(())?;
             Some((r.body, None))
         };
-        let (body, _) = ask(
-            well_known,
-            r#"<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
-        )?;
-        let principal = xml::Node::parse(&body)
-            .ok()?
-            .find("current-user-principal")?
-            .find_text("href")?;
+        let principal = match principal_hint {
+            Some(p) => p.to_string(),
+            None => {
+                let (body, _) = ask(
+                    well_known,
+                    r#"<d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
+                )?;
+                xml::Node::parse(&body)
+                    .ok()?
+                    .find("current-user-principal")?
+                    .find_text("href")?
+            }
+        };
         let (body, _) = ask(
             &principal,
             &format!(r#"<d:propfind xmlns:d="DAV:" xmlns:x="{ns}"><d:prop><x:{prop}/></d:prop></d:propfind>"#),

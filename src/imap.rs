@@ -20,7 +20,10 @@ pub struct Login {
     pub host: String,
     pub port: u16,
     pub user: String,
+    /// The password, or the access token when `xoauth` is set.
     pub password: String,
+    /// Sign in with SASL XOAUTH2 (Google, Microsoft) instead of LOGIN.
+    pub xoauth: bool,
 }
 
 /// A piece of a command: plain text, or a literal sent after the server's go-ahead.
@@ -124,11 +127,16 @@ impl Imap {
         if !greeting.text.starts_with("* OK") && !greeting.text.starts_with("* PREAUTH") {
             return Err(format!("unexpected greeting from {}: {}", l.host, greeting.text));
         }
-        let mut cmd = vec![t("LOGIN ")];
-        cmd.extend(string(&l.user));
-        cmd.push(t(" "));
-        cmd.extend(string(&l.password));
-        c.run(cmd).map_err(|e| format!("login refused by {}: {e}", l.host))?;
+        if l.xoauth {
+            c.authenticate_xoauth2(&l.user, &l.password)
+                .map_err(|e| format!("login refused by {}: {e}", l.host))?;
+        } else {
+            let mut cmd = vec![t("LOGIN ")];
+            cmd.extend(string(&l.user));
+            cmd.push(t(" "));
+            cmd.extend(string(&l.password));
+            c.run(cmd).map_err(|e| format!("login refused by {}: {e}", l.host))?;
+        }
         let (lines, _) = c.run(vec![t("CAPABILITY")])?;
         c.caps = lines
             .iter()
@@ -136,6 +144,33 @@ impl Imap {
             .flat_map(|s| s.split_whitespace().map(|w| w.to_ascii_uppercase()))
             .collect();
         Ok(c)
+    }
+
+    /// `AUTHENTICATE XOAUTH2` with the initial response. On a refusal the server sends a `+` line with a JSON error;
+    /// the client answers with an empty line and the tagged NO follows (RFC 4959 and the providers' guides).
+    fn authenticate_xoauth2(&mut self, user: &str, token: &str) -> Res<()> {
+        self.tag += 1;
+        let tag = format!("a{}", self.tag);
+        let line = format!(
+            "{tag} AUTHENTICATE XOAUTH2 {}\r\n",
+            crate::auth::xoauth2_initial_response(user, token)
+        );
+        self.write(line.as_bytes())?;
+        loop {
+            let l = self.read_line()?;
+            if l.text.starts_with('+') {
+                self.write(b"\r\n")?;
+                continue;
+            }
+            if let Some(rest) = l.text.strip_prefix(&format!("{tag} ")) {
+                let (status, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                return if status.eq_ignore_ascii_case("OK") {
+                    Ok(())
+                } else {
+                    Err(format!("{status} {text}"))
+                };
+            }
+        }
     }
 
     fn has(&self, cap: &str) -> bool {
@@ -377,6 +412,23 @@ impl Imap {
         }
         self.run(vec![Seg::T(format!("UID COPY {uid} ")), folder(to)])
             .map_err(|e| format!("copy to {to} refused: {e}"))?;
+        self.store(uid, "+FLAGS", "\\Deleted")?;
+        if self.has("UIDPLUS") {
+            self.run(vec![Seg::T(format!("UID EXPUNGE {uid}"))]).map(|_| ())
+        } else {
+            self.expunge()
+        }
+    }
+
+    /// Copies a message of the selected folder to another folder (on Gmail, a folder is a label: this adds it).
+    pub fn copy_uid(&mut self, uid: u32, to: &str) -> Res<()> {
+        self.run(vec![Seg::T(format!("UID COPY {uid} ")), folder(to)])
+            .map(|_| ())
+            .map_err(|e| format!("copy to {to} refused: {e}"))
+    }
+
+    /// Removes a message from the selected folder (on Gmail, from a label folder this removes the label only).
+    pub fn remove_uid(&mut self, uid: u32) -> Res<()> {
         self.store(uid, "+FLAGS", "\\Deleted")?;
         if self.has("UIDPLUS") {
             self.run(vec![Seg::T(format!("UID EXPUNGE {uid}"))]).map(|_| ())

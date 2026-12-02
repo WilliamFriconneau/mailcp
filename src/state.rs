@@ -44,6 +44,31 @@ pub struct Account {
     /// Listed in the add-on options: edited there, not on the page.
     #[serde(default)]
     pub from_options: bool,
+    /// Signed in with Google or Microsoft instead of a password (then `password` is empty).
+    #[serde(default)]
+    pub oauth: Option<OAuthLink>,
+}
+
+/// The sign-in of a mailbox at Google or Microsoft. The refresh token is kept in the state file like a password
+/// is (mode 0600, never shown, never logged, never sent through MCP).
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+pub struct OAuthLink {
+    /// `google` or `microsoft`.
+    pub provider: String,
+    pub refresh_token: String,
+    /// The provider refused the refresh token (`invalid_grant`): the person must sign in again on the page.
+    #[serde(default)]
+    pub needs_reconnect: bool,
+}
+
+impl std::fmt::Debug for OAuthLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthLink")
+            .field("provider", &self.provider)
+            .field("refresh_token", &"<hidden>")
+            .field("needs_reconnect", &self.needs_reconnect)
+            .finish()
+    }
 }
 
 /// What a connection may do. `areas` is a subset of mail, send, calendar, contacts; a read-only connection
@@ -232,6 +257,34 @@ impl Store {
                 d.accounts.push(a.clone());
             }
             a
+        })
+    }
+
+    /// Keeps the refresh token the provider just rotated.
+    pub fn set_refresh_token(&self, person: &str, id: &str, token: &str) -> Res<()> {
+        self.write(|d| {
+            if let Some(l) = d
+                .accounts
+                .iter_mut()
+                .find(|a| a.person == person && a.id == id)
+                .and_then(|a| a.oauth.as_mut())
+            {
+                l.refresh_token = token.to_string();
+            }
+        })
+    }
+
+    /// Marks a mailbox as to reconnect (or as reconnected).
+    pub fn set_reconnect(&self, person: &str, id: &str, needed: bool) -> Res<()> {
+        self.write(|d| {
+            if let Some(l) = d
+                .accounts
+                .iter_mut()
+                .find(|a| a.person == person && a.id == id)
+                .and_then(|a| a.oauth.as_mut())
+            {
+                l.needs_reconnect = needed;
+            }
         })
     }
 
@@ -539,6 +592,32 @@ mod tests {
             password: "pw".into(),
             ..Account::default()
         }
+    }
+
+    #[test]
+    fn the_refresh_token_is_kept_and_flagged_and_never_printed() {
+        let s = Store::open(None).expect("store");
+        let mut a = acct("ann", "Gmail");
+        a.password = String::new();
+        a.oauth = Some(OAuthLink {
+            provider: "google".into(),
+            refresh_token: "rt-secret-1".into(),
+            needs_reconnect: false,
+        });
+        let a = s.put_account(a).expect("put");
+        s.set_refresh_token("ann", &a.id, "rt-secret-2").expect("set");
+        s.set_reconnect("ann", &a.id, true).expect("flag");
+        let got = s.account("ann", &a.id).expect("account").oauth.expect("link");
+        assert_eq!(got.refresh_token, "rt-secret-2");
+        assert!(got.needs_reconnect);
+        assert!(!format!("{got:?}").contains("rt-secret"));
+    }
+
+    #[test]
+    fn a_password_mailbox_reads_back_without_oauth() {
+        let raw = r#"{"id":"a","person":"ann","label":"A","user":"a@example.org","password":"pw"}"#;
+        let a: Account = serde_json::from_str(raw).expect("old state");
+        assert!(a.oauth.is_none() && a.password == "pw");
     }
 
     #[test]

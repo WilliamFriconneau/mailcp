@@ -6,15 +6,21 @@ pub mod contacts;
 pub mod mail;
 pub mod tasks;
 
+use crate::auth::{Provider, Resource, Session};
 use crate::config::{Config, ServerDefaults};
 use crate::dav::{self, Dav};
+use crate::graph::Graph;
 use crate::imap::{Lease, Login, Pool};
-use crate::state::Account;
+use crate::state::{Account, Store};
 use crate::util::Res;
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
+
+fn util_encode(s: &str) -> String {
+    crate::util::percent_encode(s)
+}
 
 pub fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
@@ -30,14 +36,24 @@ pub struct Mailbox {
     pub login: Login,
     pub smtp_host: String,
     pub smtp_port: u16,
+    /// Calendars (CalDAV). Not used for a Microsoft mailbox, whose calendars and tasks come from `graph`.
     pub dav: Arc<Dav>,
+    /// Contacts (CardDAV); the same server as `dav` unless the provider has two (Google).
+    pub card_dav: Arc<Dav>,
+    /// Microsoft Graph: calendars, tasks and contacts of a Microsoft mailbox.
+    pub graph: Option<Arc<Graph>>,
+    /// Set for a mailbox signed in with Google or Microsoft.
+    pub provider: Option<Provider>,
+    session: Option<Arc<Session>>,
+    /// Why the mailbox cannot be used at all (sign-in not set up): every tool answers it.
+    pub setup_error: Option<String>,
     pub tz: Tz,
     pub backups: PathBuf,
     pub max_attachment: usize,
 }
 
 impl Mailbox {
-    pub fn resolve(a: &Account, cfg: &Config) -> Mailbox {
+    pub fn resolve(a: &Account, cfg: &Config, store: &Arc<Store>) -> Mailbox {
         let d: &ServerDefaults = &cfg.defaults;
         let pick = |own: &str, default: &str| {
             if own.is_empty() {
@@ -48,7 +64,7 @@ impl Mailbox {
         };
         let port = |own: u16, default: u16| if own == 0 { default } else { own };
         let dav_url = pick(&a.dav_url, &d.dav_url);
-        Mailbox {
+        let mut mb = Mailbox {
             id: a.id.clone(),
             user: a.user.clone(),
             display_name: a.display_name.clone(),
@@ -57,18 +73,96 @@ impl Mailbox {
                 port: port(a.imap_port, d.imap_port),
                 user: a.user.clone(),
                 password: a.password.clone(),
+                xoauth: false,
             },
             smtp_host: pick(&a.smtp_host, &d.smtp_host),
             smtp_port: port(a.smtp_port, d.smtp_port),
             dav: dav::dav_for(&dav_url, &a.user, &a.password),
+            card_dav: dav::dav_for(&dav_url, &a.user, &a.password),
+            graph: None,
+            provider: None,
+            session: None,
+            setup_error: None,
             tz: a.timezone.parse().unwrap_or(cfg.timezone),
             backups: cfg.backups_dir().join(&a.person).join(&a.id),
             max_attachment: cfg.max_attachment,
+        };
+        if a.oauth.is_some() {
+            mb.sign_in(a, cfg, store);
         }
+        mb
+    }
+
+    /// A mailbox signed in with Google or Microsoft: the servers of the provider, and tokens instead of a password.
+    fn sign_in(&mut self, a: &Account, cfg: &Config, store: &Arc<Store>) {
+        let session = match crate::auth::session_for(a, cfg, store) {
+            Ok(s) => s,
+            Err(e) => {
+                self.setup_error = Some(e);
+                return;
+            }
+        };
+        let p = session.provider;
+        let (ih, ip) = p.imap();
+        let (sh, sp) = p.smtp();
+        self.login.host = ih.into();
+        self.login.port = ip;
+        self.login.xoauth = true;
+        self.login.password = String::new();
+        self.smtp_host = sh.into();
+        self.smtp_port = sp;
+        self.provider = Some(p);
+        match p {
+            Provider::Google => {
+                let who = util_encode(&a.user);
+                self.dav = dav::dav_oauth(
+                    "https://apidata.googleusercontent.com",
+                    &session,
+                    &[(
+                        "calendar",
+                        format!("/caldav/v2/{who}/user"),
+                        format!("/caldav/v2/{who}/"),
+                    )],
+                );
+                self.card_dav = dav::dav_oauth(
+                    "https://www.googleapis.com",
+                    &session,
+                    &[(
+                        "addressbook",
+                        format!("/carddav/v1/principals/{who}/"),
+                        format!("/carddav/v1/principals/{who}/lists/"),
+                    )],
+                );
+            }
+            Provider::Microsoft => {
+                self.graph = Some(Arc::new(Graph::new(session.clone())));
+            }
+        }
+        self.session = Some(session);
+    }
+
+    /// The login for IMAP: the password, or a fresh access token for a signed-in mailbox.
+    pub fn mail_login(&self) -> Res<Login> {
+        if let Some(e) = &self.setup_error {
+            return Err(e.clone());
+        }
+        let mut l = self.login.clone();
+        if let Some(s) = &self.session {
+            l.password = s.token(Resource::Mail)?;
+        }
+        Ok(l)
     }
 
     pub fn imap(&self) -> Res<Lease> {
-        pool().get(&self.login)
+        if let Some(e) = &self.setup_error {
+            return Err(e.clone());
+        }
+        pool().get(&self.mail_login()?)
+    }
+
+    /// Google and Microsoft file a sent mail by themselves when it goes through their SMTP server.
+    pub fn files_sent_mail(&self) -> bool {
+        self.provider.is_some()
     }
 
     /// Keeps a copy of what is about to be deleted or replaced.

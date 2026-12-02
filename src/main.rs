@@ -1,8 +1,10 @@
 //! mailcp: an MCP server for mail, calendars, tasks and contacts, with sign-in for Claude on the web.
 
 mod app;
+mod auth;
 mod config;
 mod dav;
+mod graph;
 mod http;
 mod httpc;
 mod imap;
@@ -69,6 +71,7 @@ fn run() -> Result<(), String> {
             dav_url: s.dav_url.clone(),
             timezone: s.timezone.clone(),
             from_options: true,
+            oauth: None,
         })
         .collect();
     store.sync_seeds(&seeds)?;

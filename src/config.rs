@@ -33,6 +33,12 @@ pub struct Config {
     pub max_attachment: usize,
     /// Mailboxes listed in the options: the page shows them read-only.
     pub seeds: Vec<Seed>,
+    pub google_client_id: String,
+    pub google_client_secret: String,
+    /// Microsoft: a public client (PKCE), so no secret.
+    pub microsoft_client_id: String,
+    /// Where Google and Microsoft send the person back; empty: the private address of the page + `/connect/callback`.
+    pub oauth_redirect_uri: String,
 }
 
 /// Where a mailbox lives unless it says otherwise.
@@ -178,6 +184,10 @@ impl Config {
             extra_redirects: get_list("extra_redirects"),
             max_attachment: 5_000_000,
             seeds,
+            google_client_id: get("google_client_id").unwrap_or_default(),
+            google_client_secret: get("google_client_secret").unwrap_or_default(),
+            microsoft_client_id: get("microsoft_client_id").unwrap_or_default(),
+            oauth_redirect_uri: get("oauth_redirect_uri").unwrap_or_default(),
         })
     }
 
@@ -197,6 +207,21 @@ impl Config {
         std::fs::read_to_string(self.data_dir.join(name))
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .unwrap_or_default()
+    }
+
+    /// The address Google and Microsoft send the browser back to after the sign-in. It must be declared as is in the
+    /// provider's console. Without a private address of the page it is `http://localhost/...`: the page then
+    /// does not load, but the address of the tab carries the code, which the person pastes on the page.
+    pub fn redirect_uri(&self) -> String {
+        if !self.oauth_redirect_uri.is_empty() {
+            return self.oauth_redirect_uri.clone();
+        }
+        let page = self.consent_url();
+        if page.is_empty() {
+            "http://localhost/connect/callback".to_string()
+        } else {
+            format!("{page}/connect/callback")
+        }
     }
 
     pub fn backups_dir(&self) -> PathBuf {

@@ -42,8 +42,34 @@ fn split(url: &str) -> Res<(String, u16, String)> {
     Ok((host.to_string(), port, path))
 }
 
+/// Plain `http://` is accepted for the machine itself only (a local test server): a token never travels in clear
+/// over a network.
+fn split_loopback(url: &str) -> Res<(String, u16, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("only https:// addresses are used: {url}"))?;
+    let (authority, path) = rest
+        .split_once('/')
+        .map(|(a, p)| (a, format!("/{p}")))
+        .unwrap_or((rest, "/".into()));
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            (h, p.parse().map_err(|_| format!("bad port in {url}"))?)
+        }
+        _ => (authority, 80),
+    };
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(format!("only https:// addresses are used: {url}"));
+    }
+    Ok((host.to_string(), port, path))
+}
+
+trait Io: Read + Write {}
+impl<T: Read + Write> Io for T {}
+
 pub fn request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], timeout: Duration) -> Res<Answer> {
-    let (host, port, path) = split(url)?;
+    let plain = url.starts_with("http://");
+    let (host, port, path) = if plain { split_loopback(url)? } else { split(url)? };
     let addr = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {host}: {e}"))?
@@ -53,10 +79,14 @@ pub fn request(method: &str, url: &str, headers: &[(String, String)], body: &[u8
         .map_err(|e| format!("cannot reach {host}:{port}: {e}"))?;
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
-    let name =
-        rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| format!("bad host name {host}: {e}"))?;
-    let conn = rustls::ClientConnection::new(crate::imap::tls_config(), name).map_err(|e| format!("TLS: {e}"))?;
-    let mut s = rustls::StreamOwned::new(conn, tcp);
+    let mut s: Box<dyn Io> = if plain {
+        Box::new(tcp)
+    } else {
+        let name =
+            rustls::pki_types::ServerName::try_from(host.clone()).map_err(|e| format!("bad host name {host}: {e}"))?;
+        let conn = rustls::ClientConnection::new(crate::imap::tls_config(), name).map_err(|e| format!("TLS: {e}"))?;
+        Box::new(rustls::StreamOwned::new(conn, tcp))
+    };
 
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: mailcp\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n",
@@ -179,6 +209,16 @@ mod tests {
         assert_eq!(split("https://h:8443").expect("url"), ("h".into(), 8443, "/".into()));
         assert!(split("http://h/").is_err());
         assert!(split("https://user@h/").is_err());
+    }
+
+    #[test]
+    fn plain_http_is_for_the_machine_itself() {
+        assert_eq!(
+            split_loopback("http://127.0.0.1:8080/token").expect("url"),
+            ("127.0.0.1".into(), 8080, "/token".into())
+        );
+        assert!(split_loopback("http://example.org/").is_err());
+        assert!(split_loopback("http://127.0.0.1.example.org/").is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use crate::app::App;
 use crate::http::{Req, Resp};
 use crate::state::{Account, Connection};
-use crate::tools::{self, Args, Kind, Mailbox, Tool};
+use crate::tools::{self, Args, Kind, Tool};
 use crate::util::Res;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -173,7 +173,10 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
         Err(e) => return text_result(e, true),
     };
     eprintln!("tool {name} by {} on {}", conn.person, account.id);
-    let mb = Mailbox::resolve(&account, &app.cfg);
+    let mb = app.mailbox(&account);
+    if let Some(e) = &mb.setup_error {
+        return text_result(e.clone(), true);
+    }
     match (tool.run)(&mb, &a) {
         Ok(Value::String(s)) => text_result(s, false),
         Ok(v) => text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false),

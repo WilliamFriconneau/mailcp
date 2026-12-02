@@ -1,19 +1,22 @@
 //! The application: shared state, rate limits, and the routing of a request to the MCP endpoint, the OAuth
 //! endpoints or the page.
 
+use crate::auth::Flows;
 use crate::config::Config;
 use crate::http::{Origin, Req, Resp};
 use crate::state::{Store, now};
 use crate::{mcp, oauth, web};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub struct App {
     pub cfg: Config,
-    pub store: Store,
+    pub store: Arc<Store>,
     pub limits: Limiter,
     /// Pending approvals: nonce -> what was shown to the person.
     pub consents: Mutex<HashMap<String, Consent>>,
+    /// Google and Microsoft sign-ins started on the page and not yet finished.
+    pub flows: Flows,
 }
 
 pub struct Consent {
@@ -61,10 +64,16 @@ impl App {
     pub fn new(cfg: Config, store: Store) -> App {
         App {
             cfg,
-            store,
+            store: Arc::new(store),
             limits: Limiter::default(),
             consents: Mutex::new(HashMap::new()),
+            flows: Flows::default(),
         }
+    }
+
+    /// A mailbox ready to use (for a signed-in one, with its tokens looked after).
+    pub fn mailbox(&self, a: &crate::state::Account) -> crate::tools::Mailbox {
+        crate::tools::Mailbox::resolve(a, &self.cfg, &self.store)
     }
 
     /// The person behind a request that came through the tailnet or Home Assistant door.
