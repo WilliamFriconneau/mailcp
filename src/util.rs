@@ -16,6 +16,68 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+/// A network timeout. The default is the given number of seconds; `MAILCP_NET_TIMEOUT` (seconds, may be fractional)
+/// replaces every one of them, which is how the tests face a server that never answers.
+pub fn net_timeout(default_secs: u64) -> std::time::Duration {
+    std::env::var("MAILCP_NET_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| *s > 0.0 && *s <= 600.0)
+        .map(std::time::Duration::from_secs_f64)
+        .unwrap_or(std::time::Duration::from_secs(default_secs))
+}
+
+/// The first wait before a new attempt (then three times longer): one second, shorter under `MAILCP_NET_TIMEOUT`.
+fn retry_step() -> std::time::Duration {
+    if std::env::var("MAILCP_NET_TIMEOUT").is_ok() {
+        std::time::Duration::from_millis(100)
+    } else {
+        std::time::Duration::from_secs(1)
+    }
+}
+
+/// Whether a failure is the network's and may pass: a server that does not answer, a connection cut. A refused
+/// login or a refused request is not, and asking again would change nothing.
+pub fn is_transient(e: &str) -> bool {
+    let low = e.to_lowercase();
+    if low.contains("login refused") || low.contains("only https") {
+        return false;
+    }
+    [
+        "cannot reach",
+        "cannot send",
+        "cannot resolve",
+        "timed out",
+        "timeout",
+        "reset",
+        "broken pipe",
+        "eof",
+        "connection closed",
+        "temporarily unavailable",
+        "no data",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+/// Runs `f` up to `attempts` times while it fails for a reason of the network, waiting longer each time (1 s, 3 s,
+/// 9 s...). Only for what can safely be asked again: never a send that the server may have accepted.
+pub fn retry_transient<T>(attempts: usize, mut f: impl FnMut() -> Res<T>) -> Res<T> {
+    let mut wait = retry_step();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match f() {
+            Err(e) if tries < attempts && is_transient(&e) => {
+                std::thread::sleep(wait);
+                wait *= 3;
+            }
+            Err(e) if tries > 1 => return Err(format!("{e} (after {tries} attempts)")),
+            other => return other,
+        }
+    }
+}
+
 /// An unguessable URL-safe token of 256 bits.
 pub fn token() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<32>())
@@ -123,6 +185,49 @@ pub fn plain_text(t: &str, max: usize) -> String {
     .replace_all(&t, "");
     let t = re(&BLANKS, r"\n{3,}").replace_all(&t, "\n\n");
     truncate(t.trim(), max)
+}
+
+/// A mail body without what it quotes: the quoted lines (`>`), the reply header ("On … wrote:", "Le … a écrit :",
+/// "-----Original Message-----", "De : … Envoyé : …") and everything after it.
+pub fn without_quoted(body: &str) -> String {
+    static CUT: OnceLock<Regex> = OnceLock::new();
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    let cut = re(
+        &CUT,
+        r"(?i)^\s*(on .{0,200}wrote\s*:|le .{0,200}a écrit\s*:|-{2,}\s*(original message|message d'origine|forwarded message|message transféré)\s*-*|_{10,})\s*$",
+    );
+    let header = re(&HEADER, r"(?i)^\s*(from|de)\s*:");
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = body.lines().map(str::trim_end).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        // A "From:" or "De :" line followed by "Sent:", "Date:", "Envoyé :", "To:"… opens a quoted header block.
+        let block = header.is_match(l)
+            && lines.get(i + 1).is_some_and(|n| {
+                let n = n.trim_start().to_lowercase();
+                ["sent", "date", "envoyé", "to", "à", "subject", "objet"]
+                    .iter()
+                    .any(|k| n.starts_with(&format!("{k}:")) || n.starts_with(&format!("{k} :")))
+            });
+        if cut.is_match(l) || block {
+            break;
+        }
+        if !l.trim_start().starts_with('>') {
+            kept.push(l);
+        }
+    }
+    kept.join("\n").trim().to_string()
+}
+
+/// One line of at most `max` characters: the start of a text, quoted history left out, spaces collapsed.
+pub fn preview(body: &str, max: usize) -> String {
+    let flat = without_quoted(body).split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let cut: String = flat.chars().take(max).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        flat
+    }
 }
 
 /// Invisible formatting characters (Unicode category Cf) that can disguise text: soft hyphen, Arabic marks, the
@@ -235,6 +340,54 @@ pub fn fields(obj: &str, name: &str) -> Vec<String> {
         .filter(|l| prop_name(l) == name)
         .filter_map(|l| l.split_once(':').map(|(_, v)| unescape_text(v.trim_end_matches('\r'))))
         .collect()
+}
+
+/// The relations of a card (vCard RELATED): (type, kind, value) where kind is "name" for a text value, "uid" for a
+/// `urn:uuid:` reference (the value is the bare uid) and "uri" for any other URI. A line without a type is `other`.
+pub fn related_of(obj: &str) -> Vec<(String, &'static str, String)> {
+    let mut out = Vec::new();
+    for l in obj.split('\n').filter(|l| prop_name(l) == "RELATED") {
+        let Some((head, value)) = l.split_once(':') else {
+            continue;
+        };
+        let value = value.trim_end_matches('\r').trim();
+        if value.is_empty() {
+            continue;
+        }
+        let params: Vec<(String, String)> = head
+            .split(';')
+            .skip(1)
+            .filter_map(|p| {
+                p.split_once('=')
+                    .map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().trim_matches('"').to_string()))
+            })
+            .collect();
+        let get = |k: &str| {
+            params
+                .iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        let kind = get("TYPE")
+            .iter()
+            .flat_map(|t| t.split(','))
+            .map(|t| t.trim().to_lowercase())
+            .find(|t| !t.is_empty())
+            .unwrap_or_else(|| "other".into());
+        let is_text = get("VALUE").iter().any(|v| v.eq_ignore_ascii_case("text"));
+        let (how, v) = if is_text {
+            ("name", unescape_text(value))
+        } else if let Some(id) = value.strip_prefix("urn:uuid:") {
+            ("uid", id.to_string())
+        } else if value.contains(':') {
+            ("uri", value.to_string())
+        } else {
+            ("name", unescape_text(value))
+        };
+        out.push((kind, how, v));
+    }
+    out
 }
 
 /// The raw value (no unescaping) and the parameters part of the first line of a property.
@@ -416,5 +569,65 @@ mod tests {
         let src = include_str!("util.rs");
         let doc = "/// At most `max` characters, then \" (truncated)\".\npub fn truncate(";
         assert!(src.contains(doc));
+    }
+
+    #[test]
+    fn quoted_history_and_signature_are_cut() {
+        let body =
+            "Thanks, see you at 10.\n\n> old line\n\nOn Mon, 1 Jan 2026, Bob <bob@example.com> wrote:\n> earlier\nmore";
+        assert_eq!(without_quoted(body), "Thanks, see you at 10.");
+        let fr = "Oui.\n\nLe lun. 1 janv. 2026 à 10:00, Bob <bob@example.com> a écrit :\n> avant";
+        assert_eq!(without_quoted(fr), "Oui.");
+        // The signature stays: it carries phone numbers.
+        assert_eq!(
+            without_quoted("Hello\n-- \nAnn, example.com"),
+            "Hello\n--\nAnn, example.com"
+        );
+        let outlook = "Ok\n\nDe : Bob\nEnvoyé : lundi\nObjet : x\n\nancien";
+        assert_eq!(without_quoted(outlook), "Ok");
+        let orig = "Ok\n-----Original Message-----\nFrom: Bob\nold";
+        assert_eq!(without_quoted(orig), "Ok");
+        // A sentence that merely starts with "From" or "Le" is kept.
+        assert_eq!(
+            without_quoted("From now on I work Mondays.\nLe point est clair."),
+            "From now on I work Mondays.\nLe point est clair."
+        );
+    }
+
+    #[test]
+    fn a_preview_is_one_short_line() {
+        let p = preview("Line one\n\n   line   two is long enough", 12);
+        assert_eq!(p, "Line one lin…");
+        assert_eq!(preview("short", 50), "short");
+    }
+
+    #[test]
+    fn only_a_failure_of_the_network_is_asked_again_and_the_waits_grow() {
+        assert!(is_transient("cannot reach imap.example.com:993: connection timed out"));
+        assert!(!is_transient("login refused by imap.example.com: bad password"));
+        assert!(!is_transient("`uid` is required"));
+        let mut calls = 0;
+        let r: Res<u8> = retry_transient(3, || {
+            calls += 1;
+            if calls < 3 {
+                Err("cannot reach x: timed out".into())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(r, Ok(7));
+        let mut calls = 0;
+        let r: Res<u8> = retry_transient(3, || {
+            calls += 1;
+            Err("login refused by x".into())
+        });
+        assert_eq!((calls, r), (1, Err("login refused by x".to_string())));
+        let mut calls = 0;
+        let e = retry_transient::<u8>(2, || {
+            calls += 1;
+            Err("read timed out".into())
+        })
+        .expect_err("gives up");
+        assert!(calls == 2 && e.contains("after 2 attempts"), "{calls} {e}");
     }
 }

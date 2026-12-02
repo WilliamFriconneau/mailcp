@@ -349,6 +349,9 @@ async def main():
         check(not await browser.js("document.querySelector('input[name=all]').checked"), "all mailboxes is not ticked by default")
         check(await browser.js("[...document.querySelectorAll('input[name^=acct_]')].every(e=>!e.checked)"), "no mailbox is ticked by default")
         check(await browser.js("getComputedStyle(document.querySelector('.s-full')).display") != "none", "the summary of the level is shown")
+        text = await browser.js("document.body.textContent")
+        check("L\u2019assistant" in text or "L'assistant" in text, "the page says \"l'assistant\"")
+        check(not any(w in text for w in ("Il lit", "Il peut", "Elle veut", "Elle demande")), "no gendered pronoun for the assistant or the application")
         if args.shots:
             await browser.shot(os.path.join(args.shots, "consentement-defaut.png"))
 

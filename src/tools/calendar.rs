@@ -22,7 +22,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "list_events",
             Read,
-            "Events of the calendars, oldest first, recurring events expanded. Ask for the next `days` days and, if needed, `past_days` back.",
+            "Events of the calendars, oldest first, recurring ones expanded.",
             [
                 opt(
                     "days",
@@ -46,11 +46,19 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_event",
             Write,
-            "Create an event. start and end are YYYY-MM-DDTHH:MM in the mailbox's time zone, or YYYY-MM-DD with all_day=true. Without end: one hour (or one day). Participants are never added here: use invite.",
+            "Create an event; to add participants, use invite.",
             [
                 req("title", "string", "Title"),
-                req("start", "string", "Start"),
-                opt("end", "string", "End"),
+                req(
+                    "start",
+                    "string",
+                    "YYYY-MM-DDTHH:MM in the mailbox time zone, or YYYY-MM-DD with all_day"
+                ),
+                opt(
+                    "end",
+                    "string",
+                    "Same format; one hour (or one day) after the start by default"
+                ),
                 opt(
                     "calendar",
                     "string",
@@ -70,7 +78,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "update_event",
             Write,
-            "Change an event (uid: see list_events with details=true). Only the given fields change; location or description set to an empty string clear it.",
+            "Change an event; only the given fields change, an empty location or description clears it.",
             [
                 req("uid", "string", "The uid of the event"),
                 opt("title", "string", "New title"),
@@ -85,14 +93,14 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "delete_event",
             Write,
-            "Delete an event (uid: see list_events with details=true). A copy is kept on the server running this program.",
+            "Delete an event (uid from list_events with details=true).",
             [req("uid", "string", "The uid of the event")],
             delete_event
         ),
         tool!(
             "free_slots",
             Read,
-            "Find free slots in the next days across all calendars, within working hours. Up to 20 slots {start, end}.",
+            "Free slots in the next days across all calendars, within working hours.",
             [
                 opt("days", "integer", "Look at the next N days, 7 by default, 30 at most"),
                 opt("duration_minutes", "integer", "Minimum length, 60 by default"),
@@ -105,7 +113,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "invite",
             Send,
-            "Mail an invitation (a calendar file attached, answerable with yes or no) for an existing event to the given addresses.",
+            "Mail an invitation for an existing event to the given addresses.",
             [
                 req("uid", "string", "The uid of the event"),
                 req("attendees", "strings", "Addresses to invite"),
@@ -447,6 +455,42 @@ fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(Value::Array(out))
 }
 
+/// Today's events of the mailbox (and its subscriptions), in its time zone, earliest first, one short line each.
+/// The second value lists what could not be read.
+pub fn today_events(mb: &Mailbox) -> Res<(Vec<Value>, Vec<Value>)> {
+    let now = Utc::now();
+    let day = now.with_timezone(&mb.tz).date_naive();
+    let midnight = |d: NaiveDate| {
+        mb.tz
+            .from_local_datetime(&d.and_time(NaiveTime::MIN))
+            .earliest()
+            .map(|x| x.with_timezone(&Utc))
+            .unwrap_or(now)
+    };
+    let (from, to) = (midnight(day), midnight(day + Duration::days(1)));
+    let (mut events, skipped) = fetch_events(mb, from, to, None)?;
+    events.retain(|e| e.end.with_timezone(&Utc) > from && e.start.with_timezone(&Utc) < to);
+    events.sort_by(|x, y| (x.start, &x.title).cmp(&(y.start, &y.title)));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in events {
+        if !seen.insert((e.calendar.clone(), e.title.clone(), e.start, e.end)) {
+            continue;
+        }
+        let time = if e.all_day {
+            "all day".to_string()
+        } else {
+            format!("{}-{}", e.start.format("%H:%M"), e.end.format("%H:%M"))
+        };
+        let mut r = json!({"time": time, "title": util::truncate(&e.title, 100), "calendar": e.calendar});
+        if !e.location.is_empty() {
+            r["location"] = json!(util::truncate(&e.location, 80));
+        }
+        out.push(r);
+    }
+    Ok((out, skipped))
+}
+
 // ---- writing ----
 
 fn now_stamp() -> String {
@@ -670,7 +714,7 @@ fn rewrite(ics: &str, add: &[String], drop: &[&str]) -> String {
 fn update_event_graph(mb: &Mailbox, g: &graph::Graph, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
     let ev = g.event(uid)?;
-    mb.backup(&format!("event-{uid}.json"), &ev.to_string());
+    mb.backup(&format!("event-{uid}.json"), &ev.to_string())?;
     let when = |key: &str| a.str(key).map(|v| parse_when(v, mb.tz)).transpose();
     let patch = graph::event_patch(
         &ev,
@@ -698,7 +742,7 @@ fn update_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     }
     let uid = a.need("uid")?;
     let (href, etag, ics, name) = find_event(mb, uid)?;
-    mb.backup(&format!("event-{uid}.ics"), &ics);
+    mb.backup(&format!("event-{uid}.ics"), &ics)?;
     let plain = unfold(&ics);
     let all_day = a.bool("all_day").unwrap_or_else(|| {
         util::field_raw(&plain, "DTSTART").is_some_and(|(p, _)| p.to_ascii_uppercase().contains("VALUE=DATE"))
@@ -743,13 +787,13 @@ fn delete_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
     if let Some(g) = &mb.graph {
         let ev = g.event(uid)?;
-        mb.backup(&format!("event-{uid}.json"), &ev.to_string());
+        mb.backup(&format!("event-{uid}.json"), &ev.to_string())?;
         let name = g.event_calendar_name(uid);
         g.delete_event(uid)?;
         return Ok(json!(format!("event deleted from \"{name}\". A copy was kept.")));
     }
     let (href, etag, ics, name) = find_event(mb, uid)?;
-    mb.backup(&format!("event-{uid}.ics"), &ics);
+    mb.backup(&format!("event-{uid}.ics"), &ics)?;
     mb.dav.delete(&href, etag.as_deref())?;
     Ok(json!(format!("event deleted from \"{name}\". A copy was kept.")))
 }

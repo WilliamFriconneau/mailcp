@@ -156,16 +156,22 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 impl Imap {
+    /// Connects and logs in. A server that does not answer is tried up to three times, with growing waits; a refused
+    /// login is not tried again.
     pub fn connect(l: &Login) -> Res<Imap> {
+        crate::util::retry_transient(3, || Imap::connect_once(l))
+    }
+
+    fn connect_once(l: &Login) -> Res<Imap> {
         let addr = (l.host.as_str(), l.port)
             .to_socket_addrs()
             .map_err(|e| format!("cannot resolve {}: {e}", l.host))?
             .next()
             .ok_or_else(|| format!("no address for {}", l.host))?;
-        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
+        let tcp = TcpStream::connect_timeout(&addr, crate::util::net_timeout(15))
             .map_err(|e| format!("cannot reach {}:{}: {e}", l.host, l.port))?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(90)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
+        let _ = tcp.set_read_timeout(Some(crate::util::net_timeout(90)));
+        let _ = tcp.set_write_timeout(Some(crate::util::net_timeout(60)));
         let name = rustls::pki_types::ServerName::try_from(l.host.clone())
             .map_err(|e| format!("bad host name {}: {e}", l.host))?;
         let conn = rustls::ClientConnection::new(tls_config(), name).map_err(|e| format!("TLS: {e}"))?;
@@ -412,8 +418,32 @@ impl Imap {
         Ok(out)
     }
 
-    pub fn fetch_headers(&mut self, uids: &[u32]) -> Res<Vec<Head>> {
-        self.fetch(uids, "UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)]")
+    /// The headers and the start of the body (4 KiB), enough for a one-line preview. Nothing is marked as read.
+    pub fn fetch_previews(&mut self, uids: &[u32]) -> Res<Vec<Head>> {
+        self.fetch(uids, "UID FLAGS BODY.PEEK[]<0.4096>")
+    }
+
+    /// Chosen header lines of several messages, with their flags.
+    pub fn fetch_fields(&mut self, uids: &[u32], fields: &str) -> Res<Vec<Head>> {
+        self.fetch(uids, &format!("UID FLAGS BODY.PEEK[HEADER.FIELDS ({fields})]"))
+    }
+
+    /// Says clearly when a message is not in the selected folder (a STORE or a MOVE on a missing uid answers OK
+    /// and does nothing, which would pass for success).
+    pub fn require_uid(&mut self, uid: u32) -> Res<()> {
+        let found = self.uid_search(vec![Seg::T(format!("UID {uid}"))])?;
+        if found.contains(&uid) {
+            Ok(())
+        } else {
+            let folder = self
+                .selected
+                .as_ref()
+                .map_or("the folder", |(n, _)| n.as_str())
+                .to_string();
+            Err(format!(
+                "mail {uid} not found in {folder}: it may have been moved or deleted; list the folder again for the current ids"
+            ))
+        }
     }
 
     /// The whole message, without marking it as read.

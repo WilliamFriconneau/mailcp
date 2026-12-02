@@ -567,12 +567,12 @@ fn consent_page(
              <div class=actions><button name=decision value=allow>{allow}</button><button class=plain name=decision value=deny>{refuse}</button></div></form>\
              <p class=hint>{revoke}</p>",
             title = l.t("Autoriser une connexion", "Allow a connection"),
-            app_label = l.t("Application qui demande l'accès", "Application asking for access"),
+            app_label = l.t("Assistant qui demande l'accès", "Assistant asking for access"),
             c = html_escape(client),
             ask = crate::tr!(
                 l,
-                "Elle veut utiliser les mails, agendas, tâches et contacts de <b>{p}</b>. Choisissez ce qu'elle peut faire, puis autorisez ou refusez.",
-                "It wants to use the mail, calendars, tasks and contacts of <b>{p}</b>. Choose what it may do, then allow or refuse.",
+                "L'assistant demande à utiliser les mails, agendas, tâches et contacts de <b>{p}</b>. Choisissez ce qu'il peut faire, puis autorisez ou refusez.",
+                "The assistant asks to use the mail, calendars, tasks and contacts of <b>{p}</b>. Choose what it may do, then allow or refuse.",
                 p = html_escape(person)
             ),
             hidden = hidden(q),

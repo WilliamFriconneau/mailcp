@@ -13,7 +13,6 @@ use lettre::{Address, Message, SmtpTransport, Transport};
 use mail_parser::MessageParser;
 use serde_json::{Value, json};
 use std::str::FromStr;
-use std::time::Duration;
 
 pub fn tools() -> Vec<Tool> {
     use Kind::*;
@@ -26,7 +25,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "list_mails",
             Read,
-            "List the recent mails of a folder (sender, subject, date, read or not, uid), newest first. Does not mark anything as read.",
+            "Recent mails of a folder, newest first: id, date, sender, subject, one-line preview.",
             [
                 opt("folder", "string", "Folder name, INBOX by default"),
                 opt(
@@ -35,6 +34,7 @@ pub fn tools() -> Vec<Tool> {
                     "How many days back, 3 by default, between 1 and 3650"
                 ),
                 opt("unread_only", "boolean", "Only unread mails"),
+                opt("cursor", "string", "The cursor given by the previous page"),
                 opt(
                     "limit",
                     "integer",
@@ -46,7 +46,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "search_mails",
             Read,
-            "Search mails by sender, recipient, subject, text, dates, flags. Returns uid, date, sender, subject, read or not, newest first.",
+            "Search mails (sender, subject, text, dates, flags) in one mailbox or in all of them.",
             [
                 opt(
                     "text",
@@ -60,6 +60,7 @@ pub fn tools() -> Vec<Tool> {
                 opt("before", "string", "Before this day, YYYY-MM-DD"),
                 opt("unread", "boolean", "Only unread mails"),
                 opt("flagged", "boolean", "Only starred mails"),
+                opt("cursor", "string", "The cursor given by the previous page"),
                 opt("has_attachments", "boolean", "Only mails with attachments"),
                 opt("folder", "string", "Folder name, INBOX by default"),
                 opt("limit", "integer", "At most this many, 30 by default, 100 at most")
@@ -69,9 +70,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "read_mail",
             Read,
-            "Read one mail (headers and text, 12000 characters at most) without marking it as read. Attachments: get_attachments.",
+            "Read one mail as plain text, quoted history removed (full=true: everything). Marks nothing read.",
             [
-                req("uid", "string", "The uid from list_mails or search_mails"),
+                req("uid", "string", "The id from list_mails or search_mails"),
+                opt("full", "boolean", "true: the whole text, quoted history included"),
                 opt("folder", "string", "Folder name, INBOX by default")
             ],
             read_mail
@@ -79,7 +81,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "get_attachments",
             Read,
-            "List the attachments of a mail (name, type, size). With `name`, also returns that attachment's content in base64 (5 MB at most).",
+            "List a mail's attachments; with `name`, return that one in base64 (5 MB at most).",
             [
                 req("uid", "string", "The uid of the mail"),
                 opt("name", "string", "Name of the attachment to download"),
@@ -90,7 +92,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_draft",
             Write,
-            "Put a draft in the Drafts folder (send it later with send_draft). Nothing is sent.",
+            "Save a draft in Drafts. Nothing is sent.",
             [
                 req("to", "string", "One or more addresses, comma separated"),
                 req("subject", "string", "Subject"),
@@ -108,7 +110,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "send_mail",
             Send,
-            "Send a mail from this mailbox. A copy is kept in Sent.",
+            "Send a mail; a copy goes to Sent.",
             [
                 req("to", "string", "One or more addresses, comma separated"),
                 req("subject", "string", "Subject"),
@@ -128,7 +130,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "reply_mail",
             Send,
-            "Reply to a mail (same thread, the original quoted). Marks the original as answered.",
+            "Reply in the same thread, original quoted; marks it answered.",
             [
                 req("uid", "string", "The uid of the mail to answer"),
                 req("body", "string", "Plain text body of the reply"),
@@ -143,7 +145,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "forward_mail",
             Send,
-            "Forward a mail with its attachments to one or more addresses.",
+            "Forward a mail with its attachments.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "One or more addresses, comma separated"),
@@ -156,14 +158,14 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "send_draft",
             Send,
-            "Send a draft that is already in Drafts, then remove it from Drafts. Fails, naming it and sending nothing, if a recipient is not a valid address. If the mail is sent but the draft cannot be removed, the answer is a success with a warning: do not send it again.",
+            "Send a draft from Drafts, then remove it. If removal fails the answer is a success with a warning: do not resend.",
             [req("uid", "string", "The uid of the draft in Drafts"), idempotency()],
             send_draft
         ),
         tool!(
             "list_folders",
             Read,
-            "List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive).",
+            "List folders with their mail count, unread count and role.",
             [],
             list_folders
         ),
@@ -191,9 +193,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "move_mail",
             Write,
-            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
+            "Move one or several mails (`uids`) to a folder; `to` may be a role: Sent, Drafts, Trash, Junk, Archive.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 req("to", "string", "Destination folder"),
                 opt("folder", "string", "Current folder, INBOX by default")
             ],
@@ -202,9 +205,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "archive_mail",
             Write,
-            "Move a mail to Archive (created if missing). Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
+            "Move one or several mails (`uids`) to Archive.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 opt("folder", "string", "Current folder, INBOX by default")
             ],
             archive_mail
@@ -212,9 +216,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "trash_mail",
             Write,
-            "Move a mail to the trash. It is not erased: it can be found there. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
+            "Move one or several mails (`uids`) to the trash; nothing is erased.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 opt("folder", "string", "Current folder, INBOX by default")
             ],
             trash_mail
@@ -222,9 +227,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "mark_mail",
             Write,
-            "Mark a mail read or unread, starred or not. A parameter left out changes nothing.",
+            "Mark one or several mails (`uids`) read or unread, starred or not.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 opt("read", "boolean", "true: read, false: unread"),
                 opt("flagged", "boolean", "true: starred, false: not starred"),
                 opt("folder", "string", "Folder, INBOX by default")
@@ -241,9 +247,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "tag_mail",
             Write,
-            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore). On Gmail, removing a label is refused, with nothing changed, on a server without UIDPLUS.",
+            "Add or remove a keyword label on one or several mails (`uids`).",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 req("label", "string", "The label"),
                 opt("remove", "boolean", "true to remove it"),
                 opt("folder", "string", "Folder, INBOX by default")
@@ -267,7 +274,7 @@ fn folder_arg<'a>(a: &'a Args) -> &'a str {
 }
 
 /// Opens the folder: `write` selects it for changes.
-fn open(mb: &Mailbox, folder: &str, write: bool) -> Res<crate::imap::Lease> {
+pub(super) fn open(mb: &Mailbox, folder: &str, write: bool) -> Res<crate::imap::Lease> {
     let mut c = mb.imap()?;
     c.select(folder, write)?;
     Ok(c)
@@ -295,36 +302,121 @@ fn display(l: Option<mail_parser::AddressList<'_>>) -> String {
     .unwrap_or_default()
 }
 
-fn addresses(l: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
+pub(super) fn addresses(l: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
     l.map(|l| l.mailboxes().filter_map(|m| m.address().map(str::to_string)).collect())
         .unwrap_or_default()
 }
 
-fn heads_json(c: &mut Imap, uids: &[u32]) -> Res<Value> {
+/// What a list answer may weigh: beyond it the list stops and gives a cursor for the rest.
+pub const MAX_REPLY: usize = 20_000;
+
+/// The cursor of a list: opaque to the assistant, it holds the uid the next page starts below.
+pub fn cursor_before(uid: u32) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!({"before": uid}).to_string())
+}
+
+fn cursor_of(a: &Args) -> Res<Option<u32>> {
+    let Some(c) = a.str("cursor") else { return Ok(None) };
+    let bad = || "`cursor` is not valid: start again without it".to_string();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(c)
+        .map_err(|_| bad())?;
+    let v: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
+    let n = v["before"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(bad)?;
+    Ok(Some(n))
+}
+
+/// A UTC minute, `2026-12-02T09:11Z`: short, and sortable as text.
+pub(super) fn short_date(m: &mail_parser::Message<'_>) -> String {
+    m.date()
+        .map(|d| {
+            chrono::DateTime::from_timestamp(d.to_timestamp(), 0)
+                .map(|t| t.format("%Y-%m-%dT%H:%MZ").to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn first_sender(m: &mail_parser::Message<'_>) -> String {
+    let f = m.from().and_then(|l| l.first());
+    let s = match f {
+        Some(x) => match (x.name().filter(|n| !n.is_empty()), x.address()) {
+            (Some(n), Some(a)) => format!("{n} <{a}>"),
+            (None, Some(a)) => a.to_string(),
+            (Some(n), None) => n.to_string(),
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
+    util::clean_name(&s, 80)
+}
+
+/// The compact summary of mails: id, date, sender, subject, a one-line preview; `unread` and `starred` only when true.
+fn summaries(c: &mut Imap, uids: &[u32]) -> Res<Vec<Value>> {
     let mut out = Vec::new();
-    for h in c.fetch_headers(uids)? {
-        let m = MessageParser::new().parse_headers(&h.raw);
-        let (date, from, to, subject) = match &m {
-            Some(m) => (
-                m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
-                display(m.from()),
-                display(m.to()),
-                m.subject().unwrap_or("").to_string(),
-            ),
-            None => Default::default(),
-        };
-        out.push(
-            json!({"uid": h.uid, "date": date, "from": from, "to": to, "subject": subject,
-                        "read": h.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
-                        "starred": h.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"))}),
-        );
+    for h in c.fetch_previews(uids)? {
+        let m = MessageParser::new().parse(&h.raw);
+        let flag = |f: &str| h.flags.iter().any(|x| x.eq_ignore_ascii_case(f));
+        let mut r = json!({"id": h.uid});
+        if let Some(m) = &m {
+            r["date"] = json!(short_date(m));
+            r["from"] = json!(first_sender(m));
+            r["subject"] = json!(util::clean_name(m.subject().unwrap_or(""), 120));
+            r["preview"] = json!(util::preview(&body_of(m), 100));
+        }
+        if !flag("\\Seen") {
+            r["unread"] = json!(true);
+        }
+        if flag("\\Flagged") {
+            r["starred"] = json!(true);
+        }
+        out.push(r);
     }
-    out.reverse();
-    Ok(Value::Array(out))
+    out.sort_by_key(|r| std::cmp::Reverse(r["id"].as_u64().unwrap_or(0)));
+    Ok(out)
+}
+
+/// How many of the items fit in `max` characters (at least one).
+pub fn fit(items: &[Value], max: usize) -> usize {
+    let mut size = 0;
+    for (i, it) in items.iter().enumerate() {
+        size += it.to_string().len() + 1;
+        if size > max && i > 0 {
+            return i;
+        }
+    }
+    items.len()
+}
+
+/// A page of a list: the newest `limit` uids below `before`, summarised, cut at the size cap, with the cursor of the
+/// next page when there is one.
+fn page(c: &mut Imap, uids: Vec<u32>, limit: usize, before: Option<u32>) -> Res<Value> {
+    let below: Vec<u32> = uids.into_iter().filter(|u| before.is_none_or(|b| *u < b)).collect();
+    let chosen = last_n(below.clone(), limit);
+    let mut items = summaries(c, &chosen)?;
+    let kept = fit(&items, MAX_REPLY);
+    let cut = kept < items.len();
+    items.truncate(kept);
+    let last = items.last().and_then(|r| r["id"].as_u64()).unwrap_or(0) as u32;
+    let more = below.iter().any(|u| *u < last);
+    let mut out = json!({"mails": items});
+    if more {
+        let cur = cursor_before(last);
+        out["next"] = json!(cur);
+        out["note"] = json!(if cut {
+            format!("tronqué, suite : cursor={cur}")
+        } else {
+            format!("suite : cursor={cur}")
+        });
+    }
+    Ok(out)
 }
 
 /// "N days back" as an IMAP date. N is bounded: a huge value overflows the date arithmetic.
-fn since_days(days: i64) -> Res<String> {
+pub(super) fn since_days(days: i64) -> Res<String> {
     if !(1..=3650).contains(&days) {
         return Err(format!("`days` must be between 1 and 3650 (got {days})"));
     }
@@ -363,7 +455,7 @@ fn list_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
         ""
     };
     let uids = c.uid_search(vec![imap::t(&format!("SINCE {since}{unread}"))])?;
-    heads_json(&mut c, &last_n(uids, limit_of(a, 25)))
+    page(&mut c, uids, limit_of(a, 25), cursor_of(a)?)
 }
 
 fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -396,10 +488,10 @@ fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
         flag(&mut crit, "ALL");
     }
     let uids = c.uid_search(crit)?;
-    heads_json(&mut c, &last_n(uids, limit_of(a, 30)))
+    page(&mut c, uids, limit_of(a, 30), cursor_of(a)?)
 }
 
-fn body_of(m: &mail_parser::Message<'_>) -> String {
+pub(super) fn body_of(m: &mail_parser::Message<'_>) -> String {
     m.body_text(0).map(|b| b.into_owned()).unwrap_or_default()
 }
 
@@ -417,7 +509,10 @@ fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let m = parse(&h.raw)?;
     let names: Vec<String> = attachments_of(&m)
         .iter()
-        .filter_map(|p| p.attachment_name().map(str::to_string))
+        .filter_map(|p| {
+            p.attachment_name()
+                .map(|n| format!("{n} ({} KB)", p.decoded().len().div_ceil(1000)))
+        })
         .collect();
     let text = [
         MAIL_WARNING.to_string(),
@@ -435,7 +530,11 @@ fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
             }
         ),
         String::new(),
-        util::plain_text(&body_of(&m), 12000),
+        if a.bool("full").unwrap_or(false) {
+            util::plain_text(&body_of(&m), 12000)
+        } else {
+            util::plain_text(&util::without_quoted(&body_of(&m)), 6000)
+        },
     ]
     .join("\n");
     Ok(Value::String(text))
@@ -619,7 +718,7 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
             .port(mb.smtp_port)
             .credentials(Credentials::new(login.user, login.password))
             .authentication(vec![Mechanism::Xoauth2])
-            .timeout(Some(Duration::from_secs(60)))
+            .timeout(Some(util::net_timeout(60)))
             .build());
     }
     let mut relay =
@@ -639,7 +738,7 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
     Ok(relay
         .port(mb.smtp_port)
         .credentials(Credentials::new(login.user, login.password))
-        .timeout(Some(Duration::from_secs(60)))
+        .timeout(Some(util::net_timeout(60)))
         .build())
 }
 
@@ -683,15 +782,41 @@ impl Sent {
     }
 }
 
+/// Checks that the SMTP server answers, trying again with growing waits: a send is never repeated, so this is the
+/// place where a passing network failure is absorbed.
+fn reachable(host: &str, port: u16) -> Res<()> {
+    use std::net::ToSocketAddrs;
+    util::retry_transient(3, || {
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve {host}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {host}"))?;
+        std::net::TcpStream::connect_timeout(&addr, util::net_timeout(15))
+            .map(|_| ())
+            .map_err(|e| format!("cannot reach the SMTP server {host}:{port}: {e}. Nothing was sent"))
+    })
+}
+
 /// Sends an already formatted message to the envelope, and keeps a copy in Sent.
 fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Sent> {
     let dests: Vec<String> = envelope.to().iter().map(ToString::to_string).collect();
     if dests.is_empty() {
         return Err("no recipient".into());
     }
-    transport(mb)?
-        .send_raw(envelope, raw)
-        .map_err(|e| format!("the server refused the mail: {e}"))?;
+    let relay = transport(mb)?;
+    // The server is reached first, with new attempts: nothing is sent yet, so asking again is safe. The send itself
+    // is made once: after it, nobody can tell whether the server took the mail.
+    reachable(&mb.smtp_host, mb.smtp_port)?;
+    relay.send_raw(envelope, raw).map_err(|e| {
+        if e.is_permanent() || e.is_transient() {
+            format!("the server did not accept the mail, nothing was sent: {e}")
+        } else {
+            format!(
+                "the connection failed during the send ({e}): the mail may not have left. Look in Sent before sending it again; if it is not there, try again in a minute"
+            )
+        }
+    })?;
     let mut sent = Sent::new(dests);
     // Gmail and Outlook file what goes through their SMTP server in Sent themselves: a copy would be a duplicate.
     if !mb.files_sent_mail() {
@@ -1051,11 +1176,11 @@ fn list_folders(mb: &Mailbox, _a: &Args) -> Res<Value> {
 
 /// Gmail: the folders `INBOX` and `[Gmail]/…` (All Mail, Important, Starred, Sent, Drafts, Spam, Trash) are the system's;
 /// every other folder is a label.
-fn gmail_system_folder(c: &mut Imap, name: &str) -> bool {
+fn gmail_system_folder(c: &mut Imap, name: &str) -> Res<bool> {
     if name.eq_ignore_ascii_case("INBOX") || name.starts_with('[') {
-        return true;
+        return Ok(true);
     }
-    c.list().unwrap_or_default().iter().any(|f| {
+    Ok(c.list()?.iter().any(|f| {
         f.name == name
             && f.attrs.iter().any(|a| {
                 [
@@ -1070,11 +1195,11 @@ fn gmail_system_folder(c: &mut Imap, name: &str) -> bool {
                 .iter()
                 .any(|r| a.eq_ignore_ascii_case(r))
             })
-    })
+    }))
 }
 
 fn guard_system_folder(mb: &Mailbox, c: &mut Imap, name: &str, what: &str) -> Res<()> {
-    if mb.provider == Some(Provider::Google) && gmail_system_folder(c, name) {
+    if mb.provider == Some(Provider::Google) && gmail_system_folder(c, name)? {
         return Err(format!(
             "{what} refused: \"{name}\" is a system folder of Gmail (only your own labels can be changed)"
         ));
@@ -1134,17 +1259,80 @@ fn move_to(mb: &Mailbox, uid: u32, from: &str, to: &str) -> Res<String> {
     let mut c = mb.imap()?;
     let to = resolve_role(mb, &mut c, to)?;
     c.select(from, true)?;
+    c.require_uid(uid)?;
     c.move_uid(uid, &to)?;
     Ok(to)
 }
 
+/// The ids of a batch: `uids` (numbers or strings), plus `uid` when both are given. None when `uids` is absent.
+fn batch_ids(a: &Args) -> Res<Option<Vec<Value>>> {
+    let Some(v) = a.value("uids") else { return Ok(None) };
+    let mut ids: Vec<Value> = match v {
+        Value::Array(l) => l.clone(),
+        Value::String(s) => s.split(',').map(|x| json!(x.trim())).collect(),
+        _ => return Err("`uids` must be a list of mail ids".into()),
+    };
+    ids.retain(|x| x.as_str().is_none_or(|s| !s.is_empty()));
+    if let Some(u) = a.value("uid") {
+        ids.insert(0, u.clone());
+    }
+    if ids.is_empty() {
+        return Err("`uids` is empty: give at least one mail id".into());
+    }
+    if ids.len() > 100 {
+        return Err("`uids`: 100 mails at most per call; split the list".into());
+    }
+    Ok(Some(ids))
+}
+
+/// Runs `one` for each id of a batch: one result per id, a failure on one does not stop the others. Without `uids`
+/// it is the plain single call.
+fn batch(mb: &Mailbox, a: &Args, one: fn(&Mailbox, &Args) -> Res<Value>) -> Res<Value> {
+    let Some(ids) = batch_ids(a)? else {
+        if a.value("uid").is_none() {
+            return Err("`uid` (one mail) or `uids` (several) is required".into());
+        }
+        return one(mb, a);
+    };
+    let mut results = Vec::new();
+    for id in ids {
+        let mut args = a.0.clone();
+        if let Some(o) = args.as_object_mut() {
+            o.remove("uids");
+            o.insert("uid".into(), id.clone());
+        }
+        match one(mb, &Args(&args)) {
+            Ok(v) => results.push(json!({"id": id, "ok": true, "result": v})),
+            Err(e) => results.push(json!({"id": id, "ok": false, "error": e})),
+        }
+    }
+    let failed = results.iter().filter(|r| r["ok"] == json!(false)).count();
+    Ok(json!({"results": results, "failed": failed}))
+}
+
 fn move_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, move_mail_one)
+}
+fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, archive_mail_one)
+}
+fn trash_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, trash_mail_one)
+}
+fn mark_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, mark_mail_one)
+}
+fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, tag_mail_one)
+}
+
+fn move_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let (uid, to) = (a.uid("uid")?, a.need("to")?);
     let to = move_to(mb, uid, folder_arg(a), to)?;
     Ok(json!(format!("mail {uid} moved to {to}")))
 }
 
-fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn archive_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let gmail = mb.provider == Some(Provider::Google);
     let archive = {
@@ -1167,15 +1355,16 @@ fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(json!(format!("mail {uid} archived in {archive}")))
 }
 
-fn trash_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn trash_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let trash = move_to(mb, uid, folder_arg(a), "trash")?;
     Ok(json!(format!("mail {uid} moved to the trash ({trash})")))
 }
 
-fn mark_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn mark_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = open(mb, folder_arg(a), true)?;
+    c.require_uid(uid)?;
     for (key, flag) in [("read", "\\Seen"), ("flagged", "\\Flagged")] {
         if let Some(on) = a.bool(key) {
             c.store(uid, if on { "+FLAGS" } else { "-FLAGS" }, flag)?;
@@ -1191,7 +1380,7 @@ fn mark_folder_read(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(json!(format!("every mail of \"{folder}\" is marked read")))
 }
 
-fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn tag_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let (uid, label) = (a.uid("uid")?, a.need("label")?);
     if label.is_empty() || label.len() > 40 || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
@@ -1202,6 +1391,7 @@ fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         return gmail_label(mb, uid, folder_arg(a), label, remove);
     }
     let mut c = open(mb, folder_arg(a), true)?;
+    c.require_uid(uid)?;
     c.store(uid, if remove { "-FLAGS" } else { "+FLAGS" }, label)?;
     Ok(json!(format!(
         "label {}: {label}",
@@ -1213,7 +1403,7 @@ fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
 /// takes the copy out of the label's folder, found by its Message-ID.
 fn gmail_label(mb: &Mailbox, uid: u32, folder: &str, label: &str, remove: bool) -> Res<Value> {
     let mut c = open(mb, folder, true)?;
-    if gmail_system_folder(&mut c, label) {
+    if gmail_system_folder(&mut c, label)? {
         return Err(format!("\"{label}\" is a system folder of Gmail, not a label of yours"));
     }
     if !remove {
@@ -1256,6 +1446,63 @@ fn _unused(_: &P) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_round_trips_and_a_bad_one_is_refused() {
+        let v = json!({"cursor": cursor_before(42)});
+        assert_eq!(cursor_of(&Args(&v)).expect("valid"), Some(42));
+        assert_eq!(cursor_of(&Args(&json!({}))).expect("none"), None);
+        let e = cursor_of(&Args(&json!({"cursor": "not-a-cursor"}))).expect_err("refused");
+        assert!(e.contains("start again"), "{e}");
+    }
+
+    #[test]
+    fn a_list_stops_at_the_size_cap() {
+        let items: Vec<Value> = (0..100).map(|i| json!({"id": i, "preview": "x".repeat(500)})).collect();
+        let n = fit(&items, MAX_REPLY);
+        assert!(n > 10 && n < 100, "{n}");
+        assert!(items[..n].iter().map(|i| i.to_string().len()).sum::<usize>() <= MAX_REPLY);
+        // One item is always kept, however big.
+        assert_eq!(fit(&[json!({"p": "y".repeat(30_000)})], MAX_REPLY), 1);
+    }
+
+    #[test]
+    fn a_batch_needs_ids_and_is_bounded() {
+        assert_eq!(batch_ids(&Args(&json!({"uid": "1"}))).expect("ok"), None);
+        let ids = batch_ids(&Args(&json!({"uids": [1, "2"], "uid": "9"})))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(ids, vec![json!("9"), json!(1), json!("2")]);
+        assert!(batch_ids(&Args(&json!({"uids": []}))).is_err());
+        let many: Vec<u32> = (0..101).collect();
+        assert!(batch_ids(&Args(&json!({"uids": many}))).is_err());
+    }
+
+    #[test]
+    fn a_batch_gives_one_result_per_id_and_keeps_going_after_a_failure() {
+        fn one(_: &Mailbox, a: &Args) -> Res<Value> {
+            let id = a.uid("uid")?;
+            if id == 2 {
+                Err(format!("mail {id} not found"))
+            } else {
+                Ok(json!(format!("mail {id} done")))
+            }
+        }
+        let g = crate::testutil::graph_on("http://127.0.0.1:1", "http://127.0.0.1:1/token");
+        let mb = Mailbox::for_graph_test(g);
+        let args = json!({"uids": ["1", "2", "x", "3"]});
+        let r = batch(&mb, &Args(&args), one).expect("batch");
+        let list = r["results"].as_array().expect("results");
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0]["ok"], json!(true));
+        assert!(list[1]["error"].as_str().expect("error").contains("not found"));
+        assert_eq!(list[2]["ok"], json!(false));
+        assert_eq!(list[3]["ok"], json!(true));
+        assert_eq!(r["failed"], json!(2));
+        // No id at all: a sentence telling what to give.
+        let e = batch(&mb, &Args(&json!({})), one).expect_err("refused");
+        assert!(e.contains("`uids`"), "{e}");
+    }
 
     #[test]
     fn strips_the_bcc_header_only() {
@@ -1321,14 +1568,23 @@ mod tests {
     }
 
     #[test]
-    fn tool_descriptions_state_the_refusals_and_warnings() {
-        let all = crate::tools::all();
-        let d = |n: &str| all.iter().find(|t| t.name == n).expect(n).description;
-        assert!(d("send_draft").contains("not a valid address") && d("send_draft").contains("warning"));
-        for n in ["move_mail", "archive_mail", "trash_mail"] {
-            assert!(d(n).contains("neither MOVE nor UIDPLUS"), "{n}");
+    fn tool_descriptions_are_one_short_sentence() {
+        for t in crate::tools::all() {
+            assert!(
+                t.description.len() <= 130,
+                "{}: {} characters",
+                t.name,
+                t.description.len()
+            );
+            assert!(!t.description.is_empty() && t.description.ends_with('.'), "{}", t.name);
         }
-        assert!(d("tag_mail").contains("UIDPLUS"));
+        let all = crate::tools::all();
+        let d = all
+            .iter()
+            .find(|t| t.name == "send_draft")
+            .expect("send_draft")
+            .description;
+        assert!(d.contains("do not resend"), "the warning about a failed removal stays");
     }
 
     #[test]

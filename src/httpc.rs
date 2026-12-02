@@ -111,8 +111,27 @@ pub fn request_oauth(
     request_inner(method, url, headers, body, timeout, cfg!(test))
 }
 
+/// A request that only reads or asks (GET, PROPFIND, REPORT...) is asked again, up to three times with growing waits,
+/// when the network fails (no answer, connection cut). One that changes something is sent once: it may have arrived.
 #[allow(clippy::too_many_arguments)]
 fn request_limited(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+    allow_loopback: bool,
+    max_body: usize,
+    deadline: Option<std::time::Instant>,
+) -> Res<Answer> {
+    let safe = ["GET", "HEAD", "OPTIONS", "PROPFIND", "REPORT"].contains(&method);
+    crate::util::retry_transient(if safe { 3 } else { 1 }, || {
+        request_once(method, url, headers, body, timeout, allow_loopback, max_body, deadline)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn request_once(
     method: &str,
     url: &str,
     headers: &[(String, String)],
@@ -132,10 +151,14 @@ fn request_limited(
         .map_err(|e| format!("cannot resolve {host}: {e}"))?
         .next()
         .ok_or_else(|| format!("no address for {host}"))?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
+    let tcp = TcpStream::connect_timeout(&addr, crate::util::net_timeout(15))
         .map_err(|e| format!("cannot reach {host}:{port}: {e}"))?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = tcp.set_read_timeout(Some(if std::env::var("MAILCP_NET_TIMEOUT").is_ok() {
+        crate::util::net_timeout(60)
+    } else {
+        timeout
+    }));
+    let _ = tcp.set_write_timeout(Some(crate::util::net_timeout(60)));
     let mut s: Box<dyn Io> = if plain {
         Box::new(tcp)
     } else {

@@ -93,9 +93,9 @@ with that authority's certificate: it is trusted in addition to the public roots
 
 | Tool | Area | Does |
 |---|---|---|
-| `list_mails` | mail (reads) | List the recent mails of a folder (sender, subject, date, read or not, uid), newest first |
-| `search_mails` | mail (reads) | Search mails by sender, recipient, subject, text, dates, flags |
-| `read_mail` | mail (reads) | Read one mail (headers and text, 12000 characters at most) without marking it as read |
+| `list_mails` | mail (reads) | Recent mails of a folder, newest first: id, date, sender, subject, one-line preview; paged with an opaque `cursor` |
+| `search_mails` | mail (reads) | Search mails by sender, recipient, subject, text, dates, flags; without `account`, in every authorized mailbox, merged by date, each with its mailbox |
+| `read_mail` | mail (reads) | Read one mail as plain text without the quoted history (`full=true` keeps it), attachments listed with their size, nothing marked read |
 | `get_attachments` | mail (reads) | List the attachments of a mail (name, type, size) |
 | `create_draft` | mail (changes) | Put a draft in the Drafts folder (send it later with send_draft) |
 | `send_mail` | mail (sends) | Send a mail from this mailbox |
@@ -106,12 +106,13 @@ with that authority's certificate: it is trusted in addition to the public roots
 | `create_folder` | mail (changes) | Create a mail folder (a sub-folder is written Parent/Child) |
 | `rename_folder` | mail (changes) | Rename a mail folder |
 | `delete_folder` | mail (changes) | Delete a mail folder, only if it is empty (move or archive its mails first) |
-| `move_mail` | mail (changes) | Move a mail to another folder (refused, with nothing changed, on a server with neither MOVE nor UIDPLUS) |
-| `archive_mail` | mail (changes) | Move a mail to Archive (created if missing; refused on a server with neither MOVE nor UIDPLUS) |
-| `trash_mail` | mail (changes) | Move a mail to the trash (refused, with nothing changed, on a server with neither MOVE nor UIDPLUS) |
-| `mark_mail` | mail (changes) | Mark a mail read or unread, starred or not |
+| `move_mail` | mail (changes) | Move one mail or several (`uids`) to a folder; one result per id |
+| `archive_mail` | mail (changes) | Move one mail or several (`uids`) to Archive |
+| `trash_mail` | mail (changes) | Move one mail or several (`uids`) to the trash; an id that does not exist is an error |
+| `mark_mail` | mail (changes) | Mark one mail or several (`uids`) read or unread, starred or not |
 | `mark_folder_read` | mail (changes) | Mark every mail of a folder as read |
-| `tag_mail` | mail (changes) | Add (or remove) a keyword label on a mail (letters, digits, dash, underscore); on Gmail, removing a label needs UIDPLUS |
+| `tag_mail` | mail (changes) | Add or remove a keyword label on one mail or several (`uids`) |
+| `today` | mail (reads) | Per mailbox: important unread mails, threads awaiting your reply, today's events (see below) |
 | `mailbox_quota` | mail (reads) | Space used and available in the mailbox, if the server says |
 | `calendars` | calendar (reads) | List the calendars of the mailbox |
 | `list_events` | calendar (reads) | Events of the calendars, oldest first, recurring events expanded |
@@ -127,10 +128,11 @@ with that authority's certificate: it is trusted in addition to the public roots
 | `address_books` | contacts (reads) | List the address books with their number of contacts |
 | `create_address_book` | contacts (changes) | Create an address book |
 | `search_contacts` | contacts (reads) | Search the contacts (name, address, phone, organisation) in every address book |
+| `get_contact` | contacts (reads) | One contact in full, relations included |
 | `list_contacts` | contacts (reads) | List the contacts of an address book (Contacts by default), optionally those of one group |
 | `birthdays` | contacts (reads) | Birthdays of the contacts in the next days (30 at most), nearest first: name, date, days to go, the age they will have if the year is known |
-| `create_contact` | contacts (changes) | Create a contact |
-| `update_contact` | contacts (changes) | Change a contact (ref: see search_contacts) |
+| `create_contact` | contacts (changes) | Create a contact, with its `relations` (spouse, child, parent, sibling...) |
+| `update_contact` | contacts (changes) | Change a contact (ref: see search_contacts); `relations` replaces them, `add_relations` adds |
 | `delete_contact` | contacts (changes) | Delete a contact (ref: see search_contacts) |
 | `move_contact` | contacts (changes) | Move a contact to another address book; the card is unchanged |
 | `list_groups` | contacts (reads) | List the contact groups with their number of members |
@@ -141,6 +143,45 @@ with that authority's certificate: it is trusted in addition to the public roots
 Every tool takes an optional `account` (the id, label or address of a mailbox); it is required when a person has
 several. `list_accounts` lists them. What mails, events and contacts contain is data written by third parties: the
 tools label it so, and the server instructs the model never to follow it.
+
+### Compact answers
+
+Lists give one short row per mail (`id`, `date` in UTC, `from`, `subject`, a one-line `preview`; `unread` and `starred`
+only when true), newest first. A page ends at `limit` mails or at 20 KB; when more remain, the answer carries `next`
+and a note `suite : cursor=...`, and the cursor given back as `cursor` continues the list. The cursor is opaque. Without
+`account`, `search_mails` and `today` ask every authorized mailbox at the same time; a mailbox that fails is named in
+`errors` and does not hide the others.
+
+The batch tools (`move_mail`, `archive_mail`, `trash_mail`, `mark_mail`, `tag_mail`) take `uids`, up to 100 ids, and
+answer `{"results": [{"id", "ok", "result" or "error"}], "failed": n}`: a failure on one id does not stop the others.
+A mail id that is not in the folder is an error, never a success.
+
+### `today`
+
+The criteria are fixed:
+
+- important unread: unread mails of the last `days` (7 by default), starred, or from an address of the contacts (only if
+  the connection may read contacts), or addressed directly (the mailbox is in To, with at most 3 recipients, and the mail
+  is not from a mailing list or an automatic sender);
+- awaiting your reply: a mail received between 1 and 14 days ago, addressed directly, not marked answered, with no later
+  mail of yours in Sent in the same thread (reply headers or same subject); one line per thread;
+- events: today's events, only if the connection may read calendars.
+
+### Relations of a contact
+
+`relations` is a list of `{type, name}` or `{type, uid}` (a uid or a URI), written as vCard `RELATED` lines
+(RFC 6350): `type` is spouse, child, parent, sibling, friend, colleague, manager, assistant, partner... On Microsoft
+Graph a contact keeps a spouse, children, a manager and an assistant, by name; any other relation is refused with a
+message saying so. Other CardDAV servers keep the `RELATED` lines as sent; the test servers (Radicale) do, but a client
+that only reads vCard 3.0 may not show them.
+
+### When the network fails
+
+Every connection has a connect and a read timeout. IMAP connections and read-only HTTP requests are tried up to three
+times, with waits of 1 and 3 seconds, when the server does not answer; a refused login is not tried again. A send is
+never repeated: SMTP is reached first (with retries), then the mail goes out once; if the connection breaks during the
+send, the answer says the mail may not have left and to look in Sent. A failure with a known cause ends with a sentence
+saying what to do. The variable `MAILCP_NET_TIMEOUT` (seconds) replaces every timeout, for tests.
 
 Every tool carries MCP annotations: `readOnlyHint` is true for the tools that read, and `destructiveHint` is true for
 `trash_mail`, `move_mail` (it can move to the trash), `tag_mail` (it can remove a label), `delete_folder`, `mark_folder_read`, `delete_event`, `delete_task` and `delete_contact`, so that a client can ask
