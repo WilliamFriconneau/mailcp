@@ -8,6 +8,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, 
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::str::FromStr;
 
 pub fn tools() -> Vec<Tool> {
     use Kind::*;
@@ -810,12 +811,25 @@ fn graph_ics(mb: &Mailbox, g: &graph::Graph, id: &str) -> Res<String> {
     ))
 }
 
+/// Each attendee must be one plain address: it goes after `mailto:` in the iCalendar file, where a line break would
+/// start a new property. Returns the addresses as parsed (trimmed).
+fn valid_attendees(list: &[String]) -> Res<Vec<String>> {
+    list.iter()
+        .map(|p| {
+            lettre::Address::from_str(p.trim())
+                .map(|a| a.to_string())
+                .map_err(|e| format!("`{}` is not a valid address ({e}): nothing was sent", p.escape_debug()))
+        })
+        .collect()
+}
+
 fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
     let attendees = a
         .strings("attendees")
         .filter(|v| !v.is_empty())
         .ok_or("`attendees` is required")?;
+    let attendees = valid_attendees(&attendees)?;
     let ics = match &mb.graph {
         Some(g) => graph_ics(mb, g, uid)?,
         None => find_event(mb, uid)?.2,
@@ -839,7 +853,11 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
     let cn = if mb.display_name.is_empty() {
         String::new()
     } else {
-        format!(";CN={}", mb.display_name.replace([';', ':', ','], " "))
+        format!(
+            ";CN={}",
+            mb.display_name
+                .replace(|c: char| c.is_control() || [';', ':', ',', '"'].contains(&c), " ")
+        )
     };
     let mut add = vec![format!("ORGANIZER{cn}:mailto:{}", mb.user)];
     add.extend(
@@ -993,5 +1011,13 @@ mod tests {
         let s = parse_when("2026-11-26T14:00", PARIS).expect("s");
         let body = vevent("u1", "T", &s, &(s + Duration::hours(1)), false, "", "", None);
         assert!(!body.contains("ATTENDEE"));
+    }
+
+    #[test]
+    fn attendees_with_a_line_break_are_refused() {
+        let bad = "a@b.fr\r\nATTENDEE:mailto:evil@x.fr".to_string();
+        let e = valid_attendees(&["ok@b.fr".into(), bad]).expect_err("refused");
+        assert!(e.contains("not a valid address") && !e.contains('\r'), "{e}");
+        assert_eq!(valid_attendees(&[" ok@b.fr ".into()]).expect("ok"), vec!["ok@b.fr"]);
     }
 }
