@@ -968,8 +968,7 @@ fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     let mut sent = deliver(mb, &envelope, &out)?;
     sent.after("the draft could not be deleted from Drafts", || {
         c.select(&drafts, true)?;
-        c.store(uid, "+FLAGS", "\\Deleted")?;
-        c.expunge()
+        c.remove_uid(uid)
     });
     Ok(json!(format!("draft sent to {}.{}", sent.to(), sent.note())))
 }
