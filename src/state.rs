@@ -236,7 +236,6 @@ impl Store {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         }
-        let tmp = p.with_extension("json.tmp");
         let mut value = serde_json::to_value(d).map_err(|e| e.to_string())?;
         if let Some(key) = &self.key {
             for a in value["accounts"].as_array_mut().into_iter().flatten() {
@@ -249,8 +248,8 @@ impl Store {
             }
         }
         let body = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
-        write_private(&tmp, &body)?;
-        std::fs::rename(&tmp, p).map_err(|e| format!("cannot write {}: {e}", p.display()))
+        // Synced file, rename, synced directory: a crash leaves the old state or the new one, whole.
+        util::write_private_atomic(p, &body)
     }
 
     fn write<R>(&self, f: impl FnOnce(&mut Data) -> R) -> Res<R> {
@@ -606,25 +605,6 @@ impl Store {
     }
 }
 
-#[cfg(unix)]
-fn write_private(p: &std::path::Path, body: &[u8]) -> Res<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(p)
-        .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
-    f.write_all(body).map_err(|e| e.to_string())
-}
-
-#[cfg(not(unix))]
-fn write_private(p: &std::path::Path, body: &[u8]) -> Res<()> {
-    std::fs::write(p, body).map_err(|e| format!("cannot write {}: {e}", p.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +665,27 @@ mod tests {
             }),
             ..Account::default()
         }
+    }
+
+    #[test]
+    fn the_state_is_written_whole_and_private_and_a_leftover_temp_file_is_harmless() {
+        let dir = temp("atomic");
+        // A crash in the middle of an earlier write left a cut temporary file.
+        std::fs::write(dir.join("state.json.tmp"), b"{\"acc").expect("leftover");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        assert!(!dir.join("state.json.tmp").exists(), "renamed, not copied");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |f: &str| std::fs::metadata(dir.join(f)).expect("meta").permissions().mode() & 0o777;
+            assert_eq!((mode("state.json"), mode("state.key")), (0o600, 0o600));
+        }
+        let again = Store::open(Some(dir)).expect("reopen");
+        assert_eq!(
+            again.account("ann", "gmail").expect("account").password,
+            "app-password-fake"
+        );
     }
 
     #[test]

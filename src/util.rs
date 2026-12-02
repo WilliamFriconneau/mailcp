@@ -292,8 +292,10 @@ pub fn write_private_atomic(path: &std::path::Path, body: &[u8]) -> Res<()> {
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    // A leftover from a crash could have wider permissions, which a reopen would keep: start from a new file.
+    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
