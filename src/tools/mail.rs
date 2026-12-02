@@ -193,7 +193,8 @@ pub fn tools() -> Vec<Tool> {
             Write,
             "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 req("to", "string", "Destination folder"),
                 opt("folder", "string", "Current folder, INBOX by default")
             ],
@@ -204,7 +205,8 @@ pub fn tools() -> Vec<Tool> {
             Write,
             "Move a mail to Archive (created if missing). Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 opt("folder", "string", "Current folder, INBOX by default")
             ],
             archive_mail
@@ -214,7 +216,8 @@ pub fn tools() -> Vec<Tool> {
             Write,
             "Move a mail to the trash. It is not erased: it can be found there. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 opt("folder", "string", "Current folder, INBOX by default")
             ],
             trash_mail
@@ -224,7 +227,8 @@ pub fn tools() -> Vec<Tool> {
             Write,
             "Mark a mail read or unread, starred or not. A parameter left out changes nothing.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 opt("read", "boolean", "true: read, false: unread"),
                 opt("flagged", "boolean", "true: starred, false: not starred"),
                 opt("folder", "string", "Folder, INBOX by default")
@@ -243,7 +247,8 @@ pub fn tools() -> Vec<Tool> {
             Write,
             "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore). On Gmail, removing a label is refused, with nothing changed, on a server without UIDPLUS.",
             [
-                req("uid", "string", "The uid of the mail"),
+                opt("uid", "string", "Mail id"),
+                opt("uids", "strings", "Several mail ids: one result per id"),
                 req("label", "string", "The label"),
                 opt("remove", "boolean", "true to remove it"),
                 opt("folder", "string", "Folder, INBOX by default")
@@ -1231,13 +1236,75 @@ fn move_to(mb: &Mailbox, uid: u32, from: &str, to: &str) -> Res<String> {
     Ok(to)
 }
 
+/// The ids of a batch: `uids` (numbers or strings), plus `uid` when both are given. None when `uids` is absent.
+fn batch_ids(a: &Args) -> Res<Option<Vec<Value>>> {
+    let Some(v) = a.value("uids") else { return Ok(None) };
+    let mut ids: Vec<Value> = match v {
+        Value::Array(l) => l.clone(),
+        Value::String(s) => s.split(',').map(|x| json!(x.trim())).collect(),
+        _ => return Err("`uids` must be a list of mail ids".into()),
+    };
+    ids.retain(|x| x.as_str().is_none_or(|s| !s.is_empty()));
+    if let Some(u) = a.value("uid") {
+        ids.insert(0, u.clone());
+    }
+    if ids.is_empty() {
+        return Err("`uids` is empty: give at least one mail id".into());
+    }
+    if ids.len() > 100 {
+        return Err("`uids`: 100 mails at most per call; split the list".into());
+    }
+    Ok(Some(ids))
+}
+
+/// Runs `one` for each id of a batch: one result per id, a failure on one does not stop the others. Without `uids`
+/// it is the plain single call.
+fn batch(mb: &Mailbox, a: &Args, one: fn(&Mailbox, &Args) -> Res<Value>) -> Res<Value> {
+    let Some(ids) = batch_ids(a)? else {
+        if a.value("uid").is_none() {
+            return Err("`uid` (one mail) or `uids` (several) is required".into());
+        }
+        return one(mb, a);
+    };
+    let mut results = Vec::new();
+    for id in ids {
+        let mut args = a.0.clone();
+        if let Some(o) = args.as_object_mut() {
+            o.remove("uids");
+            o.insert("uid".into(), id.clone());
+        }
+        match one(mb, &Args(&args)) {
+            Ok(v) => results.push(json!({"id": id, "ok": true, "result": v})),
+            Err(e) => results.push(json!({"id": id, "ok": false, "error": e})),
+        }
+    }
+    let failed = results.iter().filter(|r| r["ok"] == json!(false)).count();
+    Ok(json!({"results": results, "failed": failed}))
+}
+
 fn move_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, move_mail_one)
+}
+fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, archive_mail_one)
+}
+fn trash_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, trash_mail_one)
+}
+fn mark_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, mark_mail_one)
+}
+fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    batch(mb, a, tag_mail_one)
+}
+
+fn move_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let (uid, to) = (a.uid("uid")?, a.need("to")?);
     let to = move_to(mb, uid, folder_arg(a), to)?;
     Ok(json!(format!("mail {uid} moved to {to}")))
 }
 
-fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn archive_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let gmail = mb.provider == Some(Provider::Google);
     let archive = {
@@ -1260,13 +1327,13 @@ fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(json!(format!("mail {uid} archived in {archive}")))
 }
 
-fn trash_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn trash_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let trash = move_to(mb, uid, folder_arg(a), "trash")?;
     Ok(json!(format!("mail {uid} moved to the trash ({trash})")))
 }
 
-fn mark_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn mark_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = open(mb, folder_arg(a), true)?;
     c.require_uid(uid)?;
@@ -1285,7 +1352,7 @@ fn mark_folder_read(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(json!(format!("every mail of \"{folder}\" is marked read")))
 }
 
-fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+fn tag_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
     let (uid, label) = (a.uid("uid")?, a.need("label")?);
     if label.is_empty() || label.len() > 40 || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
@@ -1351,6 +1418,63 @@ fn _unused(_: &P) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_round_trips_and_a_bad_one_is_refused() {
+        let v = json!({"cursor": cursor_before(42)});
+        assert_eq!(cursor_of(&Args(&v)).expect("valid"), Some(42));
+        assert_eq!(cursor_of(&Args(&json!({}))).expect("none"), None);
+        let e = cursor_of(&Args(&json!({"cursor": "not-a-cursor"}))).expect_err("refused");
+        assert!(e.contains("start again"), "{e}");
+    }
+
+    #[test]
+    fn a_list_stops_at_the_size_cap() {
+        let items: Vec<Value> = (0..100).map(|i| json!({"id": i, "preview": "x".repeat(500)})).collect();
+        let n = fit(&items, MAX_REPLY);
+        assert!(n > 10 && n < 100, "{n}");
+        assert!(items[..n].iter().map(|i| i.to_string().len()).sum::<usize>() <= MAX_REPLY);
+        // One item is always kept, however big.
+        assert_eq!(fit(&[json!({"p": "y".repeat(30_000)})], MAX_REPLY), 1);
+    }
+
+    #[test]
+    fn a_batch_needs_ids_and_is_bounded() {
+        assert_eq!(batch_ids(&Args(&json!({"uid": "1"}))).expect("ok"), None);
+        let ids = batch_ids(&Args(&json!({"uids": [1, "2"], "uid": "9"})))
+            .expect("ok")
+            .expect("some");
+        assert_eq!(ids, vec![json!("9"), json!(1), json!("2")]);
+        assert!(batch_ids(&Args(&json!({"uids": []}))).is_err());
+        let many: Vec<u32> = (0..101).collect();
+        assert!(batch_ids(&Args(&json!({"uids": many}))).is_err());
+    }
+
+    #[test]
+    fn a_batch_gives_one_result_per_id_and_keeps_going_after_a_failure() {
+        fn one(_: &Mailbox, a: &Args) -> Res<Value> {
+            let id = a.uid("uid")?;
+            if id == 2 {
+                Err(format!("mail {id} not found"))
+            } else {
+                Ok(json!(format!("mail {id} done")))
+            }
+        }
+        let g = crate::testutil::graph_on("http://127.0.0.1:1", "http://127.0.0.1:1/token");
+        let mb = Mailbox::for_graph_test(g);
+        let args = json!({"uids": ["1", "2", "x", "3"]});
+        let r = batch(&mb, &Args(&args), one).expect("batch");
+        let list = r["results"].as_array().expect("results");
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0]["ok"], json!(true));
+        assert!(list[1]["error"].as_str().expect("error").contains("not found"));
+        assert_eq!(list[2]["ok"], json!(false));
+        assert_eq!(list[3]["ok"], json!(true));
+        assert_eq!(r["failed"], json!(2));
+        // No id at all: a sentence telling what to give.
+        let e = batch(&mb, &Args(&json!({})), one).expect_err("refused");
+        assert!(e.contains("`uids`"), "{e}");
+    }
 
     #[test]
     fn strips_the_bcc_header_only() {
