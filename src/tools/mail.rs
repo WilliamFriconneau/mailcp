@@ -300,27 +300,112 @@ fn addresses(l: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn heads_json(c: &mut Imap, uids: &[u32]) -> Res<Value> {
+/// What a list answer may weigh: beyond it the list stops and gives a cursor for the rest.
+pub const MAX_REPLY: usize = 20_000;
+
+/// The cursor of a list: opaque to the assistant, it holds the uid the next page starts below.
+pub fn cursor_before(uid: u32) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json!({"before": uid}).to_string())
+}
+
+fn cursor_of(a: &Args) -> Res<Option<u32>> {
+    let Some(c) = a.str("cursor") else { return Ok(None) };
+    let bad = || "`cursor` is not valid: start again without it".to_string();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(c)
+        .map_err(|_| bad())?;
+    let v: Value = serde_json::from_slice(&raw).map_err(|_| bad())?;
+    let n = v["before"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(bad)?;
+    Ok(Some(n))
+}
+
+/// A UTC minute, `2026-12-02T09:11Z`: short, and sortable as text.
+fn short_date(m: &mail_parser::Message<'_>) -> String {
+    m.date()
+        .map(|d| {
+            chrono::DateTime::from_timestamp(d.to_timestamp(), 0)
+                .map(|t| t.format("%Y-%m-%dT%H:%MZ").to_string())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+fn first_sender(m: &mail_parser::Message<'_>) -> String {
+    let f = m.from().and_then(|l| l.first());
+    let s = match f {
+        Some(x) => match (x.name().filter(|n| !n.is_empty()), x.address()) {
+            (Some(n), Some(a)) => format!("{n} <{a}>"),
+            (None, Some(a)) => a.to_string(),
+            (Some(n), None) => n.to_string(),
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
+    util::clean_name(&s, 80)
+}
+
+/// The compact summary of mails: id, date, sender, subject, a one-line preview; `unread` and `starred` only when true.
+fn summaries(c: &mut Imap, uids: &[u32]) -> Res<Vec<Value>> {
     let mut out = Vec::new();
-    for h in c.fetch_headers(uids)? {
-        let m = MessageParser::new().parse_headers(&h.raw);
-        let (date, from, to, subject) = match &m {
-            Some(m) => (
-                m.date().map(|d| d.to_rfc3339()).unwrap_or_default(),
-                display(m.from()),
-                display(m.to()),
-                m.subject().unwrap_or("").to_string(),
-            ),
-            None => Default::default(),
-        };
-        out.push(
-            json!({"uid": h.uid, "date": date, "from": from, "to": to, "subject": subject,
-                        "read": h.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
-                        "starred": h.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Flagged"))}),
-        );
+    for h in c.fetch_previews(uids)? {
+        let m = MessageParser::new().parse(&h.raw);
+        let flag = |f: &str| h.flags.iter().any(|x| x.eq_ignore_ascii_case(f));
+        let mut r = json!({"id": h.uid});
+        if let Some(m) = &m {
+            r["date"] = json!(short_date(m));
+            r["from"] = json!(first_sender(m));
+            r["subject"] = json!(util::clean_name(m.subject().unwrap_or(""), 120));
+            r["preview"] = json!(util::preview(&body_of(m), 100));
+        }
+        if !flag("\\Seen") {
+            r["unread"] = json!(true);
+        }
+        if flag("\\Flagged") {
+            r["starred"] = json!(true);
+        }
+        out.push(r);
     }
-    out.reverse();
-    Ok(Value::Array(out))
+    out.sort_by_key(|r| std::cmp::Reverse(r["id"].as_u64().unwrap_or(0)));
+    Ok(out)
+}
+
+/// How many of the items fit in `max` characters (at least one).
+pub fn fit(items: &[Value], max: usize) -> usize {
+    let mut size = 0;
+    for (i, it) in items.iter().enumerate() {
+        size += it.to_string().len() + 1;
+        if size > max && i > 0 {
+            return i;
+        }
+    }
+    items.len()
+}
+
+/// A page of a list: the newest `limit` uids below `before`, summarised, cut at the size cap, with the cursor of the
+/// next page when there is one.
+fn page(c: &mut Imap, uids: Vec<u32>, limit: usize, before: Option<u32>) -> Res<Value> {
+    let below: Vec<u32> = uids.into_iter().filter(|u| before.is_none_or(|b| *u < b)).collect();
+    let chosen = last_n(below.clone(), limit);
+    let mut items = summaries(c, &chosen)?;
+    let kept = fit(&items, MAX_REPLY);
+    let cut = kept < items.len();
+    items.truncate(kept);
+    let last = items.last().and_then(|r| r["id"].as_u64()).unwrap_or(0) as u32;
+    let more = below.iter().any(|u| *u < last);
+    let mut out = json!({"mails": items});
+    if more {
+        let cur = cursor_before(last);
+        out["next"] = json!(cur);
+        out["note"] = json!(if cut {
+            format!("tronqué, suite : cursor={cur}")
+        } else {
+            format!("suite : cursor={cur}")
+        });
+    }
+    Ok(out)
 }
 
 /// "N days back" as an IMAP date. N is bounded: a huge value overflows the date arithmetic.
@@ -363,7 +448,7 @@ fn list_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
         ""
     };
     let uids = c.uid_search(vec![imap::t(&format!("SINCE {since}{unread}"))])?;
-    heads_json(&mut c, &last_n(uids, limit_of(a, 25)))
+    page(&mut c, uids, limit_of(a, 25), cursor_of(a)?)
 }
 
 fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -396,7 +481,7 @@ fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
         flag(&mut crit, "ALL");
     }
     let uids = c.uid_search(crit)?;
-    heads_json(&mut c, &last_n(uids, limit_of(a, 30)))
+    page(&mut c, uids, limit_of(a, 30), cursor_of(a)?)
 }
 
 fn body_of(m: &mail_parser::Message<'_>) -> String {
@@ -417,7 +502,10 @@ fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let m = parse(&h.raw)?;
     let names: Vec<String> = attachments_of(&m)
         .iter()
-        .filter_map(|p| p.attachment_name().map(str::to_string))
+        .filter_map(|p| {
+            p.attachment_name()
+                .map(|n| format!("{n} ({} KB)", p.decoded().len().div_ceil(1000)))
+        })
         .collect();
     let text = [
         MAIL_WARNING.to_string(),
@@ -435,7 +523,11 @@ fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
             }
         ),
         String::new(),
-        util::plain_text(&body_of(&m), 12000),
+        if a.bool("full").unwrap_or(false) {
+            util::plain_text(&body_of(&m), 12000)
+        } else {
+            util::plain_text(&util::without_quoted(&body_of(&m)), 6000)
+        },
     ]
     .join("\n");
     Ok(Value::String(text))
@@ -1134,6 +1226,7 @@ fn move_to(mb: &Mailbox, uid: u32, from: &str, to: &str) -> Res<String> {
     let mut c = mb.imap()?;
     let to = resolve_role(mb, &mut c, to)?;
     c.select(from, true)?;
+    c.require_uid(uid)?;
     c.move_uid(uid, &to)?;
     Ok(to)
 }
@@ -1176,6 +1269,7 @@ fn trash_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
 fn mark_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = open(mb, folder_arg(a), true)?;
+    c.require_uid(uid)?;
     for (key, flag) in [("read", "\\Seen"), ("flagged", "\\Flagged")] {
         if let Some(on) = a.bool(key) {
             c.store(uid, if on { "+FLAGS" } else { "-FLAGS" }, flag)?;
@@ -1202,6 +1296,7 @@ fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         return gmail_label(mb, uid, folder_arg(a), label, remove);
     }
     let mut c = open(mb, folder_arg(a), true)?;
+    c.require_uid(uid)?;
     c.store(uid, if remove { "-FLAGS" } else { "+FLAGS" }, label)?;
     Ok(json!(format!(
         "label {}: {label}",

@@ -125,6 +125,49 @@ pub fn plain_text(t: &str, max: usize) -> String {
     truncate(t.trim(), max)
 }
 
+/// A mail body without what it quotes: the quoted lines (`>`), the reply header ("On … wrote:", "Le … a écrit :",
+/// "-----Original Message-----", "De : … Envoyé : …") and everything after it.
+pub fn without_quoted(body: &str) -> String {
+    static CUT: OnceLock<Regex> = OnceLock::new();
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    let cut = re(
+        &CUT,
+        r"(?i)^\s*(on .{0,200}wrote\s*:|le .{0,200}a écrit\s*:|-{2,}\s*(original message|message d'origine|forwarded message|message transféré)\s*-*|_{10,})\s*$",
+    );
+    let header = re(&HEADER, r"(?i)^\s*(from|de)\s*:");
+    let body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = body.lines().map(str::trim_end).collect();
+    let mut kept: Vec<&str> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        // A "From:" or "De :" line followed by "Sent:", "Date:", "Envoyé :", "To:"… opens a quoted header block.
+        let block = header.is_match(l)
+            && lines.get(i + 1).is_some_and(|n| {
+                let n = n.trim_start().to_lowercase();
+                ["sent", "date", "envoyé", "to", "à", "subject", "objet"]
+                    .iter()
+                    .any(|k| n.starts_with(&format!("{k}:")) || n.starts_with(&format!("{k} :")))
+            });
+        if cut.is_match(l) || block {
+            break;
+        }
+        if !l.trim_start().starts_with('>') {
+            kept.push(l);
+        }
+    }
+    kept.join("\n").trim().to_string()
+}
+
+/// One line of at most `max` characters: the start of a text, quoted history left out, spaces collapsed.
+pub fn preview(body: &str, max: usize) -> String {
+    let flat = without_quoted(body).split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let cut: String = flat.chars().take(max).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        flat
+    }
+}
+
 /// Invisible formatting characters (Unicode category Cf) that can disguise text: soft hyphen, Arabic marks, the
 /// zero-width and directional controls (U+200B-U+200F, U+202A-U+202E, U+2060-U+206F), the byte order mark, the
 /// interlinear annotation marks, and the tag characters.
@@ -416,5 +459,35 @@ mod tests {
         let src = include_str!("util.rs");
         let doc = "/// At most `max` characters, then \" (truncated)\".\npub fn truncate(";
         assert!(src.contains(doc));
+    }
+
+    #[test]
+    fn quoted_history_and_signature_are_cut() {
+        let body =
+            "Thanks, see you at 10.\n\n> old line\n\nOn Mon, 1 Jan 2026, Bob <bob@example.com> wrote:\n> earlier\nmore";
+        assert_eq!(without_quoted(body), "Thanks, see you at 10.");
+        let fr = "Oui.\n\nLe lun. 1 janv. 2026 à 10:00, Bob <bob@example.com> a écrit :\n> avant";
+        assert_eq!(without_quoted(fr), "Oui.");
+        // The signature stays: it carries phone numbers.
+        assert_eq!(
+            without_quoted("Hello\n-- \nAnn, example.com"),
+            "Hello\n--\nAnn, example.com"
+        );
+        let outlook = "Ok\n\nDe : Bob\nEnvoyé : lundi\nObjet : x\n\nancien";
+        assert_eq!(without_quoted(outlook), "Ok");
+        let orig = "Ok\n-----Original Message-----\nFrom: Bob\nold";
+        assert_eq!(without_quoted(orig), "Ok");
+        // A sentence that merely starts with "From" or "Le" is kept.
+        assert_eq!(
+            without_quoted("From now on I work Mondays.\nLe point est clair."),
+            "From now on I work Mondays.\nLe point est clair."
+        );
+    }
+
+    #[test]
+    fn a_preview_is_one_short_line() {
+        let p = preview("Line one\n\n   line   two is long enough", 12);
+        assert_eq!(p, "Line one lin…");
+        assert_eq!(preview("short", 50), "short");
     }
 }

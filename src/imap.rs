@@ -412,8 +412,27 @@ impl Imap {
         Ok(out)
     }
 
-    pub fn fetch_headers(&mut self, uids: &[u32]) -> Res<Vec<Head>> {
-        self.fetch(uids, "UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)]")
+    /// The headers and the start of the body (4 KiB), enough for a one-line preview. Nothing is marked as read.
+    pub fn fetch_previews(&mut self, uids: &[u32]) -> Res<Vec<Head>> {
+        self.fetch(uids, "UID FLAGS BODY.PEEK[]<0.4096>")
+    }
+
+    /// Says clearly when a message is not in the selected folder (a STORE or a MOVE on a missing uid answers OK
+    /// and does nothing, which would pass for success).
+    pub fn require_uid(&mut self, uid: u32) -> Res<()> {
+        let found = self.uid_search(vec![Seg::T(format!("UID {uid}"))])?;
+        if found.contains(&uid) {
+            Ok(())
+        } else {
+            let folder = self
+                .selected
+                .as_ref()
+                .map_or("the folder", |(n, _)| n.as_str())
+                .to_string();
+            Err(format!(
+                "mail {uid} not found in {folder}: it may have been moved or deleted; list the folder again for the current ids"
+            ))
+        }
     }
 
     /// The whole message, without marking it as read.
