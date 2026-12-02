@@ -42,8 +42,8 @@ fn split(url: &str) -> Res<(String, u16, String)> {
     Ok((host.to_string(), port, path))
 }
 
-/// Plain `http://` is accepted for the machine itself only (a local test server): a token never travels in clear
-/// over a network.
+/// Plain `http://` is read only for a local test server, and only when the caller allowed it: the host must be a
+/// loopback IP address (127.0.0.1 or [::1], never a name), so that nothing travels in clear over a network.
 fn split_loopback(url: &str) -> Res<(String, u16, String)> {
     let rest = url
         .strip_prefix("http://")
@@ -53,22 +53,50 @@ fn split_loopback(url: &str) -> Res<(String, u16, String)> {
         .map(|(a, p)| (a, format!("/{p}")))
         .unwrap_or((rest, "/".into()));
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+        Some((h, p)) if !h.ends_with(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
             (h, p.parse().map_err(|_| format!("bad port in {url}"))?)
         }
         _ => (authority, 80),
     };
-    if host != "127.0.0.1" && host != "localhost" {
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    if !ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()) {
         return Err(format!("only https:// addresses are used: {url}"));
     }
-    Ok((host.to_string(), port, path))
+    Ok((ip.to_string(), port, path))
 }
 
 trait Io: Read + Write {}
 impl<T: Read + Write> Io for T {}
 
+/// HTTPS only.
 pub fn request(method: &str, url: &str, headers: &[(String, String)], body: &[u8], timeout: Duration) -> Res<Answer> {
+    request_inner(method, url, headers, body, timeout, false)
+}
+
+/// The entry of the OAuth and Graph clients. HTTPS only too: the loopback exception exists in test builds only (a fake
+/// token server), and is not compiled into the program at all.
+pub fn request_oauth(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+) -> Res<Answer> {
+    request_inner(method, url, headers, body, timeout, cfg!(test))
+}
+
+fn request_inner(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Res<Answer> {
     let plain = url.starts_with("http://");
+    if plain && !allow_loopback {
+        return Err(format!("only https:// addresses are used: {url}"));
+    }
     let (host, port, path) = if plain { split_loopback(url)? } else { split(url)? };
     let addr = (host.as_str(), port)
         .to_socket_addrs()
@@ -217,8 +245,37 @@ mod tests {
             split_loopback("http://127.0.0.1:8080/token").expect("url"),
             ("127.0.0.1".into(), 8080, "/token".into())
         );
-        assert!(split_loopback("http://example.org/").is_err());
-        assert!(split_loopback("http://127.0.0.1.example.org/").is_err());
+        assert_eq!(
+            split_loopback("http://[::1]:9/x").expect("v6"),
+            ("::1".into(), 9, "/x".into())
+        );
+        // A name is never trusted, not even localhost; neither is another address.
+        for bad in [
+            "http://localhost:8080/",
+            "http://example.org/",
+            "http://127.0.0.1.example.org/",
+            "http://10.0.0.1/",
+            "http://[::2]/",
+            "http://0.0.0.0/",
+        ] {
+            assert!(split_loopback(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn production_requests_refuse_plain_http_even_to_the_machine_itself() {
+        let no = |u: &str| {
+            let e = request("GET", u, &[], b"", Duration::from_secs(1)).err().expect(u);
+            assert!(e.contains("only https"), "{e}");
+        };
+        no("http://127.0.0.1:1/");
+        no("http://[::1]:1/");
+        no("http://example.org/");
+        // The OAuth entry refuses what is not loopback, in test builds too.
+        let e = request_oauth("GET", "http://example.org/", &[], b"", Duration::from_secs(1))
+            .err()
+            .expect("remote");
+        assert!(e.contains("only https"), "{e}");
     }
 
     #[test]

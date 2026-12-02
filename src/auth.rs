@@ -256,7 +256,7 @@ fn describe(v: &Value) -> String {
 }
 
 fn token_call(url: &str, form: &[(&str, &str)]) -> Result<Tokens, TokenError> {
-    let a = httpc::request(
+    let a = httpc::request_oauth(
         "POST",
         url,
         &[
@@ -353,7 +353,7 @@ pub fn email_from_userinfo(p: Provider, v: &Value) -> Option<String> {
 }
 
 pub fn account_email(p: Provider, ep: &Endpoints, access_token: &str) -> Res<String> {
-    let a = httpc::request(
+    let a = httpc::request_oauth(
         "GET",
         &ep.userinfo_url,
         &[

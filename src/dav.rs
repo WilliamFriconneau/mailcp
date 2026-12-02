@@ -373,6 +373,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_dav_address_over_plain_http_is_refused_even_on_the_machine_itself() {
+        for base in [
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+            "http://localhost:1",
+            "http://dav.example.org",
+        ] {
+            let d = Dav::new(base, "u@example.org", "pw");
+            let e = d.request("GET", "/x", None, None, "text/plain", &[]).expect_err(base);
+            assert!(e.contains("only https"), "{base}: {e}");
+            assert!(d.calendars().is_err() && d.address_books().is_err());
+        }
+    }
+
+    #[test]
     fn queries_are_well_formed() {
         for q in [
             calendar_query("VEVENT", Some(("20261126T000000Z", "20261203T000000Z")), true, false),

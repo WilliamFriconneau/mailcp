@@ -97,7 +97,7 @@ impl Graph {
         let payload = body.map(Value::to_string).unwrap_or_default();
         let mut last = Err("no attempt".to_string());
         for attempt in 0..4u64 {
-            let a = httpc::request(
+            let a = httpc::request_oauth(
                 method,
                 &url,
                 &hs,

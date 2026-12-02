@@ -135,7 +135,7 @@ impl Config {
                 .trim_end_matches('/')
                 .to_string(),
         };
-        let seeds = file
+        let seeds: Vec<Seed> = file
             .get("accounts")
             .and_then(Value::as_array)
             .map(|a| {
@@ -161,6 +161,17 @@ impl Config {
                     .collect()
             })
             .unwrap_or_default();
+        // A calendar and contacts server is reached over HTTPS only: the login travels to it.
+        let plain = |u: &str| !u.is_empty() && !u.starts_with("https://");
+        if plain(&defaults.dav_url) {
+            return Err(format!("dav_url must start with https:// (got {})", defaults.dav_url));
+        }
+        if let Some(s) = seeds.iter().find(|s| plain(&s.dav_url)) {
+            return Err(format!(
+                "the dav_url of the mailbox `{}` must start with https://",
+                s.label
+            ));
+        }
         let tailnet_users = get_list("tailnet_users")
             .into_iter()
             .map(|e| match e.split_once('=') {
@@ -226,5 +237,38 @@ impl Config {
 
     pub fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(json: &str, name: &str) -> Res<Config> {
+        let dir = std::env::temp_dir().join(format!("mailcp-cfg-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let f = dir.join("options.json");
+        std::fs::write(&f, json).expect("write");
+        let r = Config::load(f.to_str());
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    #[test]
+    fn a_plain_http_dav_address_from_the_options_is_refused() {
+        let seed = |u: &str| {
+            format!(
+                r#"{{"accounts":[{{"name":"A","person":"ann","user":"a@example.org","password":"pw","dav_url":"{u}"}}]}}"#
+            )
+        };
+        for (i, u) in ["http://127.0.0.1:1", "http://[::1]/", "http://dav.example.org"]
+            .iter()
+            .enumerate()
+        {
+            let e = load(&seed(u), &format!("seed{i}")).expect_err(u);
+            assert!(e.contains("https://"), "{e}");
+        }
+        assert!(load(&seed("https://dav.example.org"), "ok").is_ok());
+        assert!(load(r#"{"dav_url":"http://127.0.0.1:1"}"#, "default").is_err());
     }
 }
