@@ -337,7 +337,23 @@ fn finish_connect(
     error: Option<String>,
 ) -> Result<String, String> {
     if let Some(e) = error {
-        return Err(format!("The provider ended the sign-in: {}.", truncate(&e, 80)));
+        // What the provider (or whoever built the address) wrote is not shown: only a known code is.
+        const KNOWN: [&str; 9] = [
+            "access_denied",
+            "invalid_request",
+            "unauthorized_client",
+            "unsupported_response_type",
+            "invalid_scope",
+            "server_error",
+            "temporarily_unavailable",
+            "interaction_required",
+            "login_required",
+        ];
+        return Err(if KNOWN.contains(&e.as_str()) {
+            format!("The provider ended the sign-in ({e}).")
+        } else {
+            "The provider ended the sign-in.".to_string()
+        });
     }
     let (Some(code), Some(state)) = (code, state) else {
         return Err(
@@ -981,7 +997,12 @@ mod tests {
             crate::util::percent_decode(&location(&r))
         };
         assert!(paste("", "ann").contains("holds no sign-in code"));
-        assert!(paste("https://x/connect/callback?error=access_denied&state=s", "ann").contains("access_denied"));
+        assert!(paste("https://x/connect/callback?error=access_denied&state=s", "ann").contains("(access_denied)"));
+        let odd = paste(
+            "https://x/connect/callback?error=Click+http%3A%2F%2Fevil.example+now&state=s",
+            "ann",
+        );
+        assert!(odd.contains("ended the sign-in.") && !odd.contains("evil"), "{odd}");
         assert!(
             paste("https://x/connect/callback?code=c&state=never-started", "ann").contains("unknown or has expired")
         );
@@ -998,7 +1019,10 @@ mod tests {
         let state = crate::util::form(location(&r).split_once('?').expect("query").1)["state"].clone();
         let tab = format!("https://node.example.ts.net:8796/connect/callback?state={state}&code=c");
         assert!(paste(&tab, "bob").contains("unknown or has expired"));
-        assert!(paste(&tab, "ann").contains("unknown or has expired"));
+        assert!(
+            a.flows.take(&state, "ann").is_some(),
+            "bob did not use up ann's sign-in"
+        );
     }
 
     #[test]

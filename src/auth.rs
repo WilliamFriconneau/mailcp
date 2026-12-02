@@ -346,9 +346,18 @@ pub fn email_from_userinfo(p: Provider, v: &Value) -> Option<String> {
             .map(str::to_string)
     };
     match p {
-        Provider::Google => pick("email"),
-        // `mail` is empty for many personal accounts: the sign-in name is then the address.
-        Provider::Microsoft => pick("mail").or_else(|| pick("userPrincipalName")),
+        // An address Google has not verified is not an identity.
+        Provider::Google => {
+            let verified = match &v["email_verified"] {
+                Value::Bool(b) => *b,
+                Value::String(s) => s.eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            verified.then(|| pick("email")).flatten()
+        }
+        // The sign-in name is set by the directory; `mail` is an attribute a user may be able to edit, so it only
+        // serves when there is no sign-in name.
+        Provider::Microsoft => pick("userPrincipalName").or_else(|| pick("mail")),
     }
 }
 
@@ -573,8 +582,12 @@ impl Flows {
     /// The flow of this state, used up: good once, for the person who started it, before it expires.
     pub fn take(&self, state: &str, person: &str) -> Option<Flow> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Someone else's state is left alone: a wrong person must not be able to use up a sign-in that is not theirs.
+        if m.get(state)?.person != person {
+            return None;
+        }
         let f = m.remove(state)?;
-        (f.person == person && f.expires > now()).then_some(f)
+        (f.expires > now()).then_some(f)
     }
 }
 
@@ -749,7 +762,10 @@ mod tests {
         let f = Flows::default();
         let (state, _) = f.start("ann", Provider::Google, None).expect("start");
         assert!(f.take(&state, "bob").is_none(), "not bob's");
-        assert!(f.take(&state, "ann").is_none(), "used up by the failed try");
+        assert!(f.take(&state, "ann").is_some(), "bob's failed try did not use it up");
+        assert!(f.take(&state, "ann").is_none(), "good once");
+        let (state, _) = f.start("ann", Provider::Google, None).expect("start");
+        assert!(f.take(&state, "ann").is_some());
         let (state, _) = f.start("ann", Provider::Microsoft, Some("work".into())).expect("start");
         let got = f.take(&state, "ann").expect("flow");
         assert_eq!(
@@ -767,12 +783,27 @@ mod tests {
             email_from_userinfo(Provider::Google, &g).as_deref(),
             Some("ada@example.org")
         );
+        for bad in [
+            serde_json::json!({"email": "ada@example.org"}),
+            serde_json::json!({"email": "ada@example.org", "email_verified": false}),
+            serde_json::json!({"email": "ada@example.org", "email_verified": "false"}),
+        ] {
+            assert_eq!(email_from_userinfo(Provider::Google, &bad), None, "{bad}");
+        }
+        let g = serde_json::json!({"email": "ada@example.org", "email_verified": "true"});
+        assert!(email_from_userinfo(Provider::Google, &g).is_some());
         let m = serde_json::json!({"displayName": "Ada", "mail": null, "userPrincipalName": "ada@example.net"});
         assert_eq!(
             email_from_userinfo(Provider::Microsoft, &m).as_deref(),
             Some("ada@example.net")
         );
-        let m = serde_json::json!({"mail": "ada@example.org", "userPrincipalName": "ada@example.net"});
+        let m = serde_json::json!({"mail": "boss@example.org", "userPrincipalName": "ada@example.net"});
+        assert_eq!(
+            email_from_userinfo(Provider::Microsoft, &m).as_deref(),
+            Some("ada@example.net"),
+            "the sign-in name wins over the editable mail attribute"
+        );
+        let m = serde_json::json!({"mail": "ada@example.org"});
         assert_eq!(
             email_from_userinfo(Provider::Microsoft, &m).as_deref(),
             Some("ada@example.org")
