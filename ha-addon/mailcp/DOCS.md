@@ -145,6 +145,8 @@ the same account.
   keep one mobile number: further mobile numbers are stored as home numbers.
 - **Attendees:** `create_event` never adds attendees, on any account (Microsoft, Google, iCloud or Nextcloud could mail the
   invitation at once); its answer says so. Use `invite`, which mails the invitation as for any mailbox.
+  `invite` checks every address first and refuses the whole call, naming the bad one, if an address is not valid (for
+  example one containing a line break).
 - Google offers no tasks over CalDAV: `list_tasks`, `create_task`, `complete_task` and `delete_task` answer with an error.
 - **Not yet checked against real accounts** (written from the providers' documentation, tested with fake servers only):
   the XOAUTH2 login on Gmail and Outlook, Google's CalDAV discovery and `expand` of recurring events, Google CardDAV paths,
