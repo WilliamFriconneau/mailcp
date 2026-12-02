@@ -154,6 +154,8 @@ the same account.
   and removes that one message with `UID EXPUNGE` (capability `UIDPLUS`). A server with neither is refused (*this server does
   not support UIDPLUS: deletion refused so as not to purge other messages*): the add-on never issues a global `EXPUNGE`, which
   would also purge mail you flagged `\Deleted` yourself.
+  If `UID EXPUNGE` fails after the flag was set, the flag is taken off again and the error says where the mail is (when it
+  was a move, in both folders).
 - Google offers no tasks over CalDAV: `list_tasks`, `create_task`, `complete_task` and `delete_task` answer with an error.
 - **Not yet checked against real accounts** (written from the providers' documentation, tested with fake servers only):
   the XOAUTH2 login on Gmail and Outlook, Google's CalDAV discovery and `expand` of recurring events, Google CardDAV paths,
