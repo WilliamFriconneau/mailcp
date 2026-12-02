@@ -47,18 +47,28 @@ const AUTOMATIC: [&str; 9] = [
     "do_not_reply",
     "mailer-daemon",
     "notifications",
-    "notification@",
+    "notification",
 ];
 
-/// A mail sent by a machine or to a list: nobody expects an answer to it.
-fn is_automatic(m: &mail_parser::Message<'_>, from: &str) -> bool {
+/// A mail to a list or from a machine address: not a personal mail.
+fn is_bulk(m: &mail_parser::Message<'_>, from: &str) -> bool {
+    let local = from.split('@').next().unwrap_or("");
     header(m, "List-Id").is_some()
-        || header(m, "List-Unsubscribe").is_some()
-        || header(m, "Feedback-ID").is_some()
         || header(m, "Precedence")
             .is_some_and(|p| ["bulk", "list", "junk"].iter().any(|k| p.to_lowercase().contains(k)))
         || header(m, "Auto-Submitted").is_some_and(|p| !p.trim().eq_ignore_ascii_case("no"))
-        || AUTOMATIC.iter().any(|k| from.contains(k))
+        || AUTOMATIC.iter().any(|k| local.contains(k))
+}
+
+/// Sent through a mailing service (newsletters, receipts, account alerts): nobody expects an answer to it.
+fn is_automatic(m: &mail_parser::Message<'_>, from: &str) -> bool {
+    is_bulk(m, from) || header(m, "List-Unsubscribe").is_some() || header(m, "Feedback-ID").is_some()
+}
+
+/// How many days back threads awaiting a reply are looked for: `days` when given, at least 2 since a mail awaits a
+/// reply once it is a day old; 14 otherwise.
+fn awaiting_window(given: Option<i64>) -> i64 {
+    given.map_or(14, |d| d.max(2))
 }
 
 struct Seen {
@@ -68,6 +78,7 @@ struct Seen {
     from: String,
     direct: bool,
     bulk: bool,
+    automatic: bool,
     starred: bool,
     answered: bool,
     message_id: String,
@@ -113,7 +124,8 @@ fn read(c: &mut Imap, uids: &[u32], me: &str) -> Res<Vec<Seen>> {
             .to_lowercase();
         let to = super::mail::addresses(m.to());
         let direct = to.len() <= 3 && to.iter().any(|a| a.eq_ignore_ascii_case(me));
-        let bulk = is_automatic(&m, &from);
+        let bulk = is_bulk(&m, &from);
+        let automatic = is_automatic(&m, &from);
         let date = short_date(&m);
         let when = m
             .date()
@@ -132,6 +144,7 @@ fn read(c: &mut Imap, uids: &[u32], me: &str) -> Res<Vec<Seen>> {
             from,
             direct,
             bulk,
+            automatic,
             starred: flag("\\Flagged"),
             answered: flag("\\Answered"),
             message_id: m.message_id().unwrap_or("").to_string(),
@@ -163,7 +176,7 @@ fn awaiting(c: &mut Imap, me: &str, days: i64) -> Res<Vec<Value>> {
         .filter(|s| {
             !s.answered
                 && s.direct
-                && !s.bulk
+                && !s.automatic
                 && !s.from.is_empty()
                 && !s.from.eq_ignore_ascii_case(me)
                 && s.when >= start
@@ -259,8 +272,7 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
     if !(1..=30).contains(&days) {
         return Err(format!("`days` must be between 1 and 30 (got {days})"));
     }
-    // A mail awaits a reply once it is a day old, so the window for it is at least two days.
-    let awaiting_days = given.map_or(14, |d| d.max(2));
+    let awaiting_days = awaiting_window(given);
     let me = mb.user.to_lowercase();
     let mut notes: Vec<String> = Vec::new();
     let mut out = json!({"mailbox": mb.id, "address": mb.user,
@@ -314,6 +326,20 @@ mod tests {
             .unwrap_or_default()
             .to_lowercase();
         is_automatic(&m, &from)
+    }
+
+    #[test]
+    fn the_awaiting_window_follows_days() {
+        assert_eq!(awaiting_window(None), 14);
+        assert_eq!(awaiting_window(Some(1)), 2);
+        assert_eq!(awaiting_window(Some(5)), 5);
+    }
+
+    #[test]
+    fn a_machine_word_counts_only_before_the_at() {
+        assert!(auto("From: X <notifications@example.com>\r\n\r\nb"));
+        assert!(!auto("From: Bob <bob@notifications.example.com>\r\n\r\nb"));
+        assert!(!auto("From: Bob <bob@noreply-tools.org>\r\n\r\nb"));
     }
 
     #[test]
