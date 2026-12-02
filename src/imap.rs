@@ -176,23 +176,10 @@ impl Imap {
             crate::auth::xoauth2_initial_response(user, token)
         );
         self.write(line.as_bytes())?;
-        let mut turns = 0u8;
-        loop {
-            let l = self.read_line()?;
-            if l.text.starts_with('+') {
-                count_turn(&mut turns)?;
-                self.write(b"\r\n")?;
-                continue;
-            }
-            if let Some(rest) = l.text.strip_prefix(&format!("{tag} ")) {
-                let (status, text) = rest.split_once(' ').unwrap_or((rest, ""));
-                return if status.eq_ignore_ascii_case("OK") {
-                    Ok(())
-                } else {
-                    Err(format!("{status} {text}"))
-                };
-            }
-        }
+        let this = std::cell::RefCell::new(self);
+        auth_dialogue(&tag, &mut || Ok(this.borrow_mut().read_line()?.text), &mut |b| {
+            this.borrow_mut().write(b)
+        })
     }
 
     fn has(&self, cap: &str) -> bool {
@@ -564,6 +551,35 @@ impl Imap {
 /// `MAX_AUTH_TURNS` times.
 const MAX_AUTH_TURNS: u8 = 3;
 
+/// The most lines read, of any kind, while waiting for the answer to `AUTHENTICATE`: a server that only sends untagged
+/// lines would otherwise keep the connection busy for ever (each read has its own timeout, which a trickle never trips).
+const MAX_AUTH_LINES: usize = 50;
+
+/// The XOAUTH2 dialogue after the initial response: untagged lines are skipped, a `+` challenge (a JSON error) is
+/// answered with an empty line, and the tagged answer ends it. Bounded in turns and in lines read.
+fn auth_dialogue(tag: &str, read: &mut dyn FnMut() -> Res<String>, write: &mut dyn FnMut(&[u8]) -> Res<()>) -> Res<()> {
+    let mut turns = 0u8;
+    for _ in 0..MAX_AUTH_LINES {
+        let text = read()?;
+        if text.starts_with('+') {
+            count_turn(&mut turns)?;
+            write(b"\r\n")?;
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix(&format!("{tag} ")) {
+            let (status, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            return if status.eq_ignore_ascii_case("OK") {
+                Ok(())
+            } else {
+                Err(format!("{status} {text}"))
+            };
+        }
+    }
+    Err(format!(
+        "the server sent more than {MAX_AUTH_LINES} lines during the sign-in without answering"
+    ))
+}
+
 fn count_turn(turns: &mut u8) -> Res<()> {
     *turns += 1;
     if *turns > MAX_AUTH_TURNS {
@@ -812,6 +828,46 @@ mod tests {
         let mut other = l("token-1");
         other.user = "b@example.org".into();
         assert_ne!(other.key(), l("token-1").key());
+    }
+
+    #[test]
+    fn a_server_sending_endless_untagged_lines_is_given_up_on() {
+        let mut read_count = 0usize;
+        let mut sent = 0usize;
+        let e = auth_dialogue(
+            "a1",
+            &mut || {
+                read_count += 1;
+                Ok("* OK still thinking".to_string())
+            },
+            &mut |_| {
+                sent += 1;
+                Ok(())
+            },
+        )
+        .expect_err("gives up");
+        assert!(e.contains("more than 50 lines"), "{e}");
+        assert_eq!((read_count, sent), (MAX_AUTH_LINES, 0));
+        // An answer within the cap still works, noise before it included, as does a refusal after one challenge.
+        let mut lines = vec!["* CAPABILITY X".to_string(); 10];
+        lines.push("a1 OK done".into());
+        lines.reverse();
+        assert!(auth_dialogue("a1", &mut || Ok(lines.pop().expect("line")), &mut |_| Ok(())).is_ok());
+        let mut lines = vec![
+            "+ eyJzdGF0dXMiOiI0MDEifQ==".to_string(),
+            "a1 NO AUTHENTICATE failed".into(),
+        ];
+        lines.reverse();
+        let mut replies = Vec::new();
+        let e = auth_dialogue("a1", &mut || Ok(lines.pop().expect("line")), &mut |b| {
+            replies.push(b.to_vec());
+            Ok(())
+        })
+        .expect_err("refused");
+        assert_eq!(
+            (e.as_str(), replies),
+            ("NO AUTHENTICATE failed", vec![b"\r\n".to_vec()])
+        );
     }
 
     #[test]
