@@ -8,6 +8,7 @@ mod graph;
 mod http;
 mod httpc;
 mod i18n;
+mod ics;
 mod imap;
 mod mcp;
 mod oauth;
@@ -78,6 +79,7 @@ fn run() -> Result<(), String> {
             timezone: s.timezone.clone(),
             from_options: true,
             oauth: None,
+            kind: String::new(),
         })
         .collect();
     store.sync_seeds(&seeds)?;

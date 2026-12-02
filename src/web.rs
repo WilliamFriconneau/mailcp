@@ -322,7 +322,11 @@ pub fn rights_fields(l: Lang, c: &Choice, accounts: &[Account]) -> String {
             html_escape(&a.id),
             if c.accounts.contains(&a.id) { " checked" } else { "" },
             html_escape(&a.label),
-            html_escape(&a.user)
+            if a.is_ics() {
+                l.t("agenda en lecture seule", "read-only calendar").to_string()
+            } else {
+                html_escape(&a.user)
+            }
         ));
     }
     h.push_str("</div></fieldset>");
@@ -442,13 +446,26 @@ fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
         "<span class=\"badge ok\">OK</span>".to_string()
     };
     let id = html_escape(&a.id);
+    let kind = if a.is_ics() {
+        l.t(
+            "Agenda publié par adresse (lecture seule)",
+            "Calendar published by address (read only)",
+        )
+        .to_string()
+    } else {
+        provider_name(l, a)
+    };
     let mut h = format!(
         "<section class=card id=\"box-{id}\"><div class=head><div><div class=title>{}</div><div class=addr>{}</div></div><div>{state}</div></div>\
          <dl class=facts><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>",
         html_escape(&a.label),
         html_escape(&a.user),
-        l.t("Connexion", "Sign-in"),
-        html_escape(&provider_name(l, a)),
+        if a.is_ics() {
+            l.t("Type", "Type")
+        } else {
+            l.t("Connexion", "Sign-in")
+        },
+        html_escape(&kind),
         l.t("État", "Status"),
         if needs_reconnect {
             l.t(
@@ -491,6 +508,27 @@ fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
     }
     h.push_str("</section>");
     h
+}
+
+/// Adding a calendar published at an address (ICS): a name and the address.
+fn ics_card(l: Lang) -> String {
+    format!(
+        "<details class=adv><summary>{}</summary><section class=card>\
+         <form method=post action=accounts/ics><label for=icsname>{}</label>\
+         <input type=text id=icsname name=name required maxlength=60 placeholder=\"{}\">\
+         <label for=icsurl>{}</label>\
+         <input type=text id=icsurl name=url required inputmode=url autocapitalize=none spellcheck=false placeholder=\"https://calendar.example.com/team.ics\" autocomplete=off>\
+         <p class=hint>{}</p><div class=actions><button>{}</button></div></form></section></details>",
+        l.t("Ajouter un agenda publié par adresse (ICS)", "Add a calendar published by address (ICS)"),
+        l.t("Nom de l'agenda", "Calendar name"),
+        l.t("Équipe", "Team"),
+        l.t("Adresse https:// ou webcal://", "https:// or webcal:// address"),
+        l.t(
+            "Lecture seule : les assistants le consultent avec les autres agendas (événements, créneaux libres), sans pouvoir le modifier. L'adresse est gardée chiffrée et n'est jamais affichée.",
+            "Read only: assistants see it with the other calendars (events, free slots) and cannot change it. The address is kept encrypted and never shown.",
+        ),
+        l.t("Ajouter l'agenda", "Add the calendar"),
+    )
 }
 
 /// The first step of adding a mailbox: the address.
@@ -543,6 +581,7 @@ fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
     }
     if mine.len() < MAX_MAILBOXES {
         h.push_str(&add_card(l));
+        h.push_str(&ics_card(l));
         h.push_str(&format!(
             "<details class=adv><summary>{}</summary><p class=hint>{}</p><p><span class=code>{}</span></p>{}</details>",
             l.t("Aide pour Google et Microsoft", "Help for Google and Microsoft"),
@@ -780,6 +819,7 @@ fn absolute(html: &str, prefix: &str) -> String {
         "accounts/remove",
         "accounts/test",
         "accounts/add",
+        "accounts/ics",
         "connect/start",
         "connect/paste",
         "connections/revoke",
@@ -1236,6 +1276,7 @@ fn account_from_form(l: Lang, person: &str, f: &HashMap<String, String>) -> Resu
         timezone: tz,
         from_options: false,
         oauth: None,
+        kind: String::new(),
     })
 }
 
@@ -1368,7 +1409,34 @@ pub fn handle(app: &App, req: &Req) -> Resp {
     match path {
         "/accounts/detect" => detect_step(app, req, l, &person, &f),
         "/accounts/add" => add_mailbox(app, req, l, &person, &f),
+        "/accounts/ics" => add_ics(app, req, l, &person, &f),
         "/accounts/test" => match app.store.account(&person, id) {
+            Some(a) if a.is_ics() => {
+                crate::ics::forget(a.ics_url());
+                let shown = match ics_events_soon(app, &a) {
+                    Ok(n) => (
+                        true,
+                        tr!(
+                            l,
+                            "Agenda lu : {n} événement(s) dans les 30 prochains jours.",
+                            "Calendar read: {n} event(s) in the next 30 days."
+                        ),
+                    ),
+                    Err(e) => (false, e),
+                };
+                let card = format!(
+                    "<section class=\"card result\" role=status><div class=title>{}</div><ul><li class={}><b>{}</b> {}</li></ul></section>",
+                    tr!(l, "Test de « {} »", "Test of “{}”", html_escape(&a.label)),
+                    if shown.0 { "ok" } else { "bad" },
+                    if shown.0 {
+                        l.t("OK", "OK")
+                    } else {
+                        l.t("Échec", "Failed")
+                    },
+                    html_escape(&shown.1)
+                );
+                dashboard(app, req, &person, &Banner::extra(card))
+            }
             Some(a) => {
                 let c = check(&a, app);
                 dashboard(app, req, &person, &Banner::extra(check_card(l, &a, &c)))
@@ -1636,6 +1704,80 @@ fn servers_values(s: &Servers) -> HashMap<String, String> {
 }
 
 /// Step two for a password mailbox: it is tried before it is saved, and a failure shows the form again, filled in.
+/// How many events a subscription has in the next 30 days (reads it afresh).
+fn ics_events_soon(app: &App, a: &Account) -> Result<usize, String> {
+    let tz = a.timezone.parse().unwrap_or(app.cfg.timezone);
+    let now = chrono::Utc::now();
+    crate::ics::events(
+        &crate::ics::Source {
+            name: a.label.clone(),
+            url: a.ics_url().to_string(),
+        },
+        now,
+        now + chrono::Duration::days(30),
+        tz,
+    )
+    .map(|e| e.len())
+}
+
+fn add_ics(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, String>) -> Resp {
+    let err = |m: &str| back_kind(req, m, "err");
+    if app.store.accounts_of(person).len() >= MAX_MAILBOXES {
+        return err(l.t("Trop de boîtes.", "Too many mailboxes."));
+    }
+    let name = crate::util::clean_name(f.get("name").map_or("", String::as_str), 60);
+    if name.is_empty() {
+        return err(l.t("Donnez un nom à l'agenda.", "Give the calendar a name."));
+    }
+    let url = match crate::ics::normalize_url(f.get("url").map_or("", String::as_str)) {
+        Ok(u) => u,
+        Err(e) => {
+            return err(&tr!(
+                l,
+                "Adresse refusée : {e}. Utilisez une adresse https:// (ou webcal://) publique.",
+                "Address refused: {e}. Use a public https:// (or webcal://) address."
+            ));
+        }
+    };
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.get(8..))
+        .unwrap_or("")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let a = Account {
+        person: person.to_string(),
+        label: name,
+        user: host,
+        password: url,
+        kind: crate::state::KIND_ICS.into(),
+        ..Account::default()
+    };
+    // Read once before it is kept: an address that gives nothing is told now, not at the first question.
+    crate::ics::forget(a.ics_url());
+    let n = match ics_events_soon(app, &a) {
+        Ok(n) => n,
+        Err(e) => {
+            return err(&tr!(l, "Agenda non ajouté : {e}.", "Calendar not added: {e}."));
+        }
+    };
+    match app.store.put_account(a) {
+        Ok(saved) => back_kind(
+            req,
+            &tr!(
+                l,
+                "Agenda ajouté : {n} événement(s) dans les 30 prochains jours. Identifiant : {}.",
+                "Calendar added: {n} event(s) in the next 30 days. Its id is {}.",
+                saved.id
+            ),
+            "ok",
+        ),
+        Err(e) => err(&e),
+    }
+}
+
 fn add_mailbox(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, String>) -> Resp {
     let err = |m: &str| back_kind(req, m, "err");
     let mine = app.store.accounts_of(person);
@@ -1989,6 +2131,63 @@ mod tests {
         // "All mailboxes" wins over ticked ones.
         let r = rights_from_form(l, &form("level=full&area_mail=1&all=1&acct_home=1"), &acc).expect("ok");
         assert!(r.accounts.is_empty());
+    }
+
+    #[test]
+    fn a_calendar_subscription_is_added_by_address_kept_secret_and_tested() {
+        let a = app();
+        // Refused: not https, and addresses of a private network. Nothing is stored.
+        for bad in [
+            "http://calendar.example.com/a.ics",
+            "https://192.168.1.2/a.ics",
+            "https://localhost/a.ics",
+            "",
+        ] {
+            let r = handle(
+                &a,
+                &req(
+                    "POST",
+                    "/accounts/ics",
+                    &format!("name=Team&url={}", crate::util::percent_encode(bad)),
+                    ann(),
+                ),
+            );
+            assert!(location(&r).contains("k=err"), "{bad}: {}", location(&r));
+        }
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/accounts/ics",
+                "name=&url=https%3A%2F%2Fcalendar.example.com%2Fa.ics",
+                ann(),
+            ),
+        );
+        assert!(location(&r).contains("k=err"));
+        assert!(a.store.accounts_of("ann").is_empty());
+        // One that is kept (as the form would have made it; the fetch needs the network).
+        let feed = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:20991207T090000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let (base, _) = crate::testutil::fake_server_with(|_| vec![(200, feed.to_string())]);
+        let secret = format!("{base}/private/SECRET-TOKEN-1234.ics");
+        a.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Team".into(),
+                user: "calendar.example.com".into(),
+                password: secret.clone(),
+                kind: crate::state::KIND_ICS.into(),
+                ..Account::default()
+            })
+            .expect("put");
+        let html = page(&a, "ann");
+        assert!(html.contains("Team") && html.contains("lecture seule"), "{html}");
+        assert!(
+            !html.contains("SECRET-TOKEN"),
+            "the address of a calendar is never shown"
+        );
+        let r = handle(&a, &req("POST", "/accounts/test", "id=team", ann()));
+        assert!(body(&r).contains("Agenda lu"), "{}", body(&r));
+        assert!(!body(&r).contains("SECRET-TOKEN"));
     }
 
     #[test]

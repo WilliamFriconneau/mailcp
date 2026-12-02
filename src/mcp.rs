@@ -28,6 +28,9 @@ fn allowed(t: &Tool, c: &Connection) -> bool {
         )
 }
 
+/// What can be asked of a calendar subscription.
+const ICS_TOOLS: [&str; 3] = ["calendars", "list_events", "free_slots"];
+
 /// Tools that delete or discard something (or change many items at once): clients may ask for confirmation.
 /// The hint is per tool, not per call: `move_mail` can move to the trash and `tag_mail` can remove a label, so both are
 /// flagged.
@@ -133,7 +136,7 @@ fn dispatch(app: &App, conn: &Connection, msg: &Value) -> Option<Value> {
 }
 
 fn list(app: &App, conn: &Connection) -> Vec<Value> {
-    let several = accounts_for(app, conn).len() > 1;
+    let several = accounts_for(app, conn).iter().filter(|a| !a.is_ics()).count() > 1;
     let mut out = vec![json!({
         "name": "list_accounts",
         "description": "List the mailboxes this connection reaches (id, label, address). Pass the id as `account` to the other tools when there are several.",
@@ -165,8 +168,15 @@ fn pick(app: &App, conn: &Connection, wanted: Option<&str>) -> Res<Account> {
                 .find(|a| a.id == w || a.label.to_lowercase() == w || a.user.to_lowercase() == w)
                 .ok_or_else(|| format!("unknown mailbox `{w}`: see list_accounts"))
         }
-        (None, 1) => Ok(mine.into_iter().next().unwrap_or_default()),
-        (None, _) => Err("several mailboxes: pass `account` (see list_accounts)".into()),
+        // Calendar subscriptions are not mailboxes: they never make a choice necessary.
+        (None, _) => {
+            let boxes: Vec<&Account> = mine.iter().filter(|a| !a.is_ics()).collect();
+            match (boxes.len(), mine.len()) {
+                (1, _) => Ok(boxes[0].clone()),
+                (0, 1) => Ok(mine[0].clone()),
+                _ => Err("several mailboxes: pass `account` (see list_accounts)".into()),
+            }
+        }
     }
 }
 
@@ -193,7 +203,13 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
     if name == "list_accounts" {
         let v: Vec<Value> = accounts_for(app, conn)
             .iter()
-            .map(|a| json!({"id": a.id, "label": a.label, "address": a.user}))
+            .map(|a| {
+                if a.is_ics() {
+                    json!({"id": a.id, "label": a.label, "type": "calendar subscription (read only)"})
+                } else {
+                    json!({"id": a.id, "label": a.label, "address": a.user})
+                }
+            })
             .collect();
         let r = text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
         return journal(app, conn, name, "", r, "");
@@ -214,8 +230,31 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
         Ok(x) => x,
         Err(e) => return journal(app, conn, name, "", text_result(e, true), "no-mailbox"),
     };
+    // A calendar subscription only has what reads calendars: everything else says why it does not apply.
+    if account.is_ics() && !ICS_TOOLS.contains(&name) {
+        let r = text_result(
+            format!(
+                "`{}` is a calendar subscription (read only): only {} apply to it",
+                account.id,
+                ICS_TOOLS.join(", ")
+            ),
+            true,
+        );
+        return journal(app, conn, name, &account.id, r, "read-only-calendar");
+    }
     eprintln!("tool {name} by {} on {}", conn.person, account.id);
-    let mb = app.mailbox(&account);
+    let mut mb = app.mailbox(&account);
+    if !account.is_ics() && tool.area == "calendar" {
+        // The calendar reads of a mailbox also cover the subscriptions this connection reaches.
+        mb.ics = accounts_for(app, conn)
+            .into_iter()
+            .filter(|a| a.is_ics())
+            .map(|a| crate::ics::Source {
+                name: a.label.clone(),
+                url: a.ics_url().to_string(),
+            })
+            .collect();
+    }
     if let Some(e) = &mb.setup_error {
         return journal(app, conn, name, &account.id, text_result(e.clone(), true), "setup");
     }
@@ -321,6 +360,93 @@ mod tests {
             ("send_mail", false, "not-granted")
         );
         assert!(!format!("{j:?}").contains("bob@example.com"));
+    }
+
+    #[test]
+    fn a_calendar_subscription_is_read_through_the_calendar_tools_and_refuses_anything_else() {
+        let day = (chrono::Utc::now() + chrono::Duration::days(2)).format("%Y%m%d");
+        let feed = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nDTSTART:{day}T090000Z\r\nDTEND:{day}T100000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let (base, _) = crate::testutil::fake_server_with(|_| vec![(200, feed.clone())]);
+        let app = crate::app::App::new(
+            crate::config::Config::load(None).expect("config"),
+            crate::state::Store::open(None).expect("store"),
+        );
+        app.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Team".into(),
+                user: "calendar.example.com".into(),
+                password: format!("{base}/team.ics"),
+                kind: crate::state::KIND_ICS.into(),
+                ..Account::default()
+            })
+            .expect("put");
+        let c = Connection {
+            person: "ann".into(),
+            rights: Rights::all(),
+            ..conn(&[], false)
+        };
+        let text = |r: &Value| r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        // It is the only box: no `account` needed, and its events come out.
+        let r = call(&app, &c, &json!({"name": "list_events", "arguments": {"days": 60}}));
+        assert_eq!(r["isError"], json!(false), "{}", text(&r));
+        assert!(
+            text(&r).contains("Standup") && text(&r).contains("\"calendar\": \"Team\""),
+            "{}",
+            text(&r)
+        );
+        let r = call(&app, &c, &json!({"name": "calendars"}));
+        assert!(
+            text(&r).contains("Team") && text(&r).contains("read_only"),
+            "{}",
+            text(&r)
+        );
+        // Writing, sending, mail and contacts are refused, in words.
+        for tool in [
+            "create_event",
+            "delete_event",
+            "send_mail",
+            "create_draft",
+            "list_mails",
+            "create_contact",
+        ] {
+            let r = call(&app, &c, &json!({"name": tool, "arguments": {"account": "team"}}));
+            assert_eq!(r["isError"], json!(true), "{tool}");
+            assert!(
+                text(&r).contains("calendar subscription (read only)"),
+                "{tool}: {}",
+                text(&r)
+            );
+        }
+        let accounts = call(&app, &c, &json!({"name": "list_accounts"}));
+        assert!(text(&accounts).contains("calendar subscription") && !text(&accounts).contains("team.ics"));
+        // A mailbox next to it stays the default one: the subscription does not make `account` necessary.
+        app.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.com".into(),
+                password: "pw".into(),
+                ..Account::default()
+            })
+            .expect("put");
+        assert_eq!(pick(&app, &c, None).expect("default").id, "home");
+        assert_eq!(pick(&app, &c, Some("team")).expect("named").id, "team");
+        let listed = list(&app, &c);
+        assert_eq!(
+            listed[1]["inputSchema"]["properties"]["account"]["description"]
+                .as_str()
+                .map(|d| d.contains("optional")),
+            Some(true)
+        );
+        assert!(
+            app.store
+                .journal_of("c", "x")
+                .iter()
+                .all(|e| !format!("{e:?}").contains("team.ics"))
+        );
     }
 
     #[test]

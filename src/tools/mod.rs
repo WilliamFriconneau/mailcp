@@ -50,6 +50,10 @@ pub struct Mailbox {
     pub tz: Tz,
     pub backups: PathBuf,
     pub max_attachment: usize,
+    /// Calendar subscriptions (published calendars) the calendar reads add to this mailbox's own calendars.
+    pub ics: Vec<crate::ics::Source>,
+    /// A calendar subscription itself: no mail, no CalDAV, only its own events.
+    pub ics_only: bool,
 }
 
 impl Mailbox {
@@ -78,6 +82,8 @@ impl Mailbox {
             tz: chrono_tz::Europe::Paris,
             backups: PathBuf::new(),
             max_attachment: 0,
+            ics: vec![],
+            ics_only: false,
         }
     }
 
@@ -114,7 +120,17 @@ impl Mailbox {
             tz: a.timezone.parse().unwrap_or(cfg.timezone),
             backups: cfg.backups_dir().join(&a.person).join(&a.id),
             max_attachment: cfg.max_attachment,
+            ics: vec![],
+            ics_only: a.is_ics(),
         };
+        if a.is_ics() {
+            mb.ics = vec![crate::ics::Source {
+                name: a.label.clone(),
+                url: a.ics_url().to_string(),
+            }];
+            // Nothing else is set up: it has no servers, and every tool but the calendar reads is refused before it runs.
+            return mb;
+        }
         if a.oauth.is_some() {
             mb.sign_in(a, cfg, store);
         }

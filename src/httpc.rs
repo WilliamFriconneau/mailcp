@@ -73,6 +73,32 @@ pub fn request(method: &str, url: &str, headers: &[(String, String)], body: &[u8
     request_inner(method, url, headers, body, timeout, false)
 }
 
+fn request_inner(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    timeout: Duration,
+    allow_loopback: bool,
+) -> Res<Answer> {
+    request_limited(method, url, headers, body, timeout, allow_loopback, MAX_ANSWER, None)
+}
+
+/// HTTPS only, for a page of someone else's (a published calendar): the answer is cut off beyond `max_body` bytes
+/// (an error), and the whole exchange must end within twice the timeout.
+pub fn request_capped(url: &str, headers: &[(String, String)], timeout: Duration, max_body: usize) -> Res<Answer> {
+    request_limited(
+        "GET",
+        url,
+        headers,
+        b"",
+        timeout,
+        cfg!(test),
+        max_body,
+        Some(std::time::Instant::now() + timeout * 2),
+    )
+}
+
 /// The entry of the OAuth and Graph clients. HTTPS only too: the loopback exception exists in test builds only (a fake
 /// token server), and is not compiled into the program at all.
 pub fn request_oauth(
@@ -85,13 +111,16 @@ pub fn request_oauth(
     request_inner(method, url, headers, body, timeout, cfg!(test))
 }
 
-fn request_inner(
+#[allow(clippy::too_many_arguments)]
+fn request_limited(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: &[u8],
     timeout: Duration,
     allow_loopback: bool,
+    max_body: usize,
+    deadline: Option<std::time::Instant>,
 ) -> Res<Answer> {
     let plain = url.starts_with("http://");
     if plain && !allow_loopback {
@@ -163,15 +192,21 @@ fn request_inner(
     if no_body {
         body.clear();
     } else if get("transfer-encoding").is_some_and(|t| t.to_ascii_lowercase().contains("chunked")) {
-        body = read_chunked(&mut s, body)?;
+        body = read_chunked(&mut s, body, max_body, deadline)?;
     } else {
         let want = get("content-length").and_then(|v| v.parse::<usize>().ok());
+        if want.is_some_and(|w| w > max_body) {
+            return Err("the answer is too large".into());
+        }
         loop {
+            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                return Err("the server is too slow".into());
+            }
             if want.is_some_and(|w| body.len() >= w) {
                 body.truncate(want.unwrap_or(0));
                 break;
             }
-            if body.len() > MAX_ANSWER {
+            if body.len() > max_body {
                 return Err("the answer is too large".into());
             }
             match s.read(&mut chunk) {
@@ -186,10 +221,18 @@ fn request_inner(
     Ok(Answer { status, headers, body })
 }
 
-fn read_chunked(s: &mut impl Read, mut buf: Vec<u8>) -> Res<Vec<u8>> {
+fn read_chunked(
+    s: &mut impl Read,
+    mut buf: Vec<u8>,
+    max_body: usize,
+    deadline: Option<std::time::Instant>,
+) -> Res<Vec<u8>> {
     let mut out = Vec::new();
     let mut tmp = [0u8; 16384];
     let mut more = |buf: &mut Vec<u8>| -> Res<()> {
+        if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Err("the server is too slow".into());
+        }
         match s.read(&mut tmp) {
             Ok(0) => Err("the answer was cut short".into()),
             Ok(n) => {
@@ -218,7 +261,7 @@ fn read_chunked(s: &mut impl Read, mut buf: Vec<u8>) -> Res<Vec<u8>> {
         }
         out.extend_from_slice(&buf[..size]);
         buf.drain(..size + 2);
-        if out.len() > MAX_ANSWER {
+        if out.len() > max_body {
             return Err("the answer is too large".into());
         }
     }
@@ -281,7 +324,7 @@ mod tests {
     #[test]
     fn reads_chunked_bodies() {
         let mut rest: &[u8] = b"lo\r\n6\r\n world\r\n0\r\n\r\n";
-        let out = read_chunked(&mut rest, b"5\r\nhel".to_vec()).expect("chunks");
+        let out = read_chunked(&mut rest, b"5\r\nhel".to_vec(), MAX_ANSWER, None).expect("chunks");
         assert_eq!(out, b"hello world");
     }
 }

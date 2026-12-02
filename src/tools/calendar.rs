@@ -167,9 +167,20 @@ pub fn ical_date(params: &str, value: &str, tz: Tz) -> Option<(DateTime<Tz>, boo
     let zone = params
         .split(';')
         .find_map(|p| p.strip_prefix("TZID="))
-        .and_then(|z| z.trim_matches('"').parse::<Tz>().ok())
+        .and_then(|z| zone_of(z.trim_matches('"')))
         .unwrap_or(tz);
     Some((zone.from_local_datetime(&n).earliest()?.with_timezone(&tz), false))
+}
+
+/// A zone by its IANA name, or by the Windows name some calendar programs write in TZID.
+pub fn zone_of(name: &str) -> Option<Tz> {
+    let name = name.trim();
+    name.parse::<Tz>().ok().or_else(|| {
+        crate::winzones::WINDOWS_ZONES
+            .iter()
+            .find(|(w, _)| w.eq_ignore_ascii_case(name))
+            .and_then(|(_, iana)| iana.parse::<Tz>().ok())
+    })
 }
 
 fn weekday(d: &DateTime<Tz>) -> &'static str {
@@ -218,7 +229,7 @@ fn stamp(params: &str, v: &str, tz: Tz) -> String {
 }
 
 /// The VEVENT blocks of an iCalendar text.
-fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
+pub(crate) fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
     let (open, close) = (format!("BEGIN:{kind}"), format!("END:{kind}"));
     let mut out = Vec::new();
     let mut rest = ics;
@@ -232,7 +243,7 @@ fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
 }
 
 /// A block without its alarms: their lines must not be read as the event's own.
-fn without_alarms(block: &str) -> String {
+pub(crate) fn without_alarms(block: &str) -> String {
     let mut out = Vec::new();
     let mut depth = 0;
     for l in block.split('\n') {
@@ -292,6 +303,24 @@ fn parse_events(ics: &str, calendar: &str, tz: Tz) -> Vec<Event> {
 pub type Fetched = (Vec<Event>, Vec<Value>);
 
 pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Fetched> {
+    let (mut events, mut skipped) = fetch_own_events(mb, from, to, only)?;
+    // The calendar subscriptions: read only, and one that cannot be read does not hide the others.
+    for src in &mb.ics {
+        if only.is_some_and(|o| !src.name.trim().eq_ignore_ascii_case(o.trim())) {
+            continue;
+        }
+        match crate::ics::events(src, from, to, mb.tz) {
+            Ok(e) => events.extend(e),
+            Err(reason) => skipped.push(json!({"id": src.name, "reason": reason})),
+        }
+    }
+    Ok((events, skipped))
+}
+
+fn fetch_own_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Fetched> {
+    if mb.ics_only {
+        return Ok((Vec::new(), Vec::new()));
+    }
     if let Some(g) = &mb.graph {
         let mut out = Vec::new();
         let mut skipped = Vec::new();
@@ -335,21 +364,26 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
 }
 
 fn calendars(mb: &Mailbox, _a: &Args) -> Res<Value> {
-    if let Some(g) = &mb.graph {
-        return Ok(Value::Array(
-            g.calendars()?
-                .into_iter()
-                .map(|(id, name, _)| json!({"name": name, "ref": id}))
-                .collect(),
-        ));
-    }
-    Ok(Value::Array(
+    let mut out: Vec<Value> = if mb.ics_only {
+        Vec::new()
+    } else if let Some(g) = &mb.graph {
+        g.calendars()?
+            .into_iter()
+            .map(|(id, name, _)| json!({"name": name, "ref": id}))
+            .collect()
+    } else {
         mb.dav
             .calendars()?
             .into_iter()
             .map(|(href, name)| json!({"name": name, "ref": href}))
-            .collect(),
-    ))
+            .collect()
+    };
+    out.extend(
+        mb.ics
+            .iter()
+            .map(|s| json!({"name": s.name, "ref": "subscription", "read_only": true})),
+    );
+    Ok(Value::Array(out))
 }
 
 fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {

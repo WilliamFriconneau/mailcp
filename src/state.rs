@@ -48,6 +48,24 @@ pub struct Account {
     /// Signed in with Google or Microsoft instead of a password (then `password` is empty).
     #[serde(default)]
     pub oauth: Option<OAuthLink>,
+    /// `ics` for a calendar published at an address (read only, no mail, no login); empty for a mailbox. The address of
+    /// the calendar is kept in `password`, so that it is sealed in the file like one: it often carries a secret.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// The `kind` of a calendar subscription.
+pub const KIND_ICS: &str = "ics";
+
+impl Account {
+    pub fn is_ics(&self) -> bool {
+        self.kind == KIND_ICS
+    }
+
+    /// The address of a calendar subscription (empty for a mailbox).
+    pub fn ics_url(&self) -> &str {
+        if self.is_ics() { &self.password } else { "" }
+    }
 }
 
 /// The sign-in of a mailbox at Google or Microsoft. The refresh token is kept in the state file like a password
