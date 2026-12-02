@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "mailcp"
-version = "20261202.4.0"
+version = "20261202.5.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

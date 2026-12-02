@@ -155,6 +155,14 @@ pub fn tls_config() -> Arc<rustls::ClientConfig> {
         .clone()
 }
 
+/// Header block followed by the start of the body, as one message the parser can read.
+fn join_preview(head: &mut Vec<u8>, body: &[u8]) {
+    if !head.ends_with(b"\r\n\r\n") && !head.ends_with(b"\n\n") {
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(body);
+}
+
 impl Imap {
     /// Connects and logs in. A server that does not answer is tried up to three times, with growing waits; a refused
     /// login is not tried again.
@@ -418,9 +426,19 @@ impl Imap {
         Ok(out)
     }
 
-    /// The headers and the start of the body (4 KiB), enough for a one-line preview. Nothing is marked as read.
+    /// The whole header and the start of the body (4 KiB), enough for a one-line preview. Nothing is marked as
+    /// read. Header and body are fetched apart: the first bytes of a raw message can be all transport headers
+    /// (Received, DKIM, ARC run past 4 KiB at large providers), which would leave no sender, subject or date.
     pub fn fetch_previews(&mut self, uids: &[u32]) -> Res<Vec<Head>> {
-        self.fetch(uids, "UID FLAGS BODY.PEEK[]<0.4096>")
+        let mut heads = self.fetch(uids, "UID FLAGS BODY.PEEK[HEADER]")?;
+        // Without the body the list still has its senders, subjects and dates, only no preview.
+        let bodies = self.fetch(uids, "UID BODY.PEEK[TEXT]<0.4096>").unwrap_or_default();
+        for h in &mut heads {
+            if let Some(b) = bodies.iter().find(|b| b.uid == h.uid) {
+                join_preview(&mut h.raw, &b.raw);
+            }
+        }
+        Ok(heads)
     }
 
     /// Chosen header lines of several messages, with their flags.
@@ -895,6 +913,26 @@ fn move_by_copy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview_keeps_headers_past_four_kib() {
+        let mut head = Vec::new();
+        for i in 0..80 {
+            head.extend_from_slice(format!("Received: from relay{i}.example.net by mx.example.org\r\n").as_bytes());
+        }
+        head.extend_from_slice(b"From: Alice <alice@example.org>\r\nSubject: =?UTF-8?Q?S=C3=A9curit=C3=A9?=\r\n");
+        head.extend_from_slice(b"Date: Wed, 2 Dec 2026 15:42:51 +0000\r\nContent-Type: text/plain\r\n\r\n");
+        assert!(head.len() > 4096);
+        join_preview(&mut head, b"Hello there");
+        let m = mail_parser::MessageParser::new().parse(&head).expect("parsed");
+        assert_eq!(m.subject(), Some("Sécurité"));
+        assert_eq!(
+            m.from().and_then(|l| l.first()).and_then(|a| a.address()),
+            Some("alice@example.org")
+        );
+        assert!(m.date().is_some());
+        assert_eq!(m.body_text(0).as_deref().map(str::trim), Some("Hello there"));
+    }
+
     use super::*;
 
     #[test]
