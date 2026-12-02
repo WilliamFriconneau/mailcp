@@ -454,6 +454,16 @@ impl Session {
         self.lock().reconnect
     }
 
+    /// Forgets the cached access token of a resource: the server refused it.
+    pub fn invalidate(&self, r: Resource) {
+        let key = if self.provider == Provider::Google {
+            Resource::Mail
+        } else {
+            r
+        };
+        self.lock().tokens.remove(&key);
+    }
+
     /// A valid access token for the resource: the cached one, or a new one. A refresh token the provider refuses
     /// marks the mailbox as to reconnect.
     pub fn token(&self, r: Resource) -> Res<String> {
@@ -594,8 +604,6 @@ impl Flows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
 
     fn link(rt: &str) -> OAuthLink {
         OAuthLink {
@@ -605,48 +613,10 @@ mod tests {
         }
     }
 
-    /// A token server on this machine that answers each request with the next canned (status, body), and keeps
-    /// the bodies it received.
-    fn fake_server(answers: Vec<(u16, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
-        let l = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = l.local_addr().expect("addr").port();
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = seen.clone();
-        std::thread::spawn(move || {
-            for (status, body) in answers {
-                let Ok((mut s, _)) = l.accept() else { return };
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = s.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&raw).into_owned();
-                    if let Some((head, rest)) = text.split_once("\r\n\r\n") {
-                        let want = head
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if rest.len() >= want {
-                            log.lock().expect("log").push(rest.to_string());
-                            break;
-                        }
-                    }
-                }
-                let reply = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = s.write_all(reply.as_bytes());
-            }
-        });
-        (format!("http://127.0.0.1:{port}/token"), seen)
+    /// A token server on this machine (see `testutil`): the address of its `/token` and the requests it got.
+    fn fake_server(answers: Vec<(u16, String)>) -> (String, crate::testutil::Seen) {
+        let (base, seen) = crate::testutil::fake_server(answers);
+        (format!("{base}/token"), seen)
     }
 
     fn session(token_url: &str, provider: Provider, store: Option<Arc<Store>>, rt: &str) -> Arc<Session> {

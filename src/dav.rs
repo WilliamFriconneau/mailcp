@@ -138,6 +138,7 @@ impl Dav {
         }
         hs.extend(extra.iter().map(|(k, v)| ((*k).to_string(), v.clone())));
         let mut last = Err("no attempt".to_string());
+        let mut renewed = false;
         for attempt in 0..5u64 {
             let a = httpc::request(
                 method,
@@ -152,6 +153,16 @@ impl Dav {
                 location: a.header("location").map(str::to_string),
                 body: String::from_utf8_lossy(&a.body).into_owned(),
             };
+            // A refused token that came from the cache (revoked early, say) is dropped and asked for again, once.
+            if resp.status == 401
+                && !renewed
+                && let Auth::Bearer(s) = &self.auth
+            {
+                s.invalidate(Resource::Dav);
+                hs[0].1 = self.authorization()?;
+                renewed = true;
+                continue;
+            }
             // A busy server is waited for, then asked again.
             if (resp.status == 429 || resp.status == 503) && attempt < 4 {
                 std::thread::sleep(Duration::from_secs(2 * (attempt + 1)));

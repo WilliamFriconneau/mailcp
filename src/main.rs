@@ -12,6 +12,8 @@ mod mcp;
 mod oauth;
 mod seal;
 mod state;
+#[cfg(test)]
+mod testutil;
 mod tools;
 mod util;
 mod web;

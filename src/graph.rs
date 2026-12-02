@@ -14,6 +14,9 @@ use std::sync::Arc;
 
 pub const BASE: &str = "https://graph.microsoft.com/v1.0";
 
+/// Pages followed for one list (100 items each).
+const MAX_PAGES: usize = 50;
+
 /// Events come back in UTC whatever the calendar's own zone is.
 const PREFER_UTC: &str = "outlook.timezone=\"UTC\"";
 
@@ -83,19 +86,24 @@ impl Graph {
 
     fn send(&self, method: &str, path: &str, body: Option<&Value>, prefer: Option<&str>) -> Res<Value> {
         let url = self.url(path)?;
-        let mut hs = vec![
-            (
-                "Authorization".to_string(),
-                format!("Bearer {}", self.session.token(Resource::Graph)?),
-            ),
-            ("Accept".to_string(), "application/json".to_string()),
-            ("Content-Type".to_string(), "application/json".to_string()),
-        ];
-        if let Some(p) = prefer {
-            hs.push(("Prefer".to_string(), p.to_string()));
-        }
+        let headers = || -> Res<Vec<(String, String)>> {
+            let mut hs = vec![
+                (
+                    "Authorization".to_string(),
+                    format!("Bearer {}", self.session.token(Resource::Graph)?),
+                ),
+                ("Accept".to_string(), "application/json".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ];
+            if let Some(p) = prefer {
+                hs.push(("Prefer".to_string(), p.to_string()));
+            }
+            Ok(hs)
+        };
+        let mut hs = headers()?;
         let payload = body.map(Value::to_string).unwrap_or_default();
         let mut last = Err("no attempt".to_string());
+        let mut renewed = false;
         for attempt in 0..4u64 {
             let a = httpc::request_oauth(
                 method,
@@ -104,6 +112,13 @@ impl Graph {
                 payload.as_bytes(),
                 std::time::Duration::from_secs(60),
             )?;
+            // A token that was cached and is refused (revoked early, say) is dropped and a new one asked for, once.
+            if a.status == 401 && !renewed {
+                self.session.invalidate(Resource::Graph);
+                hs = headers()?;
+                renewed = true;
+                continue;
+            }
             if (a.status == 429 || a.status == 503) && attempt < 3 {
                 let wait = a
                     .header("retry-after")
@@ -118,21 +133,24 @@ impl Graph {
         last
     }
 
-    /// Every item of a collection, following the pages.
+    /// Every item of a collection, following the pages. A list that does not end within `MAX_PAGES` is an error: a
+    /// result silently cut short would pass for the whole.
     fn all(&self, path: &str, prefer: Option<&str>) -> Res<Vec<Value>> {
         let mut out = Vec::new();
         let mut next = path.to_string();
-        for _ in 0..50 {
+        for _ in 0..MAX_PAGES {
             let v = self.send("GET", &next, None, prefer)?;
             if let Some(a) = v["value"].as_array() {
                 out.extend(a.iter().cloned());
             }
             match v["@odata.nextLink"].as_str() {
                 Some(n) => next = n.to_string(),
-                None => break,
+                None => return Ok(out),
             }
         }
-        Ok(out)
+        Err(format!(
+            "too many results (more than {MAX_PAGES} pages): refused rather than cut short; narrow the request"
+        ))
     }
 
     // ---- calendars ----
@@ -1010,6 +1028,107 @@ mod tests {
         assert!(g.url("https://graph.microsoft.com/v1.0/me/events?$skip=10").is_ok());
         assert!(g.url("https://evil.example.org/v1.0/me").is_err());
         assert!(g.url("me/events").is_err());
+    }
+
+    fn graph_on(base: &str, token_url: &str) -> Graph {
+        let s = crate::auth::Session::new(
+            crate::auth::Provider::Microsoft,
+            crate::auth::Endpoints {
+                auth_url: String::new(),
+                token_url: token_url.into(),
+                userinfo_url: String::new(),
+            },
+            crate::auth::Client {
+                id: "x".into(),
+                secret: String::new(),
+            },
+            ("ann", "w"),
+            &crate::state::OAuthLink {
+                provider: "microsoft".into(),
+                refresh_token: "r".into(),
+                needs_reconnect: false,
+            },
+            None,
+        );
+        Graph::with_base(s, &format!("{base}/v1.0"))
+    }
+
+    #[test]
+    fn a_list_that_never_ends_is_an_error_and_not_a_silent_cut() {
+        let (tokens, _) =
+            crate::testutil::fake_server(vec![(200, r#"{"access_token":"at-1","expires_in":3600}"#.into())]);
+        // Fifty full pages, each pointing to a next one; then a last short one.
+        let (base, seen) = crate::testutil::fake_server_with(|port| {
+            (0..MAX_PAGES)
+                .map(|i| {
+                    (
+                        200,
+                        format!(
+                            r#"{{"value":[{{"id":"{i}"}}],"@odata.nextLink":"http://127.0.0.1:{port}/v1.0/me/calendars?page={}"}}"#,
+                            i + 1
+                        ),
+                    )
+                })
+                .collect()
+        });
+        let g = graph_on(&base, &format!("{tokens}/token"));
+        let e = g.calendars().expect_err("too long");
+        assert!(e.contains("too many results") && e.contains("cut short"), "{e}");
+        assert_eq!(seen.lock().expect("seen").len(), MAX_PAGES);
+        // A list that ends is returned whole, pages joined.
+        let (tokens, _) =
+            crate::testutil::fake_server(vec![(200, r#"{"access_token":"at-1","expires_in":3600}"#.into())]);
+        let (base, _) = crate::testutil::fake_server_with(|port| {
+            vec![
+                (
+                    200,
+                    format!(
+                        r#"{{"value":[{{"id":"a","name":"One"}}],"@odata.nextLink":"http://127.0.0.1:{port}/v1.0/me/calendars?page=2"}}"#
+                    ),
+                ),
+                (
+                    200,
+                    r#"{"value":[{"id":"b","name":"Two","isDefaultCalendar":true}]}"#.into(),
+                ),
+            ]
+        });
+        let cals = graph_on(&base, &format!("{tokens}/token"))
+            .calendars()
+            .expect("two pages");
+        assert_eq!(cals.len(), 2);
+        assert!(cals[1].2);
+    }
+
+    #[test]
+    fn a_refused_cached_token_is_dropped_and_asked_for_once() {
+        let (tokens, token_seen) = crate::testutil::fake_server(vec![
+            (200, r#"{"access_token":"at-old","expires_in":3600}"#.into()),
+            (200, r#"{"access_token":"at-new","expires_in":3600}"#.into()),
+        ]);
+        let (base, seen) = crate::testutil::fake_server(vec![
+            (
+                401,
+                r#"{"error":{"code":"InvalidAuthenticationToken","message":"expired"}}"#.into(),
+            ),
+            (200, r#"{"value":[{"id":"a","name":"One"}]}"#.into()),
+        ]);
+        let g = graph_on(&base, &format!("{tokens}/token"));
+        assert_eq!(g.calendars().expect("retried").len(), 1);
+        let seen = seen.lock().expect("seen");
+        assert!(seen[0].contains("Bearer at-old") && seen[1].contains("Bearer at-new"));
+        assert_eq!(token_seen.lock().expect("t").len(), 2);
+        drop(seen);
+        // A second 401 is an error: no loop.
+        let (tokens, _) = crate::testutil::fake_server(vec![
+            (200, r#"{"access_token":"a1","expires_in":3600}"#.into()),
+            (200, r#"{"access_token":"a2","expires_in":3600}"#.into()),
+        ]);
+        let (base, seen) = crate::testutil::fake_server(vec![(401, "{}".into()), (401, "{}".into())]);
+        let e = graph_on(&base, &format!("{tokens}/token"))
+            .calendars()
+            .expect_err("refused twice");
+        assert!(e.contains("reconnect"), "{e}");
+        assert_eq!(seen.lock().expect("seen").len(), 2);
     }
 
     /// Small helper for the tests: a local date-time in a zone.
