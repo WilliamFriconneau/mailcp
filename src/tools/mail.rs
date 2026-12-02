@@ -153,7 +153,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "send_draft",
             Send,
-            "Send a draft that is already in Drafts, then remove it from Drafts.",
+            "Send a draft that is already in Drafts, then remove it from Drafts. Fails, naming it and sending nothing, if a recipient is not a valid address. If the mail is sent but the draft cannot be removed, the answer is a success with a warning: do not send it again.",
             [req("uid", "string", "The uid of the draft in Drafts")],
             send_draft
         ),
@@ -188,7 +188,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "move_mail",
             Write,
-            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role.",
+            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "Destination folder"),
@@ -199,7 +199,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "archive_mail",
             Write,
-            "Move a mail to Archive (created if missing).",
+            "Move a mail to Archive (created if missing). Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 opt("folder", "string", "Current folder, INBOX by default")
@@ -209,7 +209,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "trash_mail",
             Write,
-            "Move a mail to the trash. It is not erased: it can be found there.",
+            "Move a mail to the trash. It is not erased: it can be found there. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 opt("folder", "string", "Current folder, INBOX by default")
@@ -238,7 +238,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "tag_mail",
             Write,
-            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore).",
+            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore). On Gmail, removing a label is refused, with nothing changed, on a server without UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("label", "string", "The label"),
@@ -1290,5 +1290,16 @@ mod tests {
         assert!(e.contains("invalid recipient") && e.contains("bad"), "{e}");
         let good = b"From: a@x.org\r\nTo: ok@x.org\r\nCc: fine@x.org\r\nSubject: s\r\n\r\nhi\r\n";
         assert_eq!(draft_recipients(&parse(good).expect("parsed")).expect("ok").len(), 2);
+    }
+
+    #[test]
+    fn tool_descriptions_state_the_refusals_and_warnings() {
+        let all = crate::tools::all();
+        let d = |n: &str| all.iter().find(|t| t.name == n).expect(n).description;
+        assert!(d("send_draft").contains("not a valid address") && d("send_draft").contains("warning"));
+        for n in ["move_mail", "archive_mail", "trash_mail"] {
+            assert!(d(n).contains("neither MOVE nor UIDPLUS"), "{n}");
+        }
+        assert!(d("tag_mail").contains("UIDPLUS"));
     }
 }
