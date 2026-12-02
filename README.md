@@ -78,7 +78,7 @@ of the machine running it and list the logins in `tailnet_users`.
 | `send_mail` | mail (sends) | Send a mail from this mailbox |
 | `reply_mail` | mail (sends) | Reply to a mail (same thread, the original quoted) |
 | `forward_mail` | mail (sends) | Forward a mail with its attachments to one or more addresses |
-| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts |
+| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts; fails, naming it, if a recipient is not a valid address |
 | `list_folders` | mail (reads) | List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive) |
 | `create_folder` | mail (changes) | Create a mail folder (a sub-folder is written Parent/Child) |
 | `rename_folder` | mail (changes) | Rename a mail folder |

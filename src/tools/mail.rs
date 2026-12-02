@@ -916,6 +916,28 @@ fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     )))
 }
 
+/// The envelope recipients of a draft (To, Cc, Bcc). One that is not an address fails the send, naming it: dropping it
+/// quietly would send the mail to fewer people than the draft says.
+fn draft_recipients(m: &mail_parser::Message<'_>) -> Res<Vec<Address>> {
+    let to = addresses(m.to())
+        .into_iter()
+        .chain(addresses(m.cc()))
+        .chain(addresses(m.bcc()))
+        .map(|x| {
+            Address::from_str(&x).map_err(|e| {
+                format!(
+                    "the draft has an invalid recipient `{}` ({e}): nothing was sent",
+                    x.escape_debug()
+                )
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+    if to.is_empty() {
+        return Err("the draft has no recipient".into());
+    }
+    Ok(to)
+}
+
 fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = mb.imap()?;
@@ -925,15 +947,7 @@ fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
         .fetch_message(uid)?
         .ok_or_else(|| format!("draft {uid} not found in {drafts}"))?;
     let m = parse(&h.raw)?;
-    let to: Vec<Address> = addresses(m.to())
-        .into_iter()
-        .chain(addresses(m.cc()))
-        .chain(addresses(m.bcc()))
-        .filter_map(|x| Address::from_str(&x).ok())
-        .collect();
-    if to.is_empty() {
-        return Err("the draft has no recipient".into());
-    }
+    let to = draft_recipients(&m)?;
     let from = Address::from_str(&mb.user).map_err(|e| e.to_string())?;
     let envelope = Envelope::new(Some(from), to).map_err(|e| format!("bad recipients: {e}"))?;
     // A new date and identity: the draft may be old; and no Bcc header goes out.
@@ -1266,5 +1280,15 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_draft_with_an_invalid_recipient_fails_naming_it() {
+        let raw = b"From: a@x.org\r\nTo: ok@x.org, bad address@@x.org\r\nCc: fine@x.org\r\nSubject: s\r\n\r\nhi\r\n";
+        let m = parse(raw).expect("parsed");
+        let e = draft_recipients(&m).expect_err("refused");
+        assert!(e.contains("invalid recipient") && e.contains("bad"), "{e}");
+        let good = b"From: a@x.org\r\nTo: ok@x.org\r\nCc: fine@x.org\r\nSubject: s\r\n\r\nhi\r\n";
+        assert_eq!(draft_recipients(&parse(good).expect("parsed")).expect("ok").len(), 2);
     }
 }
