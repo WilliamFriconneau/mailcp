@@ -5,9 +5,10 @@
 //!   (an address in the mailbox's contacts, only when the connection may read contacts), or are addressed directly
 //!   (the mailbox's address is in To, with at most 3 recipients, and the mail is not from a mailing list or an
 //!   automatic sender);
-//! - awaiting a reply: a mail received from a third party between 1 and 14 days ago, addressed directly, not marked
-//!   answered, with no later mail of the person in Sent in the same thread (reply headers, or the same subject);
-//!   one line per thread;
+//! - awaiting a reply: a mail received from a third party between 1 and 14 days ago (or `days` when given, at least
+//!   2), addressed directly, not from an automatic sender, not from one of the person's own addresses (the From of
+//!   their sent mails), not marked answered, with no later mail of the person in Sent in the same thread (reply
+//!   headers, or the same subject); one line per thread;
 //! - events: today's events of the calendars, only when the connection may read calendars.
 
 use super::mail::{body_of, first_sender, open, short_date};
@@ -29,7 +30,7 @@ pub fn tools() -> Vec<Tool> {
             opt(
                 "days",
                 "integer",
-                "How far back to look for unread mails, 7 by default (1 to 30)",
+                "How far back to look, 1 to 30: unread mails 7 days by default, threads awaiting a reply 14 days by default",
             ),
             opt("account", "string", "One mailbox; all of them by default"),
         ],
@@ -37,14 +38,38 @@ pub fn tools() -> Vec<Tool> {
     }]
 }
 
-const AUTOMATIC: [&str; 6] = [
+const AUTOMATIC: [&str; 9] = [
     "noreply",
     "no-reply",
+    "no_reply",
     "donotreply",
     "do-not-reply",
+    "do_not_reply",
     "mailer-daemon",
     "notifications",
+    "notification",
 ];
+
+/// A mail to a list or from a machine address: not a personal mail.
+fn is_bulk(m: &mail_parser::Message<'_>, from: &str) -> bool {
+    let local = from.split('@').next().unwrap_or("");
+    header(m, "List-Id").is_some()
+        || header(m, "Precedence")
+            .is_some_and(|p| ["bulk", "list", "junk"].iter().any(|k| p.to_lowercase().contains(k)))
+        || header(m, "Auto-Submitted").is_some_and(|p| !p.trim().eq_ignore_ascii_case("no"))
+        || AUTOMATIC.iter().any(|k| local.contains(k))
+}
+
+/// Sent through a mailing service (newsletters, receipts, account alerts): nobody expects an answer to it.
+fn is_automatic(m: &mail_parser::Message<'_>, from: &str) -> bool {
+    is_bulk(m, from) || header(m, "List-Unsubscribe").is_some() || header(m, "Feedback-ID").is_some()
+}
+
+/// How many days back threads awaiting a reply are looked for: `days` when given, at least 2 since a mail awaits a
+/// reply once it is a day old; 14 otherwise.
+fn awaiting_window(given: Option<i64>) -> i64 {
+    given.map_or(14, |d| d.max(2))
+}
 
 struct Seen {
     uid: u32,
@@ -53,6 +78,7 @@ struct Seen {
     from: String,
     direct: bool,
     bulk: bool,
+    automatic: bool,
     starred: bool,
     answered: bool,
     message_id: String,
@@ -98,11 +124,8 @@ fn read(c: &mut Imap, uids: &[u32], me: &str) -> Res<Vec<Seen>> {
             .to_lowercase();
         let to = super::mail::addresses(m.to());
         let direct = to.len() <= 3 && to.iter().any(|a| a.eq_ignore_ascii_case(me));
-        let bulk = header(&m, "List-Id").is_some()
-            || header(&m, "Precedence")
-                .is_some_and(|p| ["bulk", "list", "junk"].iter().any(|k| p.to_lowercase().contains(k)))
-            || header(&m, "Auto-Submitted").is_some_and(|p| !p.trim().eq_ignore_ascii_case("no"))
-            || AUTOMATIC.iter().any(|k| from.contains(k));
+        let bulk = is_bulk(&m, &from);
+        let automatic = is_automatic(&m, &from);
         let date = short_date(&m);
         let when = m
             .date()
@@ -121,6 +144,7 @@ fn read(c: &mut Imap, uids: &[u32], me: &str) -> Res<Vec<Seen>> {
             from,
             direct,
             bulk,
+            automatic,
             starred: flag("\\Flagged"),
             answered: flag("\\Answered"),
             message_id: m.message_id().unwrap_or("").to_string(),
@@ -140,10 +164,11 @@ fn cap(mut v: Vec<Value>, n: usize) -> Vec<Value> {
 }
 
 /// Threads whose last word is a third party's, with no answer in Sent.
-fn awaiting(c: &mut Imap, me: &str) -> Res<Vec<Value>> {
+fn awaiting(c: &mut Imap, me: &str, days: i64) -> Res<Vec<Value>> {
     let now = Utc::now();
     c.select("INBOX", false)?;
-    let since = (now - Duration::days(14)).format("%d-%b-%Y").to_string();
+    let start = now - Duration::days(days);
+    let since = start.format("%d-%b-%Y").to_string();
     let uids = c.uid_search(vec![imap::t(&format!("SINCE {since}"))])?;
     let uids: Vec<u32> = uids.into_iter().rev().take(150).collect();
     let mut candidates: Vec<Seen> = read(c, &uids, me)?
@@ -151,9 +176,10 @@ fn awaiting(c: &mut Imap, me: &str) -> Res<Vec<Value>> {
         .filter(|s| {
             !s.answered
                 && s.direct
-                && !s.bulk
+                && !s.automatic
                 && !s.from.is_empty()
                 && !s.from.eq_ignore_ascii_case(me)
+                && s.when >= start
                 && now - s.when > Duration::hours(24)
         })
         .collect();
@@ -170,8 +196,13 @@ fn awaiting(c: &mut Imap, me: &str) -> Res<Vec<Value>> {
         .take(200)
         .collect();
     let mut replies: Vec<(DateTime<Utc>, String, String)> = Vec::new();
-    for h in c.fetch_fields(&sent_uids, "SUBJECT DATE IN-REPLY-TO REFERENCES")? {
+    // The person's own addresses: what their sent mails carry in From (aliases, other services sending as them).
+    let mut mine: HashSet<String> = HashSet::from([me.to_string()]);
+    for h in c.fetch_fields(&sent_uids, "FROM SUBJECT DATE IN-REPLY-TO REFERENCES")? {
         if let Some(m) = MessageParser::new().parse_headers(&h.raw) {
+            for a in super::mail::addresses(m.from()) {
+                mine.insert(a.to_lowercase());
+            }
             let when = m
                 .date()
                 .and_then(|d| DateTime::from_timestamp(d.to_timestamp(), 0))
@@ -188,6 +219,7 @@ fn awaiting(c: &mut Imap, me: &str) -> Res<Vec<Value>> {
             replies.push((when, subject_key(m.subject().unwrap_or("")), refs));
         }
     }
+    candidates.retain(|s| !mine.contains(&s.from));
     candidates.retain(|s| {
         !replies.iter().any(|(when, key, refs)| {
             *when > s.when && (*key == s.subject_key || (!s.message_id.is_empty() && refs.contains(&s.message_id)))
@@ -235,13 +267,16 @@ fn important_unread(c: &mut Imap, me: &str, days: i64, known: Option<&HashSet<St
 }
 
 pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
-    let days = a.int("days").unwrap_or(7);
+    let given = a.int("days");
+    let days = given.unwrap_or(7);
     if !(1..=30).contains(&days) {
         return Err(format!("`days` must be between 1 and 30 (got {days})"));
     }
+    let awaiting_days = awaiting_window(given);
     let me = mb.user.to_lowercase();
     let mut notes: Vec<String> = Vec::new();
-    let mut out = json!({"mailbox": mb.id, "address": mb.user});
+    let mut out = json!({"mailbox": mb.id, "address": mb.user,
+        "windows": {"important_unread_days": days, "awaiting_reply_days": awaiting_days}});
     let known = if mb.with_contacts {
         match super::contacts::known_addresses(mb) {
             Ok(k) => Some(k),
@@ -257,7 +292,7 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
     };
     let mut c = open(mb, "INBOX", false)?;
     out["important_unread"] = json!(cap(important_unread(&mut c, &me, days, known.as_ref())?, 15));
-    match awaiting(&mut c, &me) {
+    match awaiting(&mut c, &me, awaiting_days) {
         Ok(v) => out["awaiting_reply"] = json!(cap(v, 15)),
         Err(e) => notes.push(e),
     }
@@ -282,6 +317,47 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn auto(raw: &str) -> bool {
+        let m = MessageParser::new().parse(raw.as_bytes()).expect("parsed");
+        let from = super::super::mail::addresses(m.from())
+            .first()
+            .cloned()
+            .unwrap_or_default()
+            .to_lowercase();
+        is_automatic(&m, &from)
+    }
+
+    #[test]
+    fn the_awaiting_window_follows_days() {
+        assert_eq!(awaiting_window(None), 14);
+        assert_eq!(awaiting_window(Some(1)), 2);
+        assert_eq!(awaiting_window(Some(5)), 5);
+    }
+
+    #[test]
+    fn a_machine_word_counts_only_before_the_at() {
+        assert!(auto("From: X <notifications@example.com>\r\n\r\nb"));
+        assert!(!auto("From: Bob <bob@notifications.example.com>\r\n\r\nb"));
+        assert!(!auto("From: Bob <bob@noreply-tools.org>\r\n\r\nb"));
+    }
+
+    #[test]
+    fn automatic_senders_are_told_apart() {
+        assert!(auto("From: App <no_reply@example.com>\r\nSubject: x\r\n\r\nb"));
+        assert!(auto(
+            "From: Shop <news@example.com>\r\nList-Unsubscribe: <mailto:u@example.com>\r\n\r\nb"
+        ));
+        assert!(auto(
+            "From: Shop <billing@example.com>\r\nFeedback-ID: 1:2:3:esp\r\n\r\nb"
+        ));
+        assert!(auto(
+            "From: Bot <bot@example.com>\r\nAuto-Submitted: auto-generated\r\n\r\nb"
+        ));
+        assert!(auto("From: Bot <bot@example.com>\r\nPrecedence: bulk\r\n\r\nb"));
+        assert!(!auto("From: Alice <alice@example.com>\r\nSubject: lunch?\r\n\r\nb"));
+        assert!(!auto("From: Alice <alice@example.com>\r\nAuto-Submitted: no\r\n\r\nb"));
+    }
 
     #[test]
     fn a_thread_is_known_by_its_subject_without_reply_prefixes() {
