@@ -16,10 +16,26 @@ add-on or as a single static binary.
 - **A page that starts from the address.** Type an address and press Continue: the server recognises Gmail, Google
   Workspace, Outlook.com and Microsoft 365 (then you sign in on the provider's site, mailCP never sees the password) or
   asks for a password and fills the servers in. The page is in French, or in English when the browser asks for it.
-- **Full access by default, restrictions on request.** A new connection or key may use every tool (read, write, send,
-  delete): the assistant itself allows or refuses each tool. A connection can still be restricted (areas, read-only,
-  which mailboxes) in its *Advanced settings*; connections made before this change keep the rights they have. Any
-  connection is revoked with one button and a confirmation. A tool the connection may not use does not exist for it.
+- **Three access levels, everything by default.** The page that asks you to approve a connection (and each connection
+  of the owner page, and the key form) offers *Everything* (read, drafts, send), *Drafts, no sending* (reads, sorts and
+  prepares drafts; no tool that sends exists for it) and *Read only*. Everything is the default, with every area (mail,
+  calendars and tasks, contacts) ticked; only the mailboxes must be chosen (or *All mailboxes, future ones included*,
+  which is not ticked by default). Read only greys the areas out, and the server applies the rules whatever the browser
+  sent. A connection can be renamed and its level, areas and mailboxes changed without signing in again, and revoked with
+  one button and a confirmation. A tool the connection may not use does not exist for it.
+- **An activity log per connection.** Each tool call (tool, mailbox, outcome, and the idempotency key of a send) and each
+  token exchange is kept, the last 200 per connection, with no mail content, no recipient and no secret. It is folded under
+  each connection on the page.
+- **A mail is sent once.** The tools that send take an optional `idempotency_key`: the same key again, or a draft already
+  sent, answers with the first answer and sends nothing.
+- **Calendar subscriptions.** Add a calendar published at an `https://` or `webcal://` address (an `.ics` feed) with a
+  name: it is read only, shown with the other calendars by `list_events` and `free_slots`, fetched with a time limit and a
+  5 MiB cap and kept for five minutes. Whole days, time zones, and daily or weekly repeats (COUNT, UNTIL, EXDATE, moved
+  occurrences) are read; another kind of repeat gives its first event only. The address is kept encrypted and never shown;
+  addresses of private networks are refused.
+- **A health check.** `GET /health` answers `{"ok":true,"version":...,"accounts":n,"oauth_errors_24h":n,
+  "last_ok_provider_call":timestamp|null}`: counts only, nothing about a person. The add-on declares it as its watchdog, and
+  the program exits with an error if a listener stops, so that it is started again.
 - Written in Rust, no runtime: about 3 MB static.
 
 It was built and tested against [mailbox.org](https://mailbox.org); any provider with IMAP, SMTP, CalDAV and CardDAV
@@ -69,6 +85,9 @@ mailcp --options options.json
 Every option can also be an environment variable (`MAILCP_TIMEZONE`, `MAILCP_PUBLIC_URL`, …). For a person to
 reach the page without Home Assistant, put Tailscale serve in front of port 8796, set `identity_trust` to the address
 of the machine running it and list the logins in `tailnet_users`.
+
+To trust a mail or calendar server whose certificate comes from an authority of your own, set `MAILCP_EXTRA_CA` to a PEM file
+with that authority's certificate: it is trusted in addition to the public roots, for IMAP, SMTP and CalDAV/CardDAV. Unset, nothing changes.
 
 ## Tools
 
@@ -131,6 +150,8 @@ for confirmation.
 
 ```sh
 cargo test
+python3 tests/e2e/consent.py   # the consent page in a real browser (Chromium, Python websockets)
+python3 tests/e2e/servers.py   # every tool against GreenMail and Radicale in containers (docker, openssl)
 cargo build --release
 ```
 

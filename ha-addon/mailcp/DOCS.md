@@ -62,8 +62,8 @@ What each provider gives:
 | Tasks | **not available**: Google's CalDAV does not support `VTODO` (same guide); the task tools answer with a clear error | Microsoft To Do through Graph (`/me/todo/lists`) |
 | Contacts | CardDAV `www.googleapis.com/carddav/v1/` | Graph `/me/contacts`, `/me/contactFolders` |
 
-The tools, their inputs and outputs are the same as for a password mailbox. Rights per connection and the advanced
-restrictions apply exactly the same. Tokens are never shown on the page, never written to the log and never
+The tools, their inputs and outputs are the same as for a password mailbox. Rights per connection (level, areas,
+mailboxes) apply exactly the same. Tokens are never shown on the page, never written to the log and never
 returned by an MCP tool.
 
 ### Step by step: Google Cloud
@@ -173,19 +173,43 @@ client as if it were its own. An entry that is not an IP address is ignored and 
 
 ## Rights
 
-**Full access by default.** A new assistant connection (Claude on the web, any client that signs in) and a new key may
-use every tool: read, write, send and delete (a deleted mail goes to the trash). It is the assistant that allows or
-refuses each tool on its side. Nothing is read-only and sending is not forbidden by default.
+**Three levels.** The page that asks you to approve a connection, each connection of the owner page and the key form
+have the same choice: *Everything (read, drafts, send)*, *Drafts, no sending* (reads, sorts and writes drafts; send, reply,
+forward, send a draft and invite do not exist for it) and *Read only* (never changes anything, never sends). **Everything
+is the default**, with every area ticked (mail, calendars and tasks, contacts). *Read only* greys out the other tool
+options, and the server enforces it even if the browser did not. It is the assistant that allows or refuses each tool on
+its side.
 
-**Restricting is optional**, and is only shown in *Advanced settings* (on the page that asks you to approve a
-connection, on each connection of the page, and on the key form): areas (mail, send, calendars and tasks, contacts),
-*Read only* (never changes anything, never sends), and which mailboxes. A mailbox added later is reached by the
-connections that cover *All mailboxes* (the default); a connection limited to named mailboxes does not reach it.
+**Mailboxes.** *All mailboxes, future ones included* is not ticked by default and each mailbox is unticked: tick at least
+one, or the page says so. A mailbox added later is reached by the connections that cover *All mailboxes*; a connection
+limited to named mailboxes does not reach it.
+
+**Rename and change afterwards.** On the owner page each connection shows its client, a short client id, when it was
+approved, its rights and its mailboxes. You can give it a name of your own (for example "mailCP pro") and change level,
+areas and mailboxes without signing in again; it applies at once.
+
+**Activity log.** Under each connection, folded: the last 200 tool calls (time, tool, mailbox, outcome, and the
+idempotency key of a send) and the token exchanges, failures included. No mail content, recipient, code or token is kept.
+
+**A mail is sent once.** Tools that send take an optional `idempotency_key`. The same key again, or a draft already sent,
+sends nothing and answers with the first answer. A send that failed frees its key.
+
+**Calendar subscriptions (ICS).** On the page, *Add a calendar published by address*: a name and an `https://` or
+`webcal://` address. It is read only: `list_events`, `free_slots` and `calendars` include it; every other tool refuses it.
+The feed is fetched with a 20 s limit and a 5 MiB cap and kept five minutes. The address (often a secret) is kept
+encrypted and never shown. Addresses of private networks are refused.
+
+**Health and watchdog.** `GET /health` (on the public address, the private one and the add-on page port) answers with
+counts only: `ok`, `version`, `accounts`, `oauth_errors_24h`, `last_ok_provider_call`. The add-on declares it as its
+`watchdog`; the program also exits with an error if a listener stops.
+
+**Pending approvals survive a restart.** A consent page left open while the server restarts still works (for ten minutes
+at most); an older one shows "the request has expired".
 
 **Existing connections do not change.** A connection or key made before this version keeps exactly the rights stored with
 it (for example mail, calendars and contacts without sending, which was the old default): opening the page, restarting or
-updating the add-on does not widen it. To give it full access, open its *Advanced settings* on the page, tick what you
-want and save; or revoke it and connect again, which now starts at full access. The rights apply at once, without a new
+updating the add-on does not widen it. To give it more, open its form on the page, choose the level and save; or revoke it
+and connect again, which now starts at Everything. The rights apply at once, without a new
 sign-in.
 
 The fixes to sending (a mail is not sent twice) and to `create_event` (no invitation is sent by creating an event; use
