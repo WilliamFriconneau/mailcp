@@ -919,10 +919,22 @@ fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
 /// The envelope recipients of a draft (To, Cc, Bcc). One that is not an address fails the send, naming it: dropping it
 /// quietly would send the mail to fewer people than the draft says.
 fn draft_recipients(m: &mail_parser::Message<'_>) -> Res<Vec<Address>> {
-    let to = addresses(m.to())
+    let mut all = Vec::new();
+    for (field, list) in [("To", m.to()), ("Cc", m.cc()), ("Bcc", m.bcc())] {
+        for mailbox in list.iter().flat_map(|l| l.mailboxes()) {
+            match mailbox.address().map(str::trim).filter(|a| !a.is_empty()) {
+                Some(a) => all.push(a.to_string()),
+                None => {
+                    return Err(format!(
+                        "the draft has a recipient without an address in {field} (`{}`): nothing was sent",
+                        mailbox.name().unwrap_or("").escape_debug()
+                    ));
+                }
+            }
+        }
+    }
+    let to = all
         .into_iter()
-        .chain(addresses(m.cc()))
-        .chain(addresses(m.bcc()))
         .map(|x| {
             Address::from_str(&x).map_err(|e| {
                 format!(
@@ -1301,5 +1313,17 @@ mod tests {
             assert!(d(n).contains("neither MOVE nor UIDPLUS"), "{n}");
         }
         assert!(d("tag_mail").contains("UIDPLUS"));
+    }
+
+    #[test]
+    fn a_draft_recipient_without_an_address_fails_naming_it() {
+        for to in ["ok@x.org, Bob <>", "Bob <>, ok@x.org", "Bob <>"] {
+            let raw = format!("From: a@x.org\r\nTo: {to}\r\nSubject: s\r\n\r\nhi\r\n");
+            let e = draft_recipients(&parse(raw.as_bytes()).expect("parsed")).expect_err(to);
+            assert!(e.contains("Bob") && e.contains("nothing was sent"), "{to}: {e}");
+        }
+        let raw = b"From: a@x.org\r\nTo: ok@x.org\r\nCc: Bob\r\nSubject: s\r\n\r\nhi\r\n";
+        let e = draft_recipients(&parse(raw).expect("parsed")).expect_err("bare name");
+        assert!(e.contains("Bob") && e.contains("nothing was sent"), "{e}");
     }
 }
