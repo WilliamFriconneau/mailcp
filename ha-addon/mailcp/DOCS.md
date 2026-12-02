@@ -143,8 +143,8 @@ the same account.
 - **Sent mail:** Gmail and Outlook file what they send in Sent themselves, so the add-on does not add a copy.
 - **Microsoft:** tasks are those of Microsoft To Do (the uid is `list~task`); a due date without a time is a date. Contacts
   keep one mobile number: further mobile numbers are stored as home numbers.
-- **Attendees:** `create_event` never adds attendees, on any account (Microsoft, Google, iCloud or Nextcloud could mail the
-  invitation at once); its answer says so. Use `invite`, which mails the invitation as for any mailbox.
+- **Attendees:** `create_event` has no attendees parameter and never adds any, on any account; if one is passed anyway,
+  its answer says so. Use `invite`, which mails the invitation as for any mailbox.
   `invite` checks every address first and refuses the whole call, naming the bad one, if an address is not valid (for
   example one containing a line break).
 - **After a send:** once the SMTP server has accepted a mail, a later failure (copy in Sent, Answered or Forwarded flag,
