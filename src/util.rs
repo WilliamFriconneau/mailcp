@@ -125,7 +125,6 @@ pub fn plain_text(t: &str, max: usize) -> String {
     truncate(t.trim(), max)
 }
 
-/// At most `max` characters, then " (truncated)".
 /// A name given by a remote client, made safe to store, show and log: control characters (line breaks included) and
 /// the Unicode line and paragraph separators are removed, spaces are trimmed, and it is cut at `max` characters.
 pub fn clean_name(name: &str, max: usize) -> String {
@@ -137,6 +136,7 @@ pub fn clean_name(name: &str, max: usize) -> String {
     cut.trim_end().to_string()
 }
 
+/// At most `max` characters, then " (truncated)".
 pub fn truncate(t: &str, max: usize) -> String {
     if t.chars().count() > max {
         let cut: String = t.chars().take(max).collect();
@@ -391,5 +391,12 @@ mod tests {
         assert_eq!(clean_name(&"a".repeat(500), 80).chars().count(), 80);
         assert_eq!(clean_name("\n\r", 80), "");
         assert_eq!(clean_name("Écriture", 3), "Écr");
+    }
+
+    #[test]
+    fn the_docs_sit_on_their_own_functions() {
+        let src = include_str!("util.rs");
+        let doc = "/// At most `max` characters, then \" (truncated)\".\npub fn truncate(";
+        assert!(src.contains(doc));
     }
 }
