@@ -714,7 +714,7 @@ fn rewrite(ics: &str, add: &[String], drop: &[&str]) -> String {
 fn update_event_graph(mb: &Mailbox, g: &graph::Graph, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
     let ev = g.event(uid)?;
-    mb.backup(&format!("event-{uid}.json"), &ev.to_string());
+    mb.backup(&format!("event-{uid}.json"), &ev.to_string())?;
     let when = |key: &str| a.str(key).map(|v| parse_when(v, mb.tz)).transpose();
     let patch = graph::event_patch(
         &ev,
@@ -742,7 +742,7 @@ fn update_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     }
     let uid = a.need("uid")?;
     let (href, etag, ics, name) = find_event(mb, uid)?;
-    mb.backup(&format!("event-{uid}.ics"), &ics);
+    mb.backup(&format!("event-{uid}.ics"), &ics)?;
     let plain = unfold(&ics);
     let all_day = a.bool("all_day").unwrap_or_else(|| {
         util::field_raw(&plain, "DTSTART").is_some_and(|(p, _)| p.to_ascii_uppercase().contains("VALUE=DATE"))
@@ -787,13 +787,13 @@ fn delete_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
     if let Some(g) = &mb.graph {
         let ev = g.event(uid)?;
-        mb.backup(&format!("event-{uid}.json"), &ev.to_string());
+        mb.backup(&format!("event-{uid}.json"), &ev.to_string())?;
         let name = g.event_calendar_name(uid);
         g.delete_event(uid)?;
         return Ok(json!(format!("event deleted from \"{name}\". A copy was kept.")));
     }
     let (href, etag, ics, name) = find_event(mb, uid)?;
-    mb.backup(&format!("event-{uid}.ics"), &ics);
+    mb.backup(&format!("event-{uid}.ics"), &ics)?;
     mb.dav.delete(&href, etag.as_deref())?;
     Ok(json!(format!("event deleted from \"{name}\". A copy was kept.")))
 }

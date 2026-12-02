@@ -425,8 +425,11 @@ fn today(tz: Tz) -> String {
 fn address_books(mb: &Mailbox, _a: &Args) -> Res<Value> {
     let mut out = Vec::new();
     for (href, name) in books(mb)? {
-        let n = cards(mb, &href, &name, "").map(|c| c.len()).ok();
-        out.push(json!({"book": name, "ref": href, "contacts": n}));
+        // A book that cannot be counted says why, instead of a count that looks like zero.
+        match cards(mb, &href, &name, "") {
+            Ok(c) => out.push(json!({"book": name, "ref": href, "contacts": c.len()})),
+            Err(e) => out.push(json!({"book": name, "ref": href, "contacts": null, "error": e})),
+        }
     }
     Ok(Value::Array(out))
 }
@@ -731,7 +734,7 @@ fn update_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
     mb.backup(
         &format!("contact-{}", card.href.rsplit('/').next().unwrap_or("card")),
         &card.text,
-    );
+    )?;
     let mut lines = lines_of(&card.text);
     let mut add: Vec<String> = Vec::new();
     let mut changed: Vec<&str> = Vec::new();
@@ -849,7 +852,7 @@ fn delete_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
     mb.backup(
         &format!("contact-{}", card.href.rsplit('/').next().unwrap_or("card")),
         &card.text,
-    );
+    )?;
     delete_card(mb, &card)?;
     Ok(json!("contact deleted. The card was kept."))
 }
@@ -861,7 +864,7 @@ fn move_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
         if card.book == target {
             return Ok(json!(format!("the contact is already in \"{name}\"")));
         }
-        mb.backup(&format!("contact-{}.vcf", slug_of(&card.href)), &card.text);
+        mb.backup(&format!("contact-{}.vcf", slug_of(&card.href)), &card.text)?;
         put_card(mb, &new_ref(mb, &target, ""), &lines_of(&card.text), None, true)?;
         delete_card(mb, &card)?;
         return Ok(json!(format!("contact moved to \"{name}\"")));
@@ -876,7 +879,7 @@ fn move_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
     if parent.trim_end_matches('/') == target.trim_end_matches('/') {
         return Ok(json!(format!("the contact is already in \"{name}\"")));
     }
-    mb.backup(&format!("contact-{file}"), &card.text);
+    mb.backup(&format!("contact-{file}"), &card.text)?;
     let lines = lines_of(&card.text);
     put_card(
         mb,
@@ -916,7 +919,7 @@ fn change_groups(mb: &Mailbox, r: &str, f: impl FnOnce(Vec<String>) -> Vec<Strin
     mb.backup(
         &format!("contact-{}", card.href.rsplit('/').next().unwrap_or("card")),
         &card.text,
-    );
+    )?;
     let now = groups_of(&card.text);
     let next = f(now.clone());
     if next == now {

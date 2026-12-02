@@ -253,13 +253,13 @@ fn complete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
     let done = a.bool("completed").unwrap_or(true);
     if let Some(g) = &mb.graph {
         let (list, id) = graph::split_task_uid(uid).ok_or("`uid` must be the uid given by list_tasks")?;
-        mb.backup(&format!("task-{id}.json"), &json!({"list": list, "id": id}).to_string());
+        mb.backup(&format!("task-{id}.json"), &json!({"list": list, "id": id}).to_string())?;
         let status = if done { "completed" } else { "notStarted" };
         g.patch_task(list, id, &json!({"status": status}))?;
         return Ok(json!(if done { "task completed" } else { "task reopened" }));
     }
     let (href, ics, etag) = find(mb, uid)?;
-    mb.backup(&format!("task-{uid}.ics"), &ics);
+    mb.backup(&format!("task-{uid}.ics"), &ics)?;
     let now = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let mut lines: Vec<String> = ics
         .split('\n')
@@ -306,12 +306,12 @@ fn delete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
             .into_iter()
             .find(|t| t["id"].as_str() == Some(id))
             .ok_or_else(|| format!("task not found: {uid}"))?;
-        mb.backup(&format!("task-{id}.json"), &task.to_string());
+        mb.backup(&format!("task-{id}.json"), &task.to_string())?;
         g.delete_task(list, id)?;
         return Ok(json!("task deleted. A copy was kept."));
     }
     let (href, ics, etag) = find(mb, uid)?;
-    mb.backup(&format!("task-{uid}.ics"), &ics);
+    mb.backup(&format!("task-{uid}.ics"), &ics)?;
     mb.dav.delete(&href, etag.as_deref())?;
     Ok(json!("task deleted. A copy was kept."))
 }

@@ -220,9 +220,15 @@ impl Dav {
             ("/.well-known/carddav", "/carddav/", "addressbook-home-set", NS_CARD)
         };
         let hint = self.hints.get(kind);
+        let unreachable = std::cell::Cell::new(false);
         let found = self
-            .discover(well_known, hint.map(|h| h.0.as_str()), prop, ns)
+            .discover(well_known, hint.map(|h| h.0.as_str()), prop, ns, &unreachable)
             .unwrap_or_else(|| hint.map_or(fallback, |h| h.1.as_str()).to_string());
+        if unreachable.get() {
+            // The server did not answer: the usual path is used for this call, and discovery starts again next time
+            // rather than keeping a guess for good.
+            return found;
+        }
         self.homes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -230,13 +236,27 @@ impl Dav {
         found
     }
 
-    fn discover(&self, well_known: &str, principal_hint: Option<&str>, prop: &str, ns: &str) -> Option<String> {
+    fn discover(
+        &self,
+        well_known: &str,
+        principal_hint: Option<&str>,
+        prop: &str,
+        ns: &str,
+        unreachable: &std::cell::Cell<bool>,
+    ) -> Option<String> {
+        let propfind = |path: &str, body: &str| match self.xml_request("PROPFIND", path, body, "0") {
+            Ok(r) => Some(r),
+            Err(e) => {
+                unreachable.set(crate::util::is_transient(&e));
+                None
+            }
+        };
         let ask = |path: &str, body: &str| -> Option<(String, Option<String>)> {
-            let mut r = self.xml_request("PROPFIND", path, body, "0").ok()?;
+            let mut r = propfind(path, body)?;
             // The well-known address usually redirects; follow it once, by hand.
             if (300..400).contains(&r.status) {
                 let to = r.location.clone()?;
-                r = self.xml_request("PROPFIND", &to, body, "0").ok()?;
+                r = propfind(&to, body)?;
             }
             (r.status < 300).then_some(())?;
             Some((r.body, None))

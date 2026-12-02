@@ -13,7 +13,6 @@ use lettre::{Address, Message, SmtpTransport, Transport};
 use mail_parser::MessageParser;
 use serde_json::{Value, json};
 use std::str::FromStr;
-use std::time::Duration;
 
 pub fn tools() -> Vec<Tool> {
     use Kind::*;
@@ -719,7 +718,7 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
             .port(mb.smtp_port)
             .credentials(Credentials::new(login.user, login.password))
             .authentication(vec![Mechanism::Xoauth2])
-            .timeout(Some(Duration::from_secs(60)))
+            .timeout(Some(util::net_timeout(60)))
             .build());
     }
     let mut relay =
@@ -739,7 +738,7 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
     Ok(relay
         .port(mb.smtp_port)
         .credentials(Credentials::new(login.user, login.password))
-        .timeout(Some(Duration::from_secs(60)))
+        .timeout(Some(util::net_timeout(60)))
         .build())
 }
 
@@ -783,15 +782,41 @@ impl Sent {
     }
 }
 
+/// Checks that the SMTP server answers, trying again with growing waits: a send is never repeated, so this is the
+/// place where a passing network failure is absorbed.
+fn reachable(host: &str, port: u16) -> Res<()> {
+    use std::net::ToSocketAddrs;
+    util::retry_transient(3, || {
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve {host}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {host}"))?;
+        std::net::TcpStream::connect_timeout(&addr, util::net_timeout(15))
+            .map(|_| ())
+            .map_err(|e| format!("cannot reach the SMTP server {host}:{port}: {e}. Nothing was sent"))
+    })
+}
+
 /// Sends an already formatted message to the envelope, and keeps a copy in Sent.
 fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Sent> {
     let dests: Vec<String> = envelope.to().iter().map(ToString::to_string).collect();
     if dests.is_empty() {
         return Err("no recipient".into());
     }
-    transport(mb)?
-        .send_raw(envelope, raw)
-        .map_err(|e| format!("the server refused the mail: {e}"))?;
+    let relay = transport(mb)?;
+    // The server is reached first, with new attempts: nothing is sent yet, so asking again is safe. The send itself
+    // is made once: after it, nobody can tell whether the server took the mail.
+    reachable(&mb.smtp_host, mb.smtp_port)?;
+    relay.send_raw(envelope, raw).map_err(|e| {
+        if e.is_permanent() || e.is_transient() {
+            format!("the server did not accept the mail, nothing was sent: {e}")
+        } else {
+            format!(
+                "the connection failed during the send ({e}): the mail may not have left. Look in Sent before sending it again; if it is not there, try again in a minute"
+            )
+        }
+    })?;
     let mut sent = Sent::new(dests);
     // Gmail and Outlook file what goes through their SMTP server in Sent themselves: a copy would be a duplicate.
     if !mb.files_sent_mail() {
@@ -1151,11 +1176,11 @@ fn list_folders(mb: &Mailbox, _a: &Args) -> Res<Value> {
 
 /// Gmail: the folders `INBOX` and `[Gmail]/…` (All Mail, Important, Starred, Sent, Drafts, Spam, Trash) are the system's;
 /// every other folder is a label.
-fn gmail_system_folder(c: &mut Imap, name: &str) -> bool {
+fn gmail_system_folder(c: &mut Imap, name: &str) -> Res<bool> {
     if name.eq_ignore_ascii_case("INBOX") || name.starts_with('[') {
-        return true;
+        return Ok(true);
     }
-    c.list().unwrap_or_default().iter().any(|f| {
+    Ok(c.list()?.iter().any(|f| {
         f.name == name
             && f.attrs.iter().any(|a| {
                 [
@@ -1170,11 +1195,11 @@ fn gmail_system_folder(c: &mut Imap, name: &str) -> bool {
                 .iter()
                 .any(|r| a.eq_ignore_ascii_case(r))
             })
-    })
+    }))
 }
 
 fn guard_system_folder(mb: &Mailbox, c: &mut Imap, name: &str, what: &str) -> Res<()> {
-    if mb.provider == Some(Provider::Google) && gmail_system_folder(c, name) {
+    if mb.provider == Some(Provider::Google) && gmail_system_folder(c, name)? {
         return Err(format!(
             "{what} refused: \"{name}\" is a system folder of Gmail (only your own labels can be changed)"
         ));
@@ -1378,7 +1403,7 @@ fn tag_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
 /// takes the copy out of the label's folder, found by its Message-ID.
 fn gmail_label(mb: &Mailbox, uid: u32, folder: &str, label: &str, remove: bool) -> Res<Value> {
     let mut c = open(mb, folder, true)?;
-    if gmail_system_folder(&mut c, label) {
+    if gmail_system_folder(&mut c, label)? {
         return Err(format!("\"{label}\" is a system folder of Gmail, not a label of yours"));
     }
     if !remove {

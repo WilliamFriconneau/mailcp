@@ -140,7 +140,7 @@ fn cap(mut v: Vec<Value>, n: usize) -> Vec<Value> {
 }
 
 /// Threads whose last word is a third party's, with no answer in Sent.
-fn awaiting(mb: &Mailbox, c: &mut Imap, me: &str) -> Res<Vec<Value>> {
+fn awaiting(c: &mut Imap, me: &str) -> Res<Vec<Value>> {
     let now = Utc::now();
     c.select("INBOX", false)?;
     let since = (now - Duration::days(14)).format("%d-%b-%Y").to_string();
@@ -196,7 +196,6 @@ fn awaiting(mb: &Mailbox, c: &mut Imap, me: &str) -> Res<Vec<Value>> {
     // One line per thread: the latest mail of it.
     candidates.sort_by_key(|s| std::cmp::Reverse(s.when));
     let mut threads = HashSet::new();
-    let _ = mb;
     candidates.retain(|s| threads.insert(s.subject_key.clone()));
     Ok(candidates.into_iter().map(|s| s.summary).collect())
 }
@@ -258,7 +257,7 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
     };
     let mut c = open(mb, "INBOX", false)?;
     out["important_unread"] = json!(cap(important_unread(&mut c, &me, days, known.as_ref())?, 15));
-    match awaiting(mb, &mut c, &me) {
+    match awaiting(&mut c, &me) {
         Ok(v) => out["awaiting_reply"] = json!(cap(v, 15)),
         Err(e) => notes.push(e),
     }

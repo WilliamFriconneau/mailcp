@@ -202,7 +202,7 @@ impl Graph {
         )
         .ok()
         .and_then(|c| c["name"].as_str().map(str::to_string))
-        .unwrap_or_default()
+        .unwrap_or_else(|| "its calendar".to_string())
     }
 
     pub fn create_event(&self, cal: &str, body: &Value) -> Res<Value> {

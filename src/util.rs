@@ -16,6 +16,68 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
     b
 }
 
+/// A network timeout. The default is the given number of seconds; `MAILCP_NET_TIMEOUT` (seconds, may be fractional)
+/// replaces every one of them, which is how the tests face a server that never answers.
+pub fn net_timeout(default_secs: u64) -> std::time::Duration {
+    std::env::var("MAILCP_NET_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| *s > 0.0 && *s <= 600.0)
+        .map(std::time::Duration::from_secs_f64)
+        .unwrap_or(std::time::Duration::from_secs(default_secs))
+}
+
+/// The first wait before a new attempt (then three times longer): one second, shorter under `MAILCP_NET_TIMEOUT`.
+fn retry_step() -> std::time::Duration {
+    if std::env::var("MAILCP_NET_TIMEOUT").is_ok() {
+        std::time::Duration::from_millis(100)
+    } else {
+        std::time::Duration::from_secs(1)
+    }
+}
+
+/// Whether a failure is the network's and may pass: a server that does not answer, a connection cut. A refused
+/// login or a refused request is not, and asking again would change nothing.
+pub fn is_transient(e: &str) -> bool {
+    let low = e.to_lowercase();
+    if low.contains("login refused") || low.contains("only https") {
+        return false;
+    }
+    [
+        "cannot reach",
+        "cannot send",
+        "cannot resolve",
+        "timed out",
+        "timeout",
+        "reset",
+        "broken pipe",
+        "eof",
+        "connection closed",
+        "temporarily unavailable",
+        "no data",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+/// Runs `f` up to `attempts` times while it fails for a reason of the network, waiting longer each time (1 s, 3 s,
+/// 9 s...). Only for what can safely be asked again: never a send that the server may have accepted.
+pub fn retry_transient<T>(attempts: usize, mut f: impl FnMut() -> Res<T>) -> Res<T> {
+    let mut wait = retry_step();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match f() {
+            Err(e) if tries < attempts && is_transient(&e) => {
+                std::thread::sleep(wait);
+                wait *= 3;
+            }
+            Err(e) if tries > 1 => return Err(format!("{e} (after {tries} attempts)")),
+            other => return other,
+        }
+    }
+}
+
 /// An unguessable URL-safe token of 256 bits.
 pub fn token() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<32>())
@@ -537,5 +599,35 @@ mod tests {
         let p = preview("Line one\n\n   line   two is long enough", 12);
         assert_eq!(p, "Line one lin…");
         assert_eq!(preview("short", 50), "short");
+    }
+
+    #[test]
+    fn only_a_failure_of_the_network_is_asked_again_and_the_waits_grow() {
+        assert!(is_transient("cannot reach imap.example.com:993: connection timed out"));
+        assert!(!is_transient("login refused by imap.example.com: bad password"));
+        assert!(!is_transient("`uid` is required"));
+        let mut calls = 0;
+        let r: Res<u8> = retry_transient(3, || {
+            calls += 1;
+            if calls < 3 {
+                Err("cannot reach x: timed out".into())
+            } else {
+                Ok(7)
+            }
+        });
+        assert_eq!(r, Ok(7));
+        let mut calls = 0;
+        let r: Res<u8> = retry_transient(3, || {
+            calls += 1;
+            Err("login refused by x".into())
+        });
+        assert_eq!((calls, r), (1, Err("login refused by x".to_string())));
+        let mut calls = 0;
+        let e = retry_transient::<u8>(2, || {
+            calls += 1;
+            Err("read timed out".into())
+        })
+        .expect_err("gives up");
+        assert!(calls == 2 && e.contains("after 2 attempts"), "{calls} {e}");
     }
 }
