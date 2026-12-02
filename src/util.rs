@@ -280,6 +280,54 @@ pub fn fields(obj: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
+/// The relations of a card (vCard RELATED): (type, kind, value) where kind is "name" for a text value, "uid" for a
+/// `urn:uuid:` reference (the value is the bare uid) and "uri" for any other URI. A line without a type is `other`.
+pub fn related_of(obj: &str) -> Vec<(String, &'static str, String)> {
+    let mut out = Vec::new();
+    for l in obj.split('\n').filter(|l| prop_name(l) == "RELATED") {
+        let Some((head, value)) = l.split_once(':') else {
+            continue;
+        };
+        let value = value.trim_end_matches('\r').trim();
+        if value.is_empty() {
+            continue;
+        }
+        let params: Vec<(String, String)> = head
+            .split(';')
+            .skip(1)
+            .filter_map(|p| {
+                p.split_once('=')
+                    .map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().trim_matches('"').to_string()))
+            })
+            .collect();
+        let get = |k: &str| {
+            params
+                .iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        let kind = get("TYPE")
+            .iter()
+            .flat_map(|t| t.split(','))
+            .map(|t| t.trim().to_lowercase())
+            .find(|t| !t.is_empty())
+            .unwrap_or_else(|| "other".into());
+        let is_text = get("VALUE").iter().any(|v| v.eq_ignore_ascii_case("text"));
+        let (how, v) = if is_text {
+            ("name", unescape_text(value))
+        } else if let Some(id) = value.strip_prefix("urn:uuid:") {
+            ("uid", id.to_string())
+        } else if value.contains(':') {
+            ("uri", value.to_string())
+        } else {
+            ("name", unescape_text(value))
+        };
+        out.push((kind, how, v));
+    }
+    out
+}
+
 /// The raw value (no unescaping) and the parameters part of the first line of a property.
 pub fn field_raw(obj: &str, name: &str) -> Option<(String, String)> {
     obj.split('\n').find(|l| prop_name(l) == name).and_then(|l| {

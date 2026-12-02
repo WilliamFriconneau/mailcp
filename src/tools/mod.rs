@@ -281,6 +281,11 @@ impl Tool {
         for P(name, ty, desc, needed) in &self.params {
             let mut p = match *ty {
                 "strings" => json!({"type": "array", "items": {"type": "string"}}),
+                "related" => json!({"type": "array", "items": {"type": "object",
+                    "properties": {"type": {"type": "string", "description": "spouse, child, parent, sibling, friend, colleague, manager, assistant, partner, other..."},
+                                   "name": {"type": "string", "description": "The relative's name (text)"},
+                                   "uid": {"type": "string", "description": "Or the uid of their own card, or a URI"}},
+                    "required": ["type"]}}),
                 "attachments" => json!({"type": "array", "items": {"type": "object",
                     "properties": {"name": {"type": "string"}, "content_base64": {"type": "string"},
                                    "type": {"type": "string", "description": "MIME type, application/octet-stream by default"}},

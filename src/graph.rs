@@ -658,6 +658,20 @@ pub fn vcard_from_contact(c: &Value) -> String {
     if let Some(b) = birthday_text(c) {
         l.push(format!("BDAY:{b}"));
     }
+    for (key, kind) in [
+        ("spouseName", "spouse"),
+        ("manager", "manager"),
+        ("assistantName", "assistant"),
+    ] {
+        if let Some(n) = c[key].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+            l.push(format!("RELATED;TYPE={kind};VALUE=text:{}", escape_text(n)));
+        }
+    }
+    for n in c["children"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !n.trim().is_empty() {
+            l.push(format!("RELATED;TYPE=child;VALUE=text:{}", escape_text(n.trim())));
+        }
+    }
     vcard_line(&mut l, "NOTE", c["personalNotes"].as_str().unwrap_or(""));
     for (key, kind) in [
         ("homeAddress", "HOME"),
@@ -790,6 +804,18 @@ pub fn contact_from_vcard(text: &str) -> Value {
     c["businessAddress"] = b;
     c["otherAddress"] = o;
     c["categories"] = json!(crate::tools::contacts::groups_of(text));
+    let related = crate::util::related_of(text);
+    let named = |kind: &str| {
+        related
+            .iter()
+            .filter(|(k, how, _)| k == kind && *how == "name")
+            .map(|(_, _, v)| v.clone())
+            .collect::<Vec<_>>()
+    };
+    c["spouseName"] = json!(named("spouse").into_iter().next().unwrap_or_default());
+    c["manager"] = json!(named("manager").into_iter().next().unwrap_or_default());
+    c["assistantName"] = json!(named("assistant").into_iter().next().unwrap_or_default());
+    c["children"] = json!(named("child"));
     c
 }
 
@@ -809,6 +835,22 @@ pub fn new_contact_from_vcard(text: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relations_go_to_and_come_from_the_graph_fields() {
+        let card = "BEGIN:VCARD\nFN:Ann\nN:Doe;Ann;;;\nRELATED;TYPE=spouse;VALUE=text:Bob Doe\nRELATED;TYPE=child;VALUE=text:Eve\nRELATED;TYPE=child;VALUE=text:Max\nEND:VCARD";
+        let c = contact_from_vcard(card);
+        assert_eq!(c["spouseName"], "Bob Doe");
+        assert_eq!(c["children"], serde_json::json!(["Eve", "Max"]));
+        assert_eq!(c["manager"], "");
+        let back = vcard_from_contact(&c);
+        assert!(back.contains("RELATED;TYPE=spouse;VALUE=text:Bob Doe"), "{back}");
+        assert!(back.contains("RELATED;TYPE=child;VALUE=text:Max"), "{back}");
+        // A card without relations clears them on an update.
+        let none = contact_from_vcard("BEGIN:VCARD\nFN:Ann\nEND:VCARD");
+        assert_eq!(none["spouseName"], "");
+        assert_eq!(none["children"], serde_json::json!([]));
+    }
+
     use super::*;
     use chrono::Datelike;
 

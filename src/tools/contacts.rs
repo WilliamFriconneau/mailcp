@@ -75,9 +75,21 @@ pub fn tools() -> Vec<Tool> {
                 opt("organization", "string", "Organisation"),
                 opt("note", "string", "A note, dated automatically"),
                 opt("book", "string", "Address book, Contacts by default"),
-                opt("groups", "strings", "Groups to put it in")
+                opt("groups", "strings", "Groups to put it in"),
+                opt(
+                    "relations",
+                    "related",
+                    "Relatives: {type: spouse|child|parent|sibling|friend|colleague..., name or uid}"
+                )
             ],
             create_contact
+        ),
+        tool!(
+            "get_contact",
+            Read,
+            "One contact in full, relations included (ref from search_contacts).",
+            [req("ref", "string", "The ref of the contact")],
+            get_contact
         ),
         tool!(
             "update_contact",
@@ -95,7 +107,13 @@ pub fn tools() -> Vec<Tool> {
                 opt("add_note", "string", "One line added to the note, dated automatically"),
                 opt("add_phone", "string", "A phone number added"),
                 opt("add_email", "string", "An email address added"),
-                opt("birthday", "string", "YYYY-MM-DD or --MM-DD")
+                opt("birthday", "string", "YYYY-MM-DD or --MM-DD"),
+                opt(
+                    "relations",
+                    "related",
+                    "The complete list of relatives: it REPLACES them; empty list clears"
+                ),
+                opt("add_relations", "related", "Relatives added, the others kept")
             ],
             update_contact
         ),
@@ -297,6 +315,7 @@ fn summary(c: &Card) -> Value {
            "title": first("TITLE"),
            "emails": fields(&c.text, "EMAIL"), "phones": fields(&c.text, "TEL"),
            "birthday": bday_text(&first("BDAY")),
+           "relations": relations_json(&c.text),
            "note": clean_text(&first("NOTE"), 2000),
            "groups": groups_of(&c.text)})
 }
@@ -553,6 +572,106 @@ fn birthdays(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(Value::Array(out))
 }
 
+// ---- relations (vCard RELATED) ----
+
+/// The types of RFC 6350 section 6.6.6, and the few a family or an office needs besides.
+const RELATION_TYPES: [&str; 25] = [
+    "contact",
+    "acquaintance",
+    "friend",
+    "met",
+    "co-worker",
+    "colleague",
+    "co-resident",
+    "neighbor",
+    "child",
+    "parent",
+    "sibling",
+    "spouse",
+    "kin",
+    "muse",
+    "crush",
+    "date",
+    "sweetheart",
+    "me",
+    "agent",
+    "emergency",
+    "partner",
+    "manager",
+    "assistant",
+    "other",
+    "grandparent",
+];
+
+/// The `relations` of a call as RELATED lines. Each item: `type` and either `name` (text) or `uid` (a uid or a URI).
+fn relation_lines(items: &Value) -> Res<Vec<String>> {
+    let list = items
+        .as_array()
+        .ok_or("`relations` must be a list of {type, name or uid}")?;
+    let mut out = Vec::new();
+    for it in list {
+        let kind = it["type"]
+            .as_str()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .ok_or("a relation needs a `type` (spouse, child, parent, sibling, friend, colleague...)")?;
+        if !RELATION_TYPES.contains(&kind.as_str()) {
+            return Err(format!(
+                "relation type `{kind}` is not known. Use one of: {}",
+                RELATION_TYPES.join(", ")
+            ));
+        }
+        let name = it["name"]
+            .as_str()
+            .or(it["value"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let uid = it["uid"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        match (name, uid) {
+            (Some(n), None) => out.push(format!("RELATED;TYPE={kind};VALUE=text:{}", escape_text(n))),
+            (None, Some(u)) if u.contains(':') => out.push(format!("RELATED;TYPE={kind}:{u}")),
+            (None, Some(u)) => out.push(format!("RELATED;TYPE={kind}:urn:uuid:{u}")),
+            _ => return Err(format!("the {kind} relation needs exactly one of `name` or `uid`")),
+        }
+    }
+    Ok(out)
+}
+
+fn relations_json(text: &str) -> Vec<Value> {
+    util::related_of(text)
+        .into_iter()
+        .map(|(kind, how, v)| json!({"type": kind, how: v}))
+        .collect()
+}
+
+/// What Microsoft Graph can hold of the relations, or why it cannot hold them: it has a spouse, children, a manager
+/// and an assistant, by name.
+fn check_graph_relations(lines: &[String]) -> Res<()> {
+    let text = lines.join("\n");
+    let rel = util::related_of(&text);
+    for (kind, how, _) in &rel {
+        if !["spouse", "child", "manager", "assistant"].contains(&kind.as_str()) {
+            return Err(format!(
+                "a Microsoft contact keeps only a spouse, children, a manager and an assistant: the `{kind}` relation cannot be stored. Put it in the note instead"
+            ));
+        }
+        if *how != "name" {
+            return Err("a Microsoft contact keeps the name of a relative, not a reference: give `name`".into());
+        }
+    }
+    for single in ["spouse", "manager", "assistant"] {
+        if rel.iter().filter(|(k, _, _)| k == single).count() > 1 {
+            return Err(format!("a Microsoft contact has one {single}"));
+        }
+    }
+    Ok(())
+}
+
+fn get_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let card = load(mb, a.need("ref")?)?;
+    Ok(json!([{"warning": CONTACT_WARNING}, summary(&card)]))
+}
+
 // ---- writing ----
 
 fn create_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -589,7 +708,13 @@ fn create_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
     if let Some(n) = a.str("note") {
         l.push(format!("NOTE:{}", escape_text(&format!("{} : {}", today(mb.tz), n))));
     }
+    if let Some(r) = a.value("relations") {
+        l.extend(relation_lines(r)?);
+    }
     l.push("END:VCARD".into());
+    if mb.graph.is_some() {
+        check_graph_relations(&l)?;
+    }
     let href = put_card(mb, &new_ref(mb, &book_href, &uid), &l, None, true)?;
     cache_clear(mb);
     Ok(json!(format!("contact created: {full} (ref {href})")))
@@ -693,6 +818,20 @@ fn update_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
         lines = without(lines, &["BDAY"]);
         add.push(format!("BDAY:{}", valid_birthday(b)?));
         changed.push("birthday");
+    }
+    if let Some(r) = a.value("relations") {
+        lines = without(lines, &["RELATED"]);
+        add.extend(relation_lines(r)?);
+        changed.push("relations");
+    }
+    if let Some(r) = a.value("add_relations") {
+        add.extend(relation_lines(r)?);
+        changed.push("relations");
+    }
+    if mb.graph.is_some() && changed.contains(&"relations") {
+        let mut all = lines.clone();
+        all.extend(add.iter().cloned());
+        check_graph_relations(&all)?;
     }
     if changed.is_empty() {
         return Ok(json!("nothing to change"));
@@ -843,6 +982,52 @@ fn rename_group(mb: &Mailbox, a: &Args) -> Res<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relations_are_written_and_read_back_as_related_lines() {
+        let lines = relation_lines(&json!([
+            {"type": "Spouse", "name": "Bob Doe"},
+            {"type": "child", "name": "Eve; the first"},
+            {"type": "sibling", "uid": "1234-abcd"},
+            {"type": "friend", "uid": "https://example.com/c/9"}
+        ]))
+        .expect("valid");
+        assert_eq!(lines[0], "RELATED;TYPE=spouse;VALUE=text:Bob Doe");
+        assert!(lines[1].ends_with("Eve\\; the first"), "{}", lines[1]);
+        assert_eq!(lines[2], "RELATED;TYPE=sibling:urn:uuid:1234-abcd");
+        let card = format!("BEGIN:VCARD\n{}\nEND:VCARD", lines.join("\n"));
+        let back = relations_json(&card);
+        assert_eq!(back[0], json!({"type": "spouse", "name": "Bob Doe"}));
+        assert_eq!(back[1], json!({"type": "child", "name": "Eve; the first"}));
+        assert_eq!(back[2], json!({"type": "sibling", "uid": "1234-abcd"}));
+        assert_eq!(back[3], json!({"type": "friend", "uri": "https://example.com/c/9"}));
+        // A line from another client: the type is read from a list, a bare text value is a name.
+        let other = "BEGIN:VCARD\nRELATED;TYPE=\"parent,kin\":Cora\nEND:VCARD";
+        assert_eq!(relations_json(other), vec![json!({"type": "parent", "name": "Cora"})]);
+    }
+
+    #[test]
+    fn a_bad_relation_is_refused_with_what_to_give() {
+        let e = relation_lines(&json!([{"type": "cousin", "name": "x"}])).expect_err("unknown");
+        assert!(e.contains("cousin") && e.contains("spouse"), "{e}");
+        let e = relation_lines(&json!([{"type": "child"}])).expect_err("no value");
+        assert!(e.contains("`name` or `uid`"), "{e}");
+        assert!(relation_lines(&json!("spouse")).is_err());
+    }
+
+    #[test]
+    fn microsoft_keeps_a_spouse_children_a_manager_and_an_assistant_and_says_so() {
+        let ok =
+            relation_lines(&json!([{"type": "spouse", "name": "Bob"}, {"type": "child", "name": "Eve"}])).expect("ok");
+        assert!(check_graph_relations(&ok).is_ok());
+        let sib = relation_lines(&json!([{"type": "sibling", "name": "Al"}])).expect("ok");
+        let e = check_graph_relations(&sib).expect_err("sibling");
+        assert!(e.contains("sibling") && e.contains("note"), "{e}");
+        let by_uid = relation_lines(&json!([{"type": "spouse", "uid": "abc"}])).expect("ok");
+        assert!(check_graph_relations(&by_uid).expect_err("uid").contains("`name`"));
+        let two =
+            relation_lines(&json!([{"type": "spouse", "name": "A"}, {"type": "spouse", "name": "B"}])).expect("ok");
+        assert!(check_graph_relations(&two).expect_err("two").contains("one spouse"));
+    }
     use super::*;
 
     #[test]
