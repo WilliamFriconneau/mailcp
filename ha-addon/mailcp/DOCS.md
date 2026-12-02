@@ -142,8 +142,9 @@ the same account.
   the Inbox) or, with `remove`, removes it. `create_folder` creates a label; the system folders cannot be renamed or deleted.
 - **Sent mail:** Gmail and Outlook file what they send in Sent themselves, so the add-on does not add a copy.
 - **Microsoft:** tasks are those of Microsoft To Do (the uid is `list~task`); a due date without a time is a date. Contacts
-  keep one mobile number: further mobile numbers are stored as home numbers. `create_event` does not add attendees
-  (Microsoft would mail the invitation at once); use `invite`, which mails the invitation as for any mailbox.
+  keep one mobile number: further mobile numbers are stored as home numbers.
+- **Attendees:** `create_event` never adds attendees, on any account (Microsoft, Google, iCloud or Nextcloud could mail the
+  invitation at once); its answer says so. Use `invite`, which mails the invitation as for any mailbox.
 - Google offers no tasks over CalDAV: `list_tasks`, `create_task`, `complete_task` and `delete_task` answer with an error.
 - **Not yet checked against real accounts** (written from the providers' documentation, tested with fake servers only):
   the XOAUTH2 login on Gmail and Outlook, Google's CalDAV discovery and `expand` of recurring events, Google CardDAV paths,
