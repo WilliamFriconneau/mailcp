@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::http::{Req, Resp};
-use crate::state::{Account, Connection};
+use crate::state::{Account, Connection, Level};
 use crate::tools::{self, Args, Kind, Tool};
 use crate::util::Res;
 use serde_json::{Value, json};
@@ -16,15 +16,17 @@ fn registry() -> &'static [Tool] {
     ALL.get_or_init(tools::all)
 }
 
-/// A tool exists for a connection when its area is granted (and, for a send, the right to send), and, if the
-/// connection is read-only, only when it reads.
+/// A tool exists for a connection when its area is granted and its level allows it: a read-only connection has the
+/// tools that read, one limited to drafts also those that write (drafts, sorting, events), and only a full one those
+/// that send. The same test decides what is listed and what can be run.
 fn allowed(t: &Tool, c: &Connection) -> bool {
     let r = &c.rights;
     r.areas.iter().any(|a| a == t.area)
-        && match t.kind {
-            Kind::Read => true,
-            Kind::Write => !r.read_only,
-            Kind::Send => !r.read_only && r.areas.iter().any(|a| a == "send"),
+        && match (t.kind, r.level()) {
+            (Kind::Read, _) => true,
+            (Kind::Write, Level::Drafts | Level::Full) => true,
+            (Kind::Send, Level::Full) => true,
+            _ => false,
         }
 }
 
@@ -224,6 +226,8 @@ mod tests {
             },
             created: 0,
             last_used: 0,
+            approved: 0,
+            label: String::new(),
         }
     }
 
@@ -243,6 +247,63 @@ mod tests {
         assert!(ro.contains(&"read_mail") && ro.contains(&"list_events"));
         assert!(!ro.contains(&"send_mail") && !ro.contains(&"trash_mail") && !ro.contains(&"delete_contact"));
         assert!(names(&conn(&[], false)).is_empty());
+    }
+
+    #[test]
+    fn the_drafts_level_reads_sorts_and_drafts_but_never_sends() {
+        let rights = Rights::build(Level::Drafts, &["mail", "calendar", "contacts"], vec![]);
+        assert_eq!(rights.level(), Level::Drafts);
+        let c = Connection {
+            rights,
+            ..conn(&[], false)
+        };
+        let n = names(&c);
+        for ok in [
+            "read_mail",
+            "create_draft",
+            "trash_mail",
+            "create_event",
+            "update_contact",
+        ] {
+            assert!(n.contains(&ok), "{ok} should exist");
+        }
+        for no in ["send_mail", "reply_mail", "forward_mail", "send_draft", "invite"] {
+            assert!(!n.contains(&no), "{no} must not exist");
+        }
+        // Not only hidden: a call is refused too.
+        let app = crate::app::App::new(
+            crate::config::Config::load(None).expect("config"),
+            crate::state::Store::open(None).expect("store"),
+        );
+        let r = call(
+            &app,
+            &c,
+            &json!({"name": "send_mail", "arguments": {"to": "bob@example.com"}}),
+        );
+        assert_eq!(r["isError"], json!(true));
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("may not use send_mail")
+        );
+        let listed: Vec<String> = list(&app, &c)
+            .iter()
+            .map(|t| t["name"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(!listed.iter().any(|t| t == "send_draft" || t == "invite"));
+    }
+
+    #[test]
+    fn rights_saved_before_the_drafts_level_keep_their_meaning() {
+        // No `send` area and not read only was already "everything but sending".
+        let old = conn(&["mail", "calendar", "contacts"], false);
+        assert_eq!(old.rights.level(), Level::Drafts);
+        assert_eq!(conn(&["mail", "send"], true).rights.level(), Level::ReadOnly);
+        assert_eq!(conn(&["mail", "send"], false).rights.level(), Level::Full);
+        // Read only never carries `send`, whatever the zones.
+        let ro = Rights::build(Level::ReadOnly, &["mail"], vec![]);
+        assert!(ro.read_only && !ro.areas.iter().any(|a| a == "send"));
     }
 
     #[test]

@@ -85,6 +85,40 @@ pub struct Rights {
 
 pub const AREAS: [&str; 4] = ["mail", "send", "calendar", "contacts"];
 
+/// The zones a person ticks: the areas without the right to send, which the level decides.
+pub const ZONES: [&str; 3] = ["mail", "calendar", "contacts"];
+
+/// How far a connection may act. Stored as before (`read_only` and the `send` area), so rights saved by an earlier
+/// version keep their meaning: a connection that is not read only and has no `send` area is `Drafts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Looks, changes and sends nothing.
+    ReadOnly,
+    /// Reads, sorts and writes drafts; no tool that sends (send, reply, forward, send a draft, invite).
+    Drafts,
+    /// Everything, sending included.
+    Full,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::ReadOnly => "readonly",
+            Level::Drafts => "drafts",
+            Level::Full => "full",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Level> {
+        match s {
+            "readonly" => Some(Level::ReadOnly),
+            "drafts" => Some(Level::Drafts),
+            "full" => Some(Level::Full),
+            _ => None,
+        }
+    }
+}
+
 impl Rights {
     /// Full access: every area, not read only, every mailbox of the person (those added later included). This is what a
     /// new connection or key has unless its owner restricts it in the advanced settings; the assistant then allows or
@@ -94,6 +128,44 @@ impl Rights {
             areas: AREAS.iter().map(|a| a.to_string()).collect(),
             read_only: false,
             accounts: vec![],
+        }
+    }
+
+    /// The level these rights amount to.
+    pub fn level(&self) -> Level {
+        if self.read_only {
+            Level::ReadOnly
+        } else if self.areas.iter().any(|a| a == "send") {
+            Level::Full
+        } else {
+            Level::Drafts
+        }
+    }
+
+    /// The zones (mail, calendar, contacts) these rights reach.
+    pub fn zones(&self) -> Vec<&'static str> {
+        ZONES
+            .iter()
+            .copied()
+            .filter(|z| self.areas.iter().any(|a| a == z))
+            .collect()
+    }
+
+    /// Rights from a level, zones and mailboxes. Only `Full` carries the `send` area, and a read-only connection
+    /// reaches every zone it is given: its zones are not a choice of tools.
+    pub fn build(level: Level, zones: &[&str], accounts: Vec<String>) -> Rights {
+        let areas = AREAS
+            .iter()
+            .filter(|a| match **a {
+                "send" => level == Level::Full,
+                z => zones.contains(&z),
+            })
+            .map(|a| a.to_string())
+            .collect();
+        Rights {
+            areas,
+            read_only: level == Level::ReadOnly,
+            accounts,
         }
     }
 
@@ -153,6 +225,12 @@ pub struct Connection {
     pub created: i64,
     #[serde(default)]
     pub last_used: i64,
+    /// When the owner last approved it (a new approval renews it); `created` for a connection saved before this existed.
+    #[serde(default)]
+    pub approved: i64,
+    /// A name the owner gave it; the name of the client when empty.
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -487,7 +565,7 @@ impl Store {
             let t = now();
             let name = d.clients.get(client_id).map(|c| c.name.clone()).unwrap_or_default();
             let conn_id = format!("{}-{}", slug(person), slug(client_id));
-            let existing = d.connections.get(&conn_id).map(|c| c.created);
+            let existing = d.connections.get(&conn_id).map(|c| (c.created, c.label.clone()));
             d.connections.insert(
                 conn_id.clone(),
                 Connection {
@@ -496,8 +574,10 @@ impl Store {
                     client_id: client_id.to_string(),
                     client_name: name,
                     rights,
-                    created: existing.unwrap_or(t),
+                    created: existing.as_ref().map_or(t, |e| e.0),
                     last_used: t,
+                    approved: t,
+                    label: existing.map(|e| e.1).unwrap_or_default(),
                 },
             );
             // A new approval replaces the tokens of the same connection.
@@ -527,6 +607,8 @@ impl Store {
                     rights,
                     created: t,
                     last_used: 0,
+                    approved: t,
+                    label: String::new(),
                 },
             );
             let k = util::token();
@@ -606,9 +688,18 @@ impl Store {
 
     /// Changes what a connection may do. It applies at once: rights are read at every call.
     pub fn update_rights(&self, conn_id: &str, rights: Rights) -> Res<bool> {
+        self.update_connection(conn_id, None, rights)
+    }
+
+    /// Like `update_rights`, and renames the connection when a name is given (an empty one goes back to the name of
+    /// the client).
+    pub fn update_connection(&self, conn_id: &str, label: Option<&str>, rights: Rights) -> Res<bool> {
         self.write(|d| match d.connections.get_mut(conn_id) {
             Some(c) => {
                 c.rights = rights;
+                if let Some(l) = label {
+                    c.label = util::clean_name(l, 60);
+                }
                 true
             }
             None => false,
