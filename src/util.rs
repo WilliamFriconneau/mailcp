@@ -284,6 +284,38 @@ pub fn html_escape(s: &str) -> String {
     xml_escape(s).replace('\'', "&#39;")
 }
 
+/// Writes `body` to `path` so that a crash leaves either the old file or the new one, never a part of it: a private
+/// (0600) sibling file, written and synced, renamed over `path`, then the directory synced so the rename survives.
+pub fn write_private_atomic(path: &std::path::Path, body: &[u8]) -> Res<()> {
+    use std::io::Write;
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    let fail = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp).map_err(fail)?;
+    f.write_all(body).map_err(fail)?;
+    f.sync_all().map_err(fail)?;
+    drop(f);
+    std::fs::rename(&tmp, path).map_err(fail)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        };
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(fail)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

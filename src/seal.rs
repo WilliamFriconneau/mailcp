@@ -52,39 +52,31 @@ pub fn unseal(key: &SealKey, v: &str) -> Res<String> {
 
 /// The key of `path`. If there is none yet it is made, unless `must_exist`: the state already holds sealed values, and a
 /// new key would make them unreadable for good, so that is an error and not a silent new start.
+///
+/// A key file that is not 32 bytes (an empty one left by a crash, say) protects nothing if no secret is sealed yet, and
+/// is then made again; if secrets are sealed it is an explicit error, since they cannot be read without the real key.
 pub fn load_key(path: &Path, must_exist: bool) -> Res<SealKey> {
     if path.exists() {
         let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        return <SealKey>::try_from(raw.as_slice())
-            .map_err(|_| format!("{} must hold exactly 32 bytes", path.display()));
-    }
-    if must_exist {
+        if let Ok(k) = <SealKey>::try_from(raw.as_slice()) {
+            return Ok(k);
+        }
+        if must_exist {
+            return Err(format!(
+                "{} must hold exactly 32 bytes ({} found) and the state holds encrypted secrets: restore it from the backup",
+                path.display(),
+                raw.len()
+            ));
+        }
+    } else if must_exist {
         return Err(format!(
             "{} is missing but the state holds encrypted secrets: restore it from the backup",
             path.display()
         ));
     }
     let key = util::random_bytes::<32>();
-    create_private(path, &key)?;
+    util::write_private_atomic(path, &key)?;
     Ok(key)
-}
-
-#[cfg(unix)]
-fn create_private(p: &Path, body: &[u8]) -> Res<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(p)
-        .map_err(|e| format!("cannot create {}: {e}", p.display()))?;
-    f.write_all(body).map_err(|e| e.to_string())
-}
-
-#[cfg(not(unix))]
-fn create_private(p: &Path, body: &[u8]) -> Res<()> {
-    std::fs::write(p, body).map_err(|e| format!("cannot create {}: {e}", p.display()))
 }
 
 #[cfg(test)]
@@ -145,8 +137,32 @@ mod tests {
             assert_eq!(std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777, 0o600);
         }
         assert_eq!(load_key(&p, false).expect("again"), k);
-        std::fs::write(&p, b"short").expect("write");
-        assert!(load_key(&p, false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_or_cut_key_left_by_a_crash_is_remade_only_when_nothing_is_sealed() {
+        let dir = std::env::temp_dir().join(format!("mailcp-seal-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let p = dir.join("state.key");
+        for junk in [&b""[..], b"short"] {
+            std::fs::write(&p, junk).expect("write");
+            // Secrets are sealed: an explicit error, and the file is left as it is.
+            let e = load_key(&p, true).expect_err("explicit error");
+            assert!(e.contains("32 bytes") && e.contains("restore"), "{e}");
+            assert_eq!(std::fs::read(&p).expect("read"), junk);
+            // Nothing sealed: a new key, written whole and private.
+            let k = load_key(&p, false).expect("remade");
+            assert_eq!(std::fs::read(&p).expect("read"), k);
+            assert_eq!(load_key(&p, true).expect("kept"), k);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(&p).expect("meta").permissions().mode() & 0o777, 0o600);
+            }
+            assert!(!dir.join("state.key.tmp").exists(), "no temp file left");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
