@@ -391,7 +391,7 @@ impl Store {
             d.clients.insert(
                 id.clone(),
                 Client {
-                    name: util::truncate(name.trim(), 80),
+                    name: util::clean_name(name, 80),
                     redirect_uris,
                     created: now(),
                 },
@@ -510,7 +510,7 @@ impl Store {
                     id: id.clone(),
                     person: person.to_string(),
                     client_id: "key".into(),
-                    client_name: format!("Key: {}", util::truncate(name.trim(), 60)),
+                    client_name: format!("Key: {}", util::clean_name(name, 60)),
                     rights,
                     created: t,
                     last_used: 0,
@@ -855,6 +855,18 @@ mod tests {
         assert!(!s.remove_account("ann", "work").expect("remove"));
         s.sync_seeds(&[]).expect("sync");
         assert!(s.accounts_of("ann").is_empty());
+    }
+
+    #[test]
+    fn a_client_name_is_cleaned_before_it_is_stored() {
+        let s = Store::open(None).expect("store");
+        let evil = format!("Claude\r\napproved: FAKE for bob{}", "x".repeat(200));
+        let cid = s.register_client(&evil, vec![]).expect("client");
+        let (a, _) = s.issue("ann", &cid, Rights::all()).expect("issue");
+        let name = s.authenticate(&a).expect("conn").client_name;
+        assert!(!name.contains(['\r', '\n']), "{name:?}");
+        assert_eq!(name.chars().count(), 80);
+        assert!(name.starts_with("Claudeapproved: FAKE"));
     }
 
     #[test]
