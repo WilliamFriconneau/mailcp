@@ -253,6 +253,15 @@ pub const fn opt(name: &'static str, ty: &'static str, desc: &'static str) -> P 
     P(name, ty, desc, false)
 }
 
+/// The parameter of every tool that sends: the same key sent again answers with the first answer and sends nothing.
+pub const fn idempotency() -> P {
+    opt(
+        "idempotency_key",
+        "string",
+        "A unique text for this send (a UUID, say). If the call is repeated with the same key, nothing is sent again",
+    )
+}
+
 pub const fn req(name: &'static str, ty: &'static str, desc: &'static str) -> P {
     P(name, ty, desc, true)
 }

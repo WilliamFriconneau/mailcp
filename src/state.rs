@@ -269,7 +269,44 @@ pub struct AuditEntry {
     pub ok: bool,
     #[serde(default)]
     pub detail: String,
+    /// The idempotency key of a send, if one was given (never recipients or content).
+    #[serde(default)]
+    pub key: String,
 }
+
+/// A consent page that was shown and not yet answered, kept so that a restart does not lose it. The nonce itself is
+/// not kept, only its hash, and the digest binds the client, the return address and the PKCE challenge it was shown for.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StoredConsent {
+    pub person: String,
+    pub expires: i64,
+    pub digest: String,
+}
+
+/// What became of a send with a given key.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct SendRecord {
+    ts: i64,
+    /// Empty while the send is running.
+    result: String,
+}
+
+/// The answer to "may this send start?".
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendStart {
+    /// Nothing was sent with this key: go on.
+    New,
+    /// It was sent already; the answer given then.
+    Done(String),
+    /// Another call with this key is running right now.
+    Running,
+}
+
+const SEND_KEEP: i64 = 7 * 86_400;
+/// A send that did not finish in this time is taken as lost (the program stopped): a new try is allowed.
+const SEND_RUNNING: i64 = 180;
+const MAX_SENDS: usize = 1000;
+const MAX_CONSENTS: usize = 500;
 
 /// How many lines are kept: per connection for tool calls, in all for exchanges of tokens.
 pub const AUDIT_MAX: usize = 200;
@@ -302,6 +339,12 @@ struct Data {
     /// The last exchanges of tokens (and their failures), oldest first.
     #[serde(default)]
     oauth_log: Vec<AuditEntry>,
+    /// Pending consent pages: hash of the nonce -> what was shown.
+    #[serde(default)]
+    consents: HashMap<String, StoredConsent>,
+    /// Sends by key (hash of person, mailbox and key): what stops a send from going out twice.
+    #[serde(default)]
+    sends: HashMap<String, SendRecord>,
 }
 
 pub struct Store {
@@ -747,6 +790,102 @@ impl Store {
             }
             None => false,
         })
+    }
+
+    // ---- consent pages that survive a restart ----
+
+    pub fn put_consent(&self, nonce: &str, c: StoredConsent) -> Res<()> {
+        self.write(|d| {
+            let t = now();
+            d.consents.retain(|_, c| c.expires > t);
+            if d.consents.len() < MAX_CONSENTS {
+                d.consents.insert(sha256_hex(nonce), c);
+            }
+        })
+    }
+
+    /// A consent page still good (not expired), as kept.
+    pub fn consent(&self, nonce: &str) -> Option<StoredConsent> {
+        self.lock()
+            .consents
+            .get(&sha256_hex(nonce))
+            .filter(|c| c.expires > now())
+            .cloned()
+    }
+
+    pub fn drop_consent(&self, nonce: &str) {
+        let _ = self.write(|d| d.consents.remove(&sha256_hex(nonce)));
+    }
+
+    // ---- sends that must not go out twice ----
+
+    fn send_id(person: &str, account: &str, key: &str) -> String {
+        sha256_hex(&format!("{person}\n{account}\n{key}"))
+    }
+
+    /// Reserves the keys of a send. If one of them was sent already, says so (with the answer given then).
+    pub fn send_begin(&self, person: &str, account: &str, keys: &[String]) -> Res<SendStart> {
+        self.write(|d| {
+            let t = now();
+            d.sends.retain(|_, r| r.ts > t - SEND_KEEP);
+            let ids: Vec<String> = keys.iter().map(|k| Self::send_id(person, account, k)).collect();
+            for id in &ids {
+                if let Some(r) = d.sends.get(id) {
+                    if !r.result.is_empty() {
+                        return SendStart::Done(r.result.clone());
+                    }
+                    if r.ts > t - SEND_RUNNING {
+                        return SendStart::Running;
+                    }
+                }
+            }
+            if d.sends.len() + ids.len() > MAX_SENDS
+                && let Some(oldest) = d.sends.iter().min_by_key(|(_, r)| r.ts).map(|(k, _)| k.clone())
+            {
+                d.sends.remove(&oldest);
+            }
+            for id in ids {
+                d.sends.insert(
+                    id,
+                    SendRecord {
+                        ts: t,
+                        result: String::new(),
+                    },
+                );
+            }
+            SendStart::New
+        })
+    }
+
+    /// The send went out: its keys now answer with `result`.
+    pub fn send_done(&self, person: &str, account: &str, keys: &[String], result: &str) {
+        let _ = self.write(|d| {
+            for k in keys {
+                d.sends.insert(
+                    Self::send_id(person, account, k),
+                    SendRecord {
+                        ts: now(),
+                        result: if result.is_empty() {
+                            "sent".into()
+                        } else {
+                            result.to_string()
+                        },
+                    },
+                );
+            }
+        });
+    }
+
+    /// The send failed before anything went out: the keys can be used again.
+    pub fn send_abort(&self, person: &str, account: &str, keys: &[String]) {
+        let _ = self.write(|d| {
+            for k in keys {
+                let id = Self::send_id(person, account, k);
+                if d.sends.get(&id).is_some_and(|r| r.result.is_empty()) {
+                    d.sends.remove(&id);
+                }
+            }
+        });
     }
 
     /// Adds a line to the journal of a connection. A journal that cannot be written never stops a call.

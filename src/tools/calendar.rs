@@ -109,7 +109,8 @@ pub fn tools() -> Vec<Tool> {
             [
                 req("uid", "string", "The uid of the event"),
                 req("attendees", "strings", "Addresses to invite"),
-                opt("message", "string", "A line of text for the mail")
+                opt("message", "string", "A line of text for the mail"),
+                super::idempotency()
             ],
             invite
         ),

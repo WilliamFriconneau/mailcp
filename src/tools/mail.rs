@@ -1,6 +1,6 @@
 //! Mail tools: read, search, draft, send, reply, forward, sort, and the folders.
 
-use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, opt, req};
+use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, idempotency, opt, req};
 use crate::auth::Provider;
 use crate::imap::{self, Imap, Seg, string, t};
 use crate::util::{self, Res};
@@ -120,7 +120,8 @@ pub fn tools() -> Vec<Tool> {
                     "attachments",
                     "attachments",
                     "Files to attach: {name, content_base64, type}"
-                )
+                ),
+                idempotency()
             ],
             send_mail
         ),
@@ -134,7 +135,8 @@ pub fn tools() -> Vec<Tool> {
                 opt("reply_all", "boolean", "Also answer the other recipients"),
                 opt("folder", "string", "Folder of the mail, INBOX by default"),
                 opt("html", "string", "A formatted version of the reply"),
-                opt("attachments", "attachments", "Files to attach")
+                opt("attachments", "attachments", "Files to attach"),
+                idempotency()
             ],
             reply_mail
         ),
@@ -146,7 +148,8 @@ pub fn tools() -> Vec<Tool> {
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "One or more addresses, comma separated"),
                 opt("comment", "string", "A line written above the forwarded mail"),
-                opt("folder", "string", "Folder of the mail, INBOX by default")
+                opt("folder", "string", "Folder of the mail, INBOX by default"),
+                idempotency()
             ],
             forward_mail
         ),
@@ -154,7 +157,7 @@ pub fn tools() -> Vec<Tool> {
             "send_draft",
             Send,
             "Send a draft that is already in Drafts, then remove it from Drafts. Fails, naming it and sending nothing, if a recipient is not a valid address. If the mail is sent but the draft cannot be removed, the answer is a success with a warning: do not send it again.",
-            [req("uid", "string", "The uid of the draft in Drafts")],
+            [req("uid", "string", "The uid of the draft in Drafts"), idempotency()],
             send_draft
         ),
         tool!(

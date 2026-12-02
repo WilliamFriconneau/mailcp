@@ -298,6 +298,20 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         }
         let person = {
             let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
+            // A page shown before a restart: its record was kept, and is read again.
+            if !m.contains_key(nonce.as_str())
+                && let Some(kept) = app.store.consent(nonce)
+            {
+                m.insert(
+                    nonce.clone(),
+                    Consent {
+                        person: kept.person,
+                        expires: kept.expires,
+                        digest: kept.digest,
+                        approved: None,
+                    },
+                );
+            }
             match m.get(nonce.as_str()) {
                 Some(c) if c.expires > now_t && c.digest == bind => {
                     if let Some(location) = &c.approved {
@@ -308,13 +322,15 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 }
                 Some(_) => {
                     m.remove(nonce.as_str());
+                    app.store.drop_consent(nonce);
                     return expired_page(l);
                 }
-                // Unknown: the server restarted since the page was shown (pending approvals are not kept), or the page is old.
+                // Unknown: the page is too old (more than ten minutes) or never existed.
                 None => return expired_page(l),
             }
         };
         if get("decision") != "allow" {
+            app.store.drop_consent(nonce);
             app.consents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -373,6 +389,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone());
         }
+        app.store.drop_consent(nonce);
         eprintln!(
             "approved: {} for {person} ({})",
             util::clean_name(&client.name, 80),
@@ -454,6 +471,15 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 ),
             );
         }
+        // Kept in the state too, so that a restart while the page is open does not lose it.
+        let _ = app.store.put_consent(
+            &nonce,
+            crate::state::StoredConsent {
+                person: person.clone(),
+                expires: now_t + CONSENT_TTL,
+                digest: bind.clone(),
+            },
+        );
         m.insert(
             nonce.clone(),
             Consent {
@@ -664,6 +690,7 @@ fn note_exchange(app: &App, conn: &str, client_id: &str, grant: &str, client: &s
         account: String::new(),
         ok,
         detail: detail.to_string(),
+        key: String::new(),
     });
 }
 
@@ -968,6 +995,92 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("Connexion impossible"));
+    }
+
+    #[test]
+    fn a_consent_page_survives_a_restart_and_an_old_one_is_expired() {
+        let dir = std::env::temp_dir().join(format!("mailcp-consent-{}", util::token()));
+        let make = |dir: &std::path::Path| {
+            let mut cfg = Config::load(None).expect("config");
+            cfg.public_url = "https://mail.example.org".into();
+            App::new(cfg, Store::open(Some(dir.to_path_buf())).expect("store"))
+        };
+        let a = make(&dir);
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        a.store
+            .put_account(crate::state::Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.com".into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("account");
+        let (_, challenge) = pkce();
+        let auth = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s1&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encode("https://claude.ai/api/mcp/auth_callback")
+        );
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        let html = String::from_utf8_lossy(
+            &authorize(
+                &a,
+                &post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public),
+            )
+            .body,
+        )
+        .into_owned();
+        let nonce = html
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("nonce")
+            .to_string();
+        let approve = format!(
+            "{auth}&nonce={nonce}&decision=allow&level=full&area_mail=1&area_calendar=1&area_contacts=1&acct_home=1"
+        );
+        drop(a);
+        // The server restarts: a new App on the same state, with no memory of the page.
+        let b = make(&dir);
+        assert!(b.consents.lock().expect("lock").is_empty());
+        let r = authorize(&b, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(r.status, 302, "{}", String::from_utf8_lossy(&r.body));
+        assert!(r.headers.iter().any(|(k, v)| k == "Location" && v.contains("code=")));
+        // An approved page is not valid again after another restart (no second code).
+        drop(b);
+        let c = make(&dir);
+        let r = authorize(&c, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(r.status, 400);
+        assert!(String::from_utf8_lossy(&r.body).contains("expired"));
+        // A page past its time is expired for real.
+        c.store
+            .put_consent(
+                "old-nonce",
+                crate::state::StoredConsent {
+                    person: "ann".into(),
+                    expires: now() - 1,
+                    digest: "x".into(),
+                },
+            )
+            .expect("put");
+        assert!(c.store.consent("old-nonce").is_none());
+        let late = format!("{auth}&nonce=old-nonce&decision=allow&level=full&area_mail=1&all=1");
+        assert_eq!(
+            authorize(&c, &post("/oauth/authorize", &late, Origin::Public)).status,
+            400
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

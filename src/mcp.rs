@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::http::{Req, Resp};
-use crate::state::{Account, AuditEntry, Connection, Level};
+use crate::state::{Account, AuditEntry, Connection, Level, SendStart};
 use crate::tools::{self, Args, Kind, Tool};
 use crate::util::Res;
 use serde_json::{Value, json};
@@ -182,7 +182,8 @@ fn pick(app: &App, conn: &Connection, wanted: Option<&str>) -> Res<Account> {
 
 /// Notes one call in the journal of the connection: the tool, the mailbox and the outcome, never the arguments or what
 /// came back. A tool name the server does not have is written as `?`.
-fn journal(app: &App, conn: &Connection, tool: &str, account: &str, result: Value, detail: &str) -> Value {
+fn journal(app: &App, conn: &Connection, call: (&str, &str, &str), result: Value, detail: &str) -> Value {
+    let (tool, account, key) = call;
     let ok = result["isError"] != json!(true);
     app.store.record_call(AuditEntry {
         ts: crate::state::now(),
@@ -192,7 +193,8 @@ fn journal(app: &App, conn: &Connection, tool: &str, account: &str, result: Valu
         tool: tool.to_string(),
         account: account.to_string(),
         ok,
-        detail: if ok { String::new() } else { detail.to_string() },
+        detail: detail.to_string(),
+        key: key.to_string(),
     });
     result
 }
@@ -212,23 +214,23 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
             })
             .collect();
         let r = text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
-        return journal(app, conn, name, "", r, "");
+        return journal(app, conn, (name, "", ""), r, "");
     }
     let Some(tool) = registry().iter().find(|t| t.name == name) else {
         let r = text_result(format!("unknown tool: {name}"), true);
-        return journal(app, conn, "?", "", r, "unknown-tool");
+        return journal(app, conn, ("?", "", ""), r, "unknown-tool");
     };
     if !allowed(tool, conn) {
         let r = text_result(
             format!("this connection may not use {name}: its owner did not grant it"),
             true,
         );
-        return journal(app, conn, name, "", r, "not-granted");
+        return journal(app, conn, (name, "", ""), r, "not-granted");
     }
     let a = Args(&args);
     let account = match pick(app, conn, a.str("account")) {
         Ok(x) => x,
-        Err(e) => return journal(app, conn, name, "", text_result(e, true), "no-mailbox"),
+        Err(e) => return journal(app, conn, (name, "", ""), text_result(e, true), "no-mailbox"),
     };
     // A calendar subscription only has what reads calendars: everything else says why it does not apply.
     if account.is_ics() && !ICS_TOOLS.contains(&name) {
@@ -240,7 +242,7 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
             ),
             true,
         );
-        return journal(app, conn, name, &account.id, r, "read-only-calendar");
+        return journal(app, conn, (name, &account.id, ""), r, "read-only-calendar");
     }
     eprintln!("tool {name} by {} on {}", conn.person, account.id);
     let mut mb = app.mailbox(&account);
@@ -256,7 +258,53 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
             .collect();
     }
     if let Some(e) = &mb.setup_error {
-        return journal(app, conn, name, &account.id, text_result(e.clone(), true), "setup");
+        return journal(
+            app,
+            conn,
+            (name, &account.id, ""),
+            text_result(e.clone(), true),
+            "setup",
+        );
+    }
+    // A send goes out once per key: the key the assistant gave, and for a draft the draft itself. A call that comes again
+    // with one of them is answered with the first answer and sends nothing.
+    let key = if tool.kind == Kind::Send {
+        crate::util::clean_name(a.str("idempotency_key").unwrap_or(""), 100)
+    } else {
+        String::new()
+    };
+    let mut keys: Vec<String> = Vec::new();
+    if !key.is_empty() {
+        keys.push(format!("key:{key}"));
+    }
+    if name == "send_draft"
+        && let Some(uid) = a.int("uid")
+    {
+        keys.push(format!("draft:{uid}"));
+    }
+    let call_id = (name, account.id.as_str(), key.as_str());
+    if !keys.is_empty() {
+        match app.store.send_begin(&conn.person, &account.id, &keys) {
+            Ok(SendStart::New) => {}
+            Ok(SendStart::Done(first)) => {
+                let r = text_result(
+                    format!("Already sent: nothing was sent again. The first answer was: {first}"),
+                    false,
+                );
+                return journal(app, conn, call_id, r, "duplicate");
+            }
+            Ok(SendStart::Running) => {
+                let r = text_result(
+                    "A send with this key is running right now: wait, and do not send it again.".into(),
+                    true,
+                );
+                return journal(app, conn, call_id, r, "running");
+            }
+            Err(_) => {
+                let r = text_result("the send was not started: the state could not be saved".into(), true);
+                return journal(app, conn, call_id, r, "storage");
+            }
+        }
     }
     let (r, detail) = match (tool.run)(&mb, &a) {
         Ok(Value::String(s)) => (text_result(s, false), ""),
@@ -266,7 +314,16 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
         ),
         Err(e) => (text_result(e, true), "failed"),
     };
-    journal(app, conn, name, &account.id, r, detail)
+    if !keys.is_empty() {
+        if r["isError"] == json!(true) {
+            app.store.send_abort(&conn.person, &account.id, &keys);
+        } else {
+            let first = r["content"][0]["text"].as_str().unwrap_or("");
+            app.store
+                .send_done(&conn.person, &account.id, &keys, &crate::util::truncate(first, 500));
+        }
+    }
+    journal(app, conn, call_id, r, detail)
 }
 
 #[cfg(test)]
@@ -447,6 +504,86 @@ mod tests {
                 .iter()
                 .all(|e| !format!("{e:?}").contains("team.ics"))
         );
+    }
+
+    #[test]
+    fn a_send_with_a_key_goes_out_once_and_a_draft_goes_out_once() {
+        let app = crate::app::App::new(
+            crate::config::Config::load(None).expect("config"),
+            crate::state::Store::open(None).expect("store"),
+        );
+        app.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.com".into(),
+                password: "pw".into(),
+                ..Account::default()
+            })
+            .expect("put");
+        let c = Connection {
+            person: "ann".into(),
+            rights: Rights::all(),
+            ..conn(&[], false)
+        };
+        let text = |r: &Value| r["content"][0]["text"].as_str().unwrap_or("").to_string();
+        // The first answer, as if the send had gone out with these keys.
+        let k = vec!["key:k-1".to_string()];
+        assert_eq!(app.store.send_begin("ann", "home", &k).expect("begin"), SendStart::New);
+        assert_eq!(
+            app.store.send_begin("ann", "home", &k).expect("again"),
+            SendStart::Running
+        );
+        app.store.send_done("ann", "home", &k, "mail sent to bob@example.com");
+        let r = call(
+            &app,
+            &c,
+            &json!({"name": "send_mail", "arguments": {"to": "bob@example.com", "subject": "s", "body": "b", "idempotency_key": "k-1"}}),
+        );
+        assert_eq!(r["isError"], json!(false));
+        assert!(
+            text(&r).contains("nothing was sent again") && text(&r).contains("mail sent to"),
+            "{}",
+            text(&r)
+        );
+        // The same key on another mailbox of the same person, or another person, is another send.
+        assert_eq!(
+            app.store.send_begin("ann", "work", &k).expect("other box"),
+            SendStart::New
+        );
+        assert_eq!(
+            app.store.send_begin("bob", "home", &k).expect("other person"),
+            SendStart::New
+        );
+        // A draft already sent is not sent again, with or without a key.
+        app.store.send_done(
+            "ann",
+            "home",
+            &["draft:7".to_string()],
+            "draft sent to bob@example.com.",
+        );
+        for args in [json!({"uid": "7"}), json!({"uid": "7", "idempotency_key": "fresh"})] {
+            let r = call(&app, &c, &json!({"name": "send_draft", "arguments": args}));
+            assert!(text(&r).contains("nothing was sent again"), "{}", text(&r));
+        }
+        // A failed send frees its key.
+        let k2 = vec!["key:k-2".to_string()];
+        assert_eq!(app.store.send_begin("ann", "home", &k2).expect("begin"), SendStart::New);
+        app.store.send_abort("ann", "home", &k2);
+        assert_eq!(app.store.send_begin("ann", "home", &k2).expect("retry"), SendStart::New);
+        // The journal keeps the key, the mailbox and the outcome, no recipient.
+        let j = app.store.journal_of("c", "x");
+        assert_eq!(
+            (j[1].key.as_str(), j[1].detail.as_str(), j[1].account.as_str()),
+            ("", "duplicate", "home")
+        );
+        assert!(j.iter().any(|e| e.key == "k-1" && e.detail == "duplicate"));
+        assert!(!format!("{j:?}").contains("bob@example.com"));
+        // The tools that send all offer the key.
+        for t in ["send_mail", "reply_mail", "forward_mail", "send_draft", "invite"] {
+            let tool = registry().iter().find(|x| x.name == t).expect(t);
+            assert!(tool.schema(false)["properties"]["idempotency_key"].is_object(), "{t}");
+        }
     }
 
     #[test]

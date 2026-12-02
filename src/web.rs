@@ -759,10 +759,27 @@ fn audit_block(app: &App, l: Lang, c: &Connection) -> String {
                 }
             )
         };
+        let outcome = if e.ok && e.detail == "duplicate" {
+            format!(
+                "<span class=ok>{}</span>",
+                l.t("OK, déjà envoyé : rien renvoyé", "OK, already sent: nothing sent again")
+            )
+        } else {
+            outcome
+        };
         rows.push_str(&format!(
-            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td><code>{}</code>{}</td><td>{}</td><td>{}</td></tr>",
             datetime_s(e.ts),
             html_escape(&e.tool),
+            if e.key.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " <span class=mute>{} <code>{}</code></span>",
+                    l.t("clé", "key"),
+                    html_escape(&e.key)
+                )
+            },
             html_escape(&e.account),
             outcome
         ));
@@ -2188,6 +2205,31 @@ mod tests {
         let r = handle(&a, &req("POST", "/accounts/test", "id=team", ann()));
         assert!(body(&r).contains("Agenda lu"), "{}", body(&r));
         assert!(!body(&r).contains("SECRET-TOKEN"));
+    }
+
+    #[test]
+    fn the_log_of_a_connection_shows_sends_with_their_key_and_no_recipient() {
+        let a = app();
+        put(&a, "ann", "Home", "ann@example.org");
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        a.store.issue("ann", &cid, Rights::all()).expect("issue");
+        let conn = a.store.connections_of("ann", false).remove(0);
+        a.store.record_call(crate::state::AuditEntry {
+            ts: now(),
+            conn: conn.id.clone(),
+            client: "Claude".into(),
+            client_id: cid.clone(),
+            tool: "send_mail".into(),
+            account: "home".into(),
+            ok: true,
+            detail: String::new(),
+            key: "key-123".into(),
+        });
+        let html = page(&a, "ann");
+        assert!(
+            html.contains("send_mail") && html.contains("<code>key-123</code>") && html.contains("Journal d'activité"),
+            "{html}"
+        );
     }
 
     #[test]
