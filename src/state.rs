@@ -148,6 +148,11 @@ struct Token {
     expires: i64,
 }
 
+/// Where a secret is kept, as the associated data of its encryption: the account and the field.
+fn place(person: &str, id: &str, field: &str) -> String {
+    format!("account/{person}/{id}/{field}")
+}
+
 #[derive(Serialize, Deserialize, Default, Debug)]
 struct Data {
     accounts: Vec<Account>,
@@ -205,13 +210,12 @@ impl Store {
             // Secrets are clear in memory; one still in clear in the file (an earlier version) is sealed by
             // the rewrite that follows.
             for a in &mut data.accounts {
-                migrate |= (!a.password.is_empty() && !seal::is_sealed(&a.password))
-                    || a.oauth
-                        .as_ref()
-                        .is_some_and(|l| !l.refresh_token.is_empty() && !seal::is_sealed(&l.refresh_token));
-                a.password = seal::unseal(&k, &a.password)?;
+                migrate |= seal::needs_rewrite(&a.password)
+                    || a.oauth.as_ref().is_some_and(|l| seal::needs_rewrite(&l.refresh_token));
+                a.password = seal::unseal(&k, &place(&a.person, &a.id, "password"), &a.password)?;
+                let (person, id) = (a.person.clone(), a.id.clone());
                 if let Some(l) = a.oauth.as_mut() {
-                    l.refresh_token = seal::unseal(&k, &l.refresh_token)?;
+                    l.refresh_token = seal::unseal(&k, &place(&person, &id, "refresh_token"), &l.refresh_token)?;
                 }
             }
             key = Some(k);
@@ -239,11 +243,16 @@ impl Store {
         let mut value = serde_json::to_value(d).map_err(|e| e.to_string())?;
         if let Some(key) = &self.key {
             for a in value["accounts"].as_array_mut().into_iter().flatten() {
+                let (person, id) = (
+                    a["person"].as_str().unwrap_or("").to_string(),
+                    a["id"].as_str().unwrap_or("").to_string(),
+                );
                 if let Some(pw) = a["password"].as_str().map(str::to_string) {
-                    a["password"] = serde_json::Value::String(seal::seal(key, &pw)?);
+                    a["password"] = serde_json::Value::String(seal::seal(key, &place(&person, &id, "password"), &pw)?);
                 }
                 if let Some(t) = a["oauth"]["refresh_token"].as_str().map(str::to_string) {
-                    a["oauth"]["refresh_token"] = serde_json::Value::String(seal::seal(key, &t)?);
+                    a["oauth"]["refresh_token"] =
+                        serde_json::Value::String(seal::seal(key, &place(&person, &id, "refresh_token"), &t)?);
                 }
             }
         }
@@ -715,7 +724,7 @@ mod tests {
         s.put_account(secret_account()).expect("put");
         s.set_refresh_token("ann", "gmail", "1//rotated-fake").expect("rotate");
         let raw = std::fs::read_to_string(dir.join("state.json")).expect("file");
-        assert!(raw.contains("enc:v1:"));
+        assert!(raw.contains("enc:v2:"));
         for clear in ["app-password-fake", "1//refresh-fake", "1//rotated-fake"] {
             assert!(!raw.contains(clear), "{clear} must not be in the file");
         }
@@ -737,7 +746,7 @@ mod tests {
         let s = Store::open(Some(dir.clone())).expect("open");
         assert_eq!(s.account("ann", "home").expect("a").password, "old-clear-password");
         let raw = std::fs::read_to_string(dir.join("state.json")).expect("file");
-        assert!(!raw.contains("old-clear-password") && raw.contains("enc:v1:"));
+        assert!(!raw.contains("old-clear-password") && raw.contains("enc:v2:"));
         assert!(dir.join("state.key").exists());
         drop(s);
         assert_eq!(
@@ -748,6 +757,44 @@ mod tests {
                 .password,
             "old-clear-password"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_first_version_secret_is_read_then_rewritten_bound_to_its_account_and_field() {
+        let dir = temp("aad");
+        let key = seal::load_key(&dir.join("state.key"), false).expect("key");
+        let mut ann = acct("ann", "Home");
+        ann.id = "home".into();
+        ann.password = seal::seal_v1(&key, "pw-ann-fake");
+        let mut bob = acct("bob", "Home");
+        bob.id = "home".into();
+        bob.password = "pw-bob-fake".into();
+        let raw = |accounts| {
+            serde_json::to_string(&Data {
+                accounts,
+                ..Data::default()
+            })
+            .expect("json")
+        };
+        std::fs::write(dir.join("state.json"), raw(vec![ann.clone(), bob])).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        assert_eq!(s.account("ann", "home").expect("a").password, "pw-ann-fake");
+        drop(s);
+        // Rewritten: no first-version value is left, and the secrets still read back.
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!file.contains("enc:v1:") && file.contains("enc:v2:"));
+        let again = Store::open(Some(dir.clone())).expect("again");
+        assert_eq!(again.account("ann", "home").expect("a").password, "pw-ann-fake");
+        assert_eq!(again.account("bob", "home").expect("b").password, "pw-bob-fake");
+        drop(again);
+        // Ann's sealed password pasted into bob's account (same id, other person) does not open.
+        let mut d: serde_json::Value = serde_json::from_str(&file).expect("json");
+        let ann_pw = d["accounts"][0]["password"].clone();
+        d["accounts"][1]["password"] = ann_pw;
+        std::fs::write(dir.join("state.json"), d.to_string()).expect("write");
+        let e = Store::open(Some(dir.clone())).err().expect("does not open");
+        assert!(e.contains("cannot be decrypted"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

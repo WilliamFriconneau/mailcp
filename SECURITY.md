@@ -26,7 +26,7 @@ Revoking a connection invalidates its tokens at once.
 
 The state file (`state.json` under the data directory, mode 0600) holds the mailbox logins and only hashes of tokens,
 codes and invitations. The **passwords and the refresh tokens of Google and Microsoft accounts are encrypted** in it
-with XChaCha20-Poly1305 (each value is written `enc:v1:<base64>`), under a random 32-byte key kept in
+with XChaCha20-Poly1305 (each value is written `enc:v2:<base64>`, bound to its account and field; the older `enc:v1:` is still read and rewritten), under a random 32-byte key kept in
 `/data/state.key`, created at the first start with mode 0600.
 
 - **The key is in `/data`, so it is in the Home Assistant add-on backups.** A restore brings it back together with
