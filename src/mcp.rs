@@ -22,12 +22,10 @@ fn registry() -> &'static [Tool] {
 fn allowed(t: &Tool, c: &Connection) -> bool {
     let r = &c.rights;
     r.areas.iter().any(|a| a == t.area)
-        && match (t.kind, r.level()) {
-            (Kind::Read, _) => true,
-            (Kind::Write, Level::Drafts | Level::Full) => true,
-            (Kind::Send, Level::Full) => true,
-            _ => false,
-        }
+        && matches!(
+            (t.kind, r.level()),
+            (Kind::Read, _) | (Kind::Write, Level::Drafts | Level::Full) | (Kind::Send, Level::Full)
+        )
 }
 
 /// Tools that delete or discard something (or change many items at once): clients may ask for confirmation.

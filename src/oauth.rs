@@ -13,7 +13,7 @@
 use crate::app::{App, Consent};
 use crate::http::{Origin, Req, Resp};
 use crate::i18n::Lang;
-use crate::state::{ACCESS_TTL, CODE_TTL, Code, Rights, now};
+use crate::state::{ACCESS_TTL, CODE_TTL, Code, now};
 use crate::util::{self, html_escape, percent_encode, sha256_hex};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -151,6 +151,30 @@ fn error_page(l: Lang, status: u16, message: &str) -> Resp {
     r
 }
 
+/// The approval page is too old, or the server restarted since it was shown: nothing is lost, the assistant asks again.
+fn expired_page(l: Lang) -> Resp {
+    let title = l.t("Demande expirée", "Request expired");
+    Resp::html(
+        400,
+        crate::web::shell(
+            l,
+            title,
+            &format!(
+                "<h1>{title}</h1><div class=who><p>{}</p><p class=hint>{}</p></div>",
+                l.t(
+                    "La demande a expiré, relancez la connexion depuis votre assistant.",
+                    "The request has expired: start the connection again from your assistant.",
+                ),
+                l.t(
+                    "Cela arrive quand la page est restée ouverte longtemps ou que le serveur a redémarré. Rien n'a été autorisé.",
+                    "This happens when the page stayed open for a long time or the server restarted. Nothing was allowed.",
+                ),
+            ),
+        ),
+    )
+    .with("Vary", "Accept-Language")
+}
+
 /// The fields of the authorization request that travel with the page.
 const FIELDS: [&str; 7] = [
     "response_type",
@@ -284,25 +308,10 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 }
                 Some(_) => {
                     m.remove(nonce.as_str());
-                    return error_page(
-                        l,
-                        400,
-                        l.t(
-                            "Cette page a expiré. Recommencez depuis votre assistant.",
-                            "This page has expired. Start again from your assistant.",
-                        ),
-                    );
+                    return expired_page(l);
                 }
-                None => {
-                    return error_page(
-                        l,
-                        403,
-                        l.t(
-                            "Cette autorisation n'est plus disponible.",
-                            "This approval is no longer available.",
-                        ),
-                    );
-                }
+                // Unknown: the server restarted since the page was shown (pending approvals are not kept), or the page is old.
+                None => return expired_page(l),
             }
         };
         if get("decision") != "allow" {
@@ -322,7 +331,10 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                     &client.name,
                     &q,
                     nonce,
-                    &format!("<p class=bad><b>{}</b></p>", html_escape(&e)),
+                    Some((
+                        format!("<div class=\"note err\" role=alert>{}</div>", html_escape(&e)),
+                        crate::web::Choice::from_form(&q, &app.store.accounts_of(&person)),
+                    )),
                 );
             }
         };
@@ -452,7 +464,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             },
         );
     }
-    consent_page(app, l, &person, &client.name, &q, &nonce, "")
+    consent_page(app, l, &person, &client.name, &q, &nonce, None)
 }
 
 fn hidden(q: &std::collections::HashMap<String, String>) -> String {
@@ -502,8 +514,8 @@ fn origin_of(uri: &str) -> Option<String> {
     ok.then(|| format!("{scheme}://{host}"))
 }
 
-/// The consent page: one choice, Allow or Refuse. Access is full by default; the restrictions (areas, read only,
-/// mailboxes) are in the advanced settings, folded, and still sent with the form.
+/// The consent page: who asks, what they would be allowed to do (every tool, every area by default, mailboxes to
+/// choose), and two buttons. The level, the zones and the mailboxes are the same form as on the page of the owner.
 fn consent_page(
     app: &App,
     l: Lang,
@@ -511,36 +523,39 @@ fn consent_page(
     client: &str,
     q: &std::collections::HashMap<String, String>,
     nonce: &str,
-    note: &str,
+    retry: Option<(String, crate::web::Choice)>,
 ) -> Resp {
     let mine = app.store.accounts_of(person);
-    let fields = crate::web::rights_fields(l, &Rights::default(), &mine);
+    // After a refused form: what was wrong, and the choices as they were ticked.
+    let (note, choice) = retry.unwrap_or_else(|| (String::new(), crate::web::Choice::fresh()));
+    let fields = crate::web::rights_fields(l, &choice, &mine);
     consent_resp_for(
         l,
         q.get("redirect_uri").map(String::as_str).unwrap_or(""),
-        l.t("Connexion", "Connect"),
+        l.t("Autoriser une connexion", "Allow a connection"),
         &format!(
-            "<h1>{title}</h1><p>{ask}</p>{note}\
-             <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">\
-             <details class=adv><summary>{adv}</summary>{fields}</details>\
+            "<h1>{title}</h1>\
+             <div class=who><div class=hint>{app_label}</div><div class=cname>{c}</div>\
+             <p>{ask}</p></div>{note}\
+             <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{fields}\
              <div class=actions><button name=decision value=allow>{allow}</button><button class=plain name=decision value=deny>{refuse}</button></div></form>\
              <p class=hint>{revoke}</p>",
-            title = crate::tr!(l, "Connecter {}", "Connect {}", html_escape(client)),
+            title = l.t("Autoriser une connexion", "Allow a connection"),
+            app_label = l.t("Application qui demande l'accès", "Application asking for access"),
+            c = html_escape(client),
             ask = crate::tr!(
                 l,
-                "<b>{c}</b> demande à utiliser les mails, agendas et contacts de <b>{p}</b>, avec tous les droits : c'est l'assistant qui autorise ou interdit chaque outil de son côté. Pour restreindre cette connexion, ouvrez les réglages avancés.",
-                "<b>{c}</b> asks to use the mail, calendars and contacts of <b>{p}</b>, with every right: the assistant allows or refuses each tool on its side. To restrict this connection, open the advanced settings.",
-                c = html_escape(client),
+                "Elle veut utiliser les mails, agendas, tâches et contacts de <b>{p}</b>. Choisissez ce qu'elle peut faire, puis autorisez ou refusez.",
+                "It wants to use the mail, calendars, tasks and contacts of <b>{p}</b>. Choose what it may do, then allow or refuse.",
                 p = html_escape(person)
             ),
             hidden = hidden(q),
             nonce = html_escape(nonce),
-            adv = l.t("Réglages avancés", "Advanced settings"),
             allow = l.t("Autoriser", "Allow"),
             refuse = l.t("Refuser", "Refuse"),
             revoke = l.t(
-                "Vous pouvez révoquer cette connexion à tout moment depuis la page de ce serveur.",
-                "You can revoke this connection at any time from the page of this server."
+                "Vous pourrez modifier ou révoquer cette connexion à tout moment depuis la page de ce serveur.",
+                "You can change or revoke this connection at any time from the page of this server."
             ),
         ),
     )
@@ -614,6 +629,7 @@ fn exchange(app: &App, req: &Req) -> Resp {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::state::Rights;
     use crate::state::Store;
     use std::collections::HashMap;
 
@@ -741,7 +757,7 @@ mod tests {
         assert_eq!(
             conn.rights,
             Rights {
-                areas: vec!["mail".into(), "calendar".into()],
+                areas: vec!["mail".into(), "calendar".into(), "contacts".into()],
                 read_only: true,
                 accounts: vec!["home".into()]
             }
@@ -775,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn an_assistant_connection_has_full_access_by_default_and_the_restrictions_are_folded() {
+    fn an_assistant_connection_has_every_tool_by_default_and_must_name_a_mailbox() {
         let a = app();
         a.store
             .put_account(crate::state::Account {
@@ -809,34 +825,45 @@ mod tests {
         req.headers.remove("accept-language");
         let html = String::from_utf8_lossy(&authorize(&a, &req).body).into_owned();
         assert!(html.contains("<html lang=fr>") && html.contains("Autoriser") && html.contains("Refuser"));
-        // Every right is ticked but read only, and the choices are inside the folded advanced settings.
-        let adv = html.find("<details class=adv>").expect("advanced settings");
+        // Every tool by default: the full level and every area ticked, and no mailbox chosen yet.
         for want in [
+            "name=level value=full checked",
             "name=area_mail value=1 checked",
-            "name=area_send value=1 checked",
             "name=area_calendar value=1 checked",
             "name=area_contacts value=1 checked",
-            "name=all value=1 checked",
         ] {
-            assert!(
-                html.find(want).expect(want) > adv,
-                "{want} is inside the advanced settings"
-            );
+            assert!(html.contains(want), "{want}");
         }
-        assert!(!html.contains("name=readonly value=1 checked"));
+        assert!(html.contains("name=level value=drafts>") && html.contains("name=level value=readonly>"));
+        assert!(
+            !html.contains("name=all value=1 checked"),
+            "all mailboxes is not ticked by default"
+        );
         assert!(
             !html.contains("name=acct_home value=1 checked"),
-            "all mailboxes, not one by one"
+            "no mailbox is ticked by default"
         );
-        // Allow, as a browser sends the folded form: the connection can do everything.
+        assert!(
+            html.contains("Lecture seule") && html.contains("Brouillons sans envoi") && html.contains("Tout (lecture")
+        );
         let nonce = html
             .split("name=nonce value=\"")
             .nth(1)
             .and_then(|s| s.split('"').next())
             .expect("nonce")
             .to_string();
+        // Allowing with no mailbox ticked is refused, with a clear message, and the page is shown again with the choices.
+        let none = format!("{auth}&nonce={nonce}&decision=allow&level=drafts&area_mail=1");
+        let r = authorize(&a, &post("/oauth/authorize", &none, Origin::Public));
+        assert_eq!(r.status, 200);
+        let again = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(again.contains("Tick at least one mailbox"), "{again}");
+        assert!(
+            again.contains("name=level value=drafts checked") && !again.contains("name=area_calendar value=1 checked")
+        );
+        // Allow with one mailbox ticked (the nonce is still good): full access to that mailbox.
         let approve = format!(
-            "{auth}&nonce={nonce}&decision=allow&area_mail=1&area_send=1&area_calendar=1&area_contacts=1&all=1"
+            "{auth}&nonce={nonce}&decision=allow&level=full&area_mail=1&area_calendar=1&area_contacts=1&acct_home=1"
         );
         let r = authorize(&a, &post("/oauth/authorize", &approve, Origin::Public));
         assert_eq!(r.status, 302);
@@ -852,7 +879,40 @@ mod tests {
             .and_then(|s| s.split('&').next())
             .expect("code");
         let stored = a.store.take_code(code).expect("store").expect("code");
-        assert!(stored.rights.is_full(), "{:?}", stored.rights);
+        assert_eq!(stored.rights.level(), crate::state::Level::Full);
+        assert_eq!(stored.rights.accounts, vec!["home"], "{:?}", stored.rights);
+    }
+
+    #[test]
+    fn an_unknown_approval_after_a_restart_is_a_clear_page_not_an_error() {
+        let a = app();
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let form = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s&code_challenge={}&code_challenge_method=S256&nonce=unknown&decision=allow&level=full&area_mail=1&all=1",
+            percent_encode("https://claude.ai/api/mcp/auth_callback"),
+            "a".repeat(43)
+        );
+        let mut req = post("/oauth/authorize", &form, Origin::Public);
+        req.headers.remove("accept-language");
+        let r = authorize(&a, &req);
+        let html = String::from_utf8_lossy(&r.body).into_owned();
+        assert_eq!(r.status, 400);
+        assert!(
+            html.contains("La demande a expiré, relancez la connexion depuis votre assistant"),
+            "{html}"
+        );
+        assert!(!html.contains("Connexion impossible"));
     }
 
     #[test]

@@ -687,11 +687,7 @@ impl Store {
     }
 
     /// Changes what a connection may do. It applies at once: rights are read at every call.
-    pub fn update_rights(&self, conn_id: &str, rights: Rights) -> Res<bool> {
-        self.update_connection(conn_id, None, rights)
-    }
-
-    /// Like `update_rights`, and renames the connection when a name is given (an empty one goes back to the name of
+    /// Changes the rights of a connection, and renames it when a name is given (an empty one goes back to the name of
     /// the client).
     pub fn update_connection(&self, conn_id: &str, label: Option<&str>, rights: Rights) -> Res<bool> {
         self.write(|d| match d.connections.get_mut(conn_id) {

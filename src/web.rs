@@ -12,7 +12,7 @@ use crate::http::{Origin, Req, Resp};
 use crate::i18n::Lang;
 use crate::imap::Imap;
 use crate::provider::{self, Kind, Servers, Source};
-use crate::state::{AREAS, Account, Connection, OAuthLink, Rights, now};
+use crate::state::{Account, Connection, Level, OAuthLink, Rights, ZONES, now};
 use crate::tr;
 use crate::util::{html_escape, truncate};
 use chrono::TimeZone;
@@ -56,8 +56,19 @@ details.adv{margin-top:1rem;border-top:1px solid var(--line);padding-top:.35rem}
 .confirm{border:2px solid var(--bad)}.result ul{margin:.4rem 0 0;padding-left:1.2rem}\
 code,.code{font:1rem ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}\
 .code{display:block;padding:.6rem;border:1px dashed var(--field);border-radius:8px;margin:.5rem 0}\
-.needsw{transition:opacity .15s}form:has(input[name=readonly]:checked) .needsw{opacity:.5;text-decoration:line-through}\
-.sub{margin-left:1.8rem}";
+.sub{margin-left:1.8rem}\
+fieldset{border:0;margin:1.1rem 0 0;padding:0;min-width:0}legend{font-weight:650;padding:0;margin-bottom:.2rem}\
+label.opt{display:flex;gap:.7rem;align-items:flex-start;font-weight:400;border:1px solid var(--line);border-radius:10px;padding:.65rem .8rem;margin:.4rem 0;cursor:pointer}\
+label.opt:has(input:checked){border-color:var(--acc);box-shadow:inset 0 0 0 1px var(--acc)}label.opt .mute{display:block}\
+input[type=radio]{width:1.25rem;height:1.25rem;flex:none;margin:.15rem 0 0;accent-color:var(--acc)}\
+.zones,.boxlist{transition:opacity .15s}.only-ro{display:none}\
+.rights:has(input[name=level][value=readonly]:checked) .zones{opacity:.45;filter:grayscale(1);pointer-events:none}\
+.rights:has(input[name=level][value=readonly]:checked) .zones .only-ro{display:block}\
+.rights:has(input[name=all]:checked) .boxlist{opacity:.45;filter:grayscale(1);pointer-events:none}\
+.sum{display:none;margin-top:1rem;padding:.6rem .8rem;border-radius:10px;background:var(--okbg);color:var(--fg)}\
+.rights:has(input[name=level][value=full]:checked) .s-full,.rights:has(input[name=level][value=drafts]:checked) .s-drafts,.rights:has(input[name=level][value=readonly]:checked) .s-readonly{display:block}\
+.who{border:1px solid var(--line);border-radius:12px;padding:.8rem 1rem;margin:.75rem 0;background:var(--card)}\
+.cname{font-size:1.4rem;font-weight:700;line-height:1.25;overflow-wrap:anywhere}";
 
 /// The frame of every page.
 pub fn shell(l: Lang, title: &str, body: &str) -> String {
@@ -102,14 +113,6 @@ fn ago(l: Lang, ts: i64) -> String {
     }
 }
 
-fn date(ts: i64) -> String {
-    chrono::Utc
-        .timestamp_opt(ts, 0)
-        .single()
-        .map(|d| d.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
-}
-
 fn provider_name(l: Lang, a: &Account) -> String {
     match &a.oauth {
         Some(link) => Provider::parse(&link.provider)
@@ -119,155 +122,283 @@ fn provider_name(l: Lang, a: &Account) -> String {
     }
 }
 
-/// What a connection may do, in a few words.
-fn rights_summary(l: Lang, r: &Rights) -> String {
-    if r.is_full() {
-        return l.t("Accès complet", "Full access").into();
-    }
-    let names: Vec<&str> = r
-        .areas
+/// What a connection may do, in a few words; `boxes` names the mailboxes it reaches (all of them when empty).
+fn rights_summary(l: Lang, r: &Rights, boxes: &[String]) -> String {
+    let level = match r.level() {
+        Level::Full => l.t("Tout (lecture, brouillons, envoi)", "Everything (read, drafts, send)"),
+        Level::Drafts => l.t("Brouillons sans envoi", "Drafts, no sending"),
+        Level::ReadOnly => l.t("Lecture seule", "Read only"),
+    };
+    let zones: Vec<&str> = r
+        .zones()
         .iter()
-        .map(|a| match a.as_str() {
+        .map(|z| match *z {
             "mail" => l.t("courrier", "mail"),
-            "send" => l.t("envoi", "sending"),
             "calendar" => l.t("agendas et tâches", "calendars and tasks"),
-            "contacts" => l.t("contacts", "contacts"),
-            _ => "?",
+            _ => l.t("contacts", "contacts"),
         })
         .collect();
-    let areas = if names.is_empty() {
-        l.t("rien", "nothing").to_string()
+    let zones = if zones.len() == ZONES.len() || r.read_only {
+        l.t("toutes les zones", "all areas").to_string()
+    } else if zones.is_empty() {
+        l.t("aucune zone", "no area").to_string()
     } else {
-        names.join(", ")
-    };
-    let ro = if r.read_only {
-        l.t(", lecture seule", ", read only")
-    } else {
-        ""
+        zones.join(", ")
     };
     let boxes = if r.accounts.is_empty() {
         l.t("toutes les boîtes", "all mailboxes").to_string()
-    } else {
+    } else if boxes.is_empty() {
         tr!(l, "{} boîte(s)", "{} mailbox(es)", r.accounts.len())
+    } else {
+        boxes.join(", ")
     };
-    tr!(
-        l,
-        "Accès limité : {areas}{ro} ; {boxes}",
-        "Limited access: {areas}{ro}; {boxes}"
-    )
+    format!("{level} · {zones} · {boxes}")
 }
 
-/// The rights part of a form: areas, read only, mailboxes. The same names serve the consent page, the edit form of a
-/// connection and the key form, and `rights_from_form` reads them back. It is shown in the advanced settings only: a
-/// new connection has full access unless its owner restricts it here.
-pub fn rights_fields(l: Lang, r: &Rights, accounts: &[Account]) -> String {
-    let rows = [
+/// What the rights form shows ticked. A new connection starts with every tool and no mailbox chosen: the person
+/// must pick the mailboxes it reaches.
+pub struct Choice {
+    pub level: Level,
+    pub zones: Vec<&'static str>,
+    pub all: bool,
+    pub accounts: Vec<String>,
+}
+
+impl Choice {
+    /// The start of a new connection or key: everything, mailboxes to choose.
+    pub fn fresh() -> Choice {
+        Choice {
+            level: Level::Full,
+            zones: ZONES.to_vec(),
+            all: false,
+            accounts: vec![],
+        }
+    }
+
+    /// The rights a connection has now.
+    pub fn of(r: &Rights) -> Choice {
+        Choice {
+            level: r.level(),
+            // Read only reaches every zone: its zones are not a choice.
+            zones: if r.read_only { ZONES.to_vec() } else { r.zones() },
+            all: r.accounts.is_empty(),
+            accounts: r.accounts.clone(),
+        }
+    }
+}
+
+impl Choice {
+    /// What a submitted form shows, as it was ticked (not checked): the page is shown again with it when the form
+    /// was refused, so nothing is lost.
+    pub fn from_form(q: &HashMap<String, String>, accounts: &[Account]) -> Choice {
+        let level = q
+            .get("level")
+            .and_then(|v| Level::parse(v))
+            .unwrap_or(if q.contains_key("readonly") {
+                Level::ReadOnly
+            } else {
+                Level::Full
+            });
+        Choice {
+            level,
+            zones: ZONES
+                .iter()
+                .copied()
+                .filter(|z| level == Level::ReadOnly || q.contains_key(&format!("area_{z}")))
+                .collect(),
+            all: q.contains_key("all"),
+            accounts: accounts
+                .iter()
+                .filter(|a| q.contains_key(&format!("acct_{}", a.id)))
+                .map(|a| a.id.clone())
+                .collect(),
+        }
+    }
+}
+
+/// The rights part of a form: the level (one choice), the zones and the mailboxes. The consent page, the edit form of
+/// a connection and the key form all show this, and `rights_from_form` reads it back. Read only greys the zones, and
+/// "all mailboxes" greys the list, with CSS alone (`:has()`); the server applies the same rules whatever the browser did.
+pub fn rights_fields(l: Lang, c: &Choice, accounts: &[Account]) -> String {
+    let level = |v: Level, name: &str, desc: &str| {
+        format!(
+            "<label class=opt><input type=radio name=level value={}{}><span><b>{name}</b><span class=mute>{desc}</span></span></label>",
+            v.as_str(),
+            if c.level == v { " checked" } else { "" },
+        )
+    };
+    let mut h = String::from("<div class=rights>");
+    h.push_str(&format!(
+        "<fieldset><legend>{}</legend>{}{}{}</fieldset>",
+        l.t("Niveau d'accès", "Access level"),
+        level(
+            Level::Full,
+            l.t("Tout (lecture, brouillons, envoi)", "Everything (read, drafts, send)"),
+            l.t(
+                "L'assistant lit, trie, écrit et envoie des mails, gère agenda, tâches et contacts.",
+                "The assistant reads, sorts, writes and sends mail, and manages calendar, tasks and contacts.",
+            ),
+        ),
+        level(
+            Level::Drafts,
+            l.t("Brouillons sans envoi", "Drafts, no sending"),
+            l.t(
+                "Il lit, trie et prépare des brouillons ; aucun mail ne part sans vous, aucune invitation non plus.",
+                "It reads, sorts and prepares drafts; no mail leaves without you, and no invitation either.",
+            ),
+        ),
+        level(
+            Level::ReadOnly,
+            l.t("Lecture seule", "Read only"),
+            l.t(
+                "Il peut consulter, rien d'autre : il ne modifie ni n'envoie rien.",
+                "It can look, nothing else: it changes and sends nothing.",
+            ),
+        ),
+    ));
+    h.push_str(&format!(
+        "<fieldset class=zones><legend>{}</legend>",
+        l.t("Zones accessibles", "Areas it reaches")
+    ));
+    for (k, name, desc) in [
         (
             "mail",
             l.t("Courrier", "Mail"),
-            l.t(
-                "lire, chercher et classer les mails et les dossiers",
-                "read, search and sort mails and folders",
-            ),
-            "",
-        ),
-        (
-            "send",
-            l.t("Envoi de mail", "Send mail"),
-            l.t(
-                "envoyer, répondre, transférer, envoyer des brouillons et des invitations",
-                "send, reply, forward, send drafts, send invitations",
-            ),
-            " needsw",
+            l.t("mails et dossiers", "mails and folders"),
         ),
         (
             "calendar",
             l.t("Agendas et tâches", "Calendars and tasks"),
             l.t("événements, créneaux libres, tâches", "events, free slots, tasks"),
-            "",
         ),
         (
             "contacts",
             l.t("Contacts", "Contacts"),
             l.t("contacts, groupes, anniversaires", "contacts, groups, birthdays"),
-            "",
         ),
-    ];
-    let mut h = format!(
-        "<p class=hint>{}</p>",
-        l.t(
-            "Par défaut, une connexion a tous les droits : c'est l'assistant qui autorise ou interdit chaque outil de son côté. Décochez pour restreindre celle-ci.",
-            "By default a connection has every right: the assistant allows or refuses each tool on its side. Untick to restrict this one.",
-        )
-    );
-    for (k, name, desc, class) in rows {
+    ] {
         h.push_str(&format!(
-            "<label class=\"check{class}\"><input type=checkbox name=area_{k} value=1{}><span><b>{name}</b><span class=mute>{desc}</span></span></label>",
-            if r.areas.iter().any(|a| a == k) { " checked" } else { "" },
+            "<label class=check><input type=checkbox name=area_{k} value=1{}><span><b>{name}</b> <span class=mute>{desc}</span></span></label>",
+            if c.zones.contains(&k) { " checked" } else { "" },
         ));
     }
     h.push_str(&format!(
-        "<label class=check><input type=checkbox name=readonly value=1{}><span><b>{}</b><span class=mute>{}</span></span></label>",
-        if r.read_only { " checked" } else { "" },
-        l.t("Lecture seule", "Read only"),
+        "<p class=\"hint only-ro\">{}</p></fieldset>",
         l.t(
-            "peut consulter, ne modifie ni n'envoie rien (l'envoi est alors coupé)",
-            "can look, never change or send (sending is then off)"
-        ),
+            "En lecture seule, toutes les zones sont consultables.",
+            "Read only reaches every area, for reading.",
+        )
     ));
     h.push_str(&format!(
-        "<label class=check><input type=checkbox name=all value=1{}><span><b>{}</b><span class=mute>{}</span></span></label>",
-        if r.accounts.is_empty() { " checked" } else { "" },
-        l.t("Toutes les boîtes", "All mailboxes"),
-        l.t("y compris celles ajoutées plus tard", "those added later included"),
+        "<fieldset><legend>{}</legend>",
+        l.t("Boîtes mail", "Mailboxes")
     ));
+    h.push_str(&format!(
+        "<label class=opt><input type=checkbox name=all value=1{}><span><b>{}</b><span class=mute>{}</span></span></label>",
+        if c.all { " checked" } else { "" },
+        l.t(
+            "Toutes les boîtes, y compris les futures",
+            "All mailboxes, future ones included"
+        ),
+        l.t(
+            "Elle suivra les boîtes que vous ajouterez plus tard.",
+            "It will follow the mailboxes you add later."
+        ),
+    ));
+    h.push_str("<div class=boxlist>");
+    if accounts.is_empty() {
+        h.push_str(&format!(
+            "<p class=hint>{}</p>",
+            l.t(
+                "Aucune boîte pour l'instant : ajoutez-en une sur la page de ce serveur.",
+                "No mailbox yet: add one on the page of this server.",
+            )
+        ));
+    }
     for a in accounts {
         h.push_str(&format!(
             "<label class=\"check sub\"><input type=checkbox name=\"acct_{}\" value=1{}><span>{} <span class=mute>{}</span></span></label>",
             html_escape(&a.id),
-            if r.accounts.contains(&a.id) { " checked" } else { "" },
+            if c.accounts.contains(&a.id) { " checked" } else { "" },
             html_escape(&a.label),
             html_escape(&a.user)
         ));
     }
+    h.push_str("</div></fieldset>");
+    h.push_str(&format!(
+        "<div class=\"sum s-full\"><b>{}</b> {}</div><div class=\"sum s-drafts\"><b>{}</b> {}</div><div class=\"sum s-readonly\"><b>{}</b> {}</div>",
+        l.t("Résumé.", "Summary."),
+        l.t(
+            "Peut lire, classer, rédiger, envoyer et supprimer, dans les zones cochées.",
+            "Can read, sort, write, send and delete, in the ticked areas.",
+        ),
+        l.t("Résumé.", "Summary."),
+        l.t(
+            "Peut lire, classer et créer des brouillons, dans les zones cochées. Ne peut rien envoyer.",
+            "Can read, sort and create drafts, in the ticked areas. Cannot send anything.",
+        ),
+        l.t("Résumé.", "Summary."),
+        l.t(
+            "Peut seulement consulter, dans toutes les zones. Ne peut rien modifier ni envoyer.",
+            "Can only look, in every area. Cannot change or send anything.",
+        ),
+    ));
+    h.push_str("</div>");
     h
 }
 
+/// Reads `rights_fields` back. The rules are the server's, not the browser's: read only reaches every zone and
+/// never sends, whatever else was sent; only the full level sends. A form from before the level existed (read only
+/// and a `send` area) still reads as it did.
 pub fn rights_from_form(l: Lang, q: &HashMap<String, String>, accounts: &[Account]) -> Result<Rights, String> {
-    let read_only = q.contains_key("readonly");
-    let areas: Vec<String> = AREAS
-        .iter()
-        // A read-only connection never sends, whatever the form says.
-        .filter(|a| q.contains_key(&format!("area_{a}")) && !(read_only && **a == "send"))
-        .map(|a| a.to_string())
-        .collect();
+    let level = match q.get("level") {
+        Some(v) => {
+            Level::parse(v).ok_or_else(|| l.t("Niveau d'accès inconnu.", "Unknown access level.").to_string())?
+        }
+        None if q.contains_key("readonly") => Level::ReadOnly,
+        None if q.contains_key("area_send") => Level::Full,
+        None => Level::Drafts,
+    };
+    let zones: Vec<&str> = if level == Level::ReadOnly {
+        ZONES.to_vec()
+    } else {
+        ZONES
+            .iter()
+            .copied()
+            .filter(|z| q.contains_key(&format!("area_{z}")))
+            .collect()
+    };
+    if zones.is_empty() {
+        return Err(l
+            .t(
+                "Cochez au moins une zone (courrier, agendas et tâches, contacts) : sans cela l'assistant n'obtient rien.",
+                "Tick at least one area (mail, calendars and tasks, contacts): without it the assistant gets nothing.",
+            )
+            .into());
+    }
     let all = q.contains_key("all");
     let chosen: Vec<String> = accounts
         .iter()
         .filter(|a| q.contains_key(&format!("acct_{}", a.id)))
         .map(|a| a.id.clone())
         .collect();
-    if areas.is_empty() || (!all && chosen.is_empty()) {
+    if !all && chosen.is_empty() {
         return Err(l
             .t(
-                "Cochez au moins un domaine et une boîte : sans cela l'assistant n'obtient rien.",
-                "Tick at least one area and one mailbox: without them the assistant gets nothing.",
+                "Cochez au moins une boîte mail, ou « Toutes les boîtes » : sans cela l'assistant n'a accès à aucune boîte.",
+                "Tick at least one mailbox, or \"All mailboxes\": without it the assistant reaches no mailbox.",
             )
             .into());
     }
-    Ok(Rights {
-        areas,
-        read_only,
-        accounts: if all { vec![] } else { chosen },
-    })
+    Ok(Rights::build(level, &zones, if all { vec![] } else { chosen }))
 }
 
 /// The advanced settings of a form of rights.
-fn advanced_rights(l: Lang, r: &Rights, accounts: &[Account]) -> String {
+fn advanced_rights(l: Lang, c: &Choice, accounts: &[Account]) -> String {
     format!(
-        "<details class=adv><summary>{}</summary>{}</details>",
-        l.t("Réglages avancés", "Advanced settings"),
-        rights_fields(l, r, accounts)
+        "<details class=adv open><summary>{}</summary>{}</details>",
+        l.t("Droits", "Rights"),
+        rights_fields(l, c, accounts)
     )
 }
 
@@ -498,10 +629,27 @@ fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
             "For a tool that cannot sign in (a script, a command-line assistant): a key it sends as Authorization: Bearer. It does not expire; revoke it above.",
         ),
         l.t("Nom", "Name"),
-        advanced_rights(l, &Rights::all(), &mine),
+        advanced_rights(l, &Choice::fresh(), &mine),
         l.t("Créer une clé", "Make a key"),
     ));
     html(l, l.t("Boîtes mail des assistants", "Mail for assistants"), &h, req)
+}
+
+/// A moment, to the minute, in UTC.
+fn datetime(ts: i64) -> String {
+    chrono::Utc
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
+/// The first characters of a client id: enough to tell two clients of the same name apart.
+fn short_id(client_id: &str) -> String {
+    if client_id == "key" {
+        return "-".into();
+    }
+    client_id.chars().take(6).collect()
 }
 
 fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
@@ -516,26 +664,44 @@ fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
         format!(" <span class=badge>{}</span>", l.t("Restreint", "Restricted"))
     };
     let id = html_escape(&c.id);
+    let mine = app.store.accounts_of(&c.person);
+    let names: Vec<String> = mine
+        .iter()
+        .filter(|a| c.rights.accounts.contains(&a.id))
+        .map(|a| a.label.clone())
+        .collect();
+    let title = if c.label.is_empty() { &c.client_name } else { &c.label };
+    let approved = if c.approved > 0 { c.approved } else { c.created };
     format!(
-        "<section class=card><div class=head><div><div class=title>{}{badge}</div><div class=addr>{}{owner}</div>\
-         <div class=hint>{}</div></div>\
+        "<section class=card><div class=head><div><div class=title>{}{badge}</div><div class=addr>{}{owner}</div></div>\
          <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><button class=\"plain danger\">{}</button></form></div>\
-         <details class=adv><summary>{}</summary><form method=post action=connections/update><input type=hidden name=id value=\"{id}\">{}\
-         <div class=actions><button>{}</button></div></form></details></section>",
-        html_escape(&c.client_name),
-        html_escape(&rights_summary(l, &c.rights)),
-        tr!(
-            l,
-            "depuis le {} · utilisée {}",
-            "since {} · used {}",
-            date(c.created),
-            ago(l, c.last_used)
-        ),
+         <dl class=facts><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>\
+         <details class=adv><summary>{}</summary><form method=post action=connections/update><input type=hidden name=id value=\"{id}\">\
+         <label for=\"n-{id}\">{}</label><input type=text id=\"n-{id}\" name=label maxlength=60 value=\"{}\" placeholder=\"{}\">{}\
+         <div class=actions><button>{}</button></div></form></details>{}</section>",
+        html_escape(title),
+        html_escape(&rights_summary(l, &c.rights, &names)),
         l.t("Révoquer", "Revoke"),
-        l.t("Réglages avancés", "Advanced settings"),
-        rights_fields(l, &c.rights, &app.store.accounts_of(&c.person)),
+        l.t("Client", "Client"),
+        html_escape(&c.client_name),
+        l.t("Identifiant", "Client id"),
+        html_escape(&short_id(&c.client_id)),
+        l.t("Approuvée le", "Approved on"),
+        datetime(approved),
+        l.t("Dernière utilisation", "Last used"),
+        ago(l, c.last_used),
+        l.t("Renommer et modifier les droits", "Rename and change rights"),
+        l.t("Nom de la connexion", "Connection name"),
+        html_escape(&c.label),
+        html_escape(&c.client_name),
+        rights_fields(l, &Choice::of(&c.rights), &mine),
         l.t("Enregistrer", "Save"),
+        audit_block(app, l, c),
     )
+}
+
+fn audit_block(_app: &App, _l: Lang, _c: &Connection) -> String {
+    String::new()
 }
 
 /// The address of the page as the browser sees it: Home Assistant ingress serves it under a prefix it names in a header.
@@ -1249,7 +1415,10 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 return err(l.t("Connexion inconnue.", "Unknown connection."));
             };
             match rights_from_form(l, &f, &app.store.accounts_of(&c.person)) {
-                Ok(r) => match app.store.update_rights(&c.id, r) {
+                Ok(r) => match app
+                    .store
+                    .update_connection(&c.id, f.get("label").map(String::as_str), r)
+                {
                     Ok(true) => back_kind(
                         req,
                         l.t(
@@ -1280,7 +1449,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                         card: &format!(
                             "<div class=title>{}</div><div class=addr>{}</div>",
                             html_escape(&c.client_name),
-                            html_escape(&rights_summary(l, &c.rights))
+                            html_escape(&rights_summary(l, &c.rights, &[]))
                         ),
                         question: l.t("Révoquer cette connexion ?", "Revoke this connection?"),
                         detail: l.t(
@@ -1639,7 +1808,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_connection_or_key_has_every_right_and_restricting_is_in_the_advanced_settings() {
+    fn a_new_connection_or_key_has_every_tool_and_must_name_a_mailbox() {
         // The default of the type, and of the forms.
         assert_eq!(Rights::default(), Rights::all());
         assert!(Rights::all().is_full());
@@ -1648,7 +1817,7 @@ mod tests {
         let a = app();
         put(&a, "ann", "Home", "ann@example.org");
         let html = page(&a, "ann");
-        // The form of a key: every box ticked but read only, and all of it folded in the advanced settings.
+        // The form of a key: every tool and every area ticked, no mailbox chosen.
         let key_form = html
             .split("action=\"/keys/create\"")
             .nth(1)
@@ -1656,27 +1825,32 @@ mod tests {
             .expect("key form");
         let key_form = key_form.split("</form>").next().expect("end");
         for want in [
+            "name=level value=full checked",
             "name=area_mail value=1 checked",
-            "name=area_send value=1 checked",
             "name=area_calendar value=1 checked",
             "name=area_contacts value=1 checked",
-            "name=all value=1 checked",
         ] {
             assert!(key_form.contains(want), "{want}");
         }
-        assert!(!key_form.contains("name=readonly value=1 checked"));
-        let adv = key_form.find("<details class=adv>").expect("advanced settings");
-        assert!(
-            key_form.find("name=area_send").expect("send") > adv,
-            "restrictions are inside the advanced settings"
-        );
-        // Posting the form as a browser does with the folded boxes gives a key with full access.
+        assert!(!key_form.contains("name=all value=1 checked") && !key_form.contains("name=acct_home value=1 checked"));
+        // No mailbox ticked: refused.
         let r = handle(
             &a,
             &req(
                 "POST",
                 "/keys/create",
-                "name=script&area_mail=1&area_send=1&area_calendar=1&area_contacts=1&all=1",
+                "name=script&level=full&area_mail=1&area_calendar=1&area_contacts=1",
+                ann(),
+            ),
+        );
+        assert!(!body(&r).contains("<span class=code>"));
+        // All mailboxes ticked, as the form sends it: a key with full access.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/keys/create",
+                "name=script&level=full&area_mail=1&area_calendar=1&area_contacts=1&all=1",
                 ann(),
             ),
         );
@@ -1690,7 +1864,7 @@ mod tests {
         // Restricting still works.
         let r = handle(
             &a,
-            &req("POST", "/keys/create", "name=ro&area_mail=1&readonly=1&all=1", ann()),
+            &req("POST", "/keys/create", "name=ro&level=drafts&area_mail=1&all=1", ann()),
         );
         let key = body(&r)
             .split("<span class=code>")
@@ -1699,7 +1873,8 @@ mod tests {
             .expect("key")
             .to_string();
         let got = a.store.authenticate(&key).expect("valid").rights;
-        assert!(!got.is_full() && got.read_only && got.areas == vec!["mail"]);
+        assert!(!got.is_full() && !got.read_only && got.areas == vec!["mail"]);
+        assert_eq!(got.level(), Level::Drafts);
     }
 
     #[test]
@@ -1721,6 +1896,78 @@ mod tests {
             serde_json::from_str(r#"{"areas":["mail","calendar","contacts"],"read_only":false}"#).expect("old file");
         assert_eq!(stored.areas, vec!["mail", "calendar", "contacts"]);
         assert!(!stored.is_full() && stored.accounts.is_empty());
+    }
+
+    #[test]
+    fn the_server_applies_the_level_whatever_the_browser_sent() {
+        let l = Lang::Fr;
+        let acc = vec![Account {
+            id: "home".into(),
+            ..Account::default()
+        }];
+        let form = |s: &str| -> HashMap<String, String> {
+            s.split('&')
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    (k.to_string(), v.to_string())
+                })
+                .collect()
+        };
+        // Read only: the greyed zones and a ticked "send" change nothing; it reaches every zone and sends nothing.
+        let r = rights_from_form(l, &form("level=readonly&area_mail=1&area_send=1&acct_home=1"), &acc).expect("ok");
+        assert_eq!(r.level(), Level::ReadOnly);
+        assert_eq!(r.zones(), vec!["mail", "calendar", "contacts"]);
+        assert!(!r.areas.iter().any(|a| a == "send") && r.accounts == vec!["home"]);
+        // A forged "send" under the drafts level is dropped.
+        let r = rights_from_form(l, &form("level=drafts&area_send=1&area_mail=1&all=1"), &acc).expect("ok");
+        assert_eq!(r.areas, vec!["mail"]);
+        assert_eq!(r.level(), Level::Drafts);
+        // Without a zone or a mailbox: a clear refusal in the language asked for.
+        let e = rights_from_form(l, &form("level=full&all=1"), &acc).expect_err("no zone");
+        assert!(e.contains("au moins une zone"), "{e}");
+        let e = rights_from_form(l, &form("level=full&area_mail=1"), &acc).expect_err("no mailbox");
+        assert!(e.contains("au moins une boîte"), "{e}");
+        assert!(rights_from_form(l, &form("level=root&area_mail=1&all=1"), &acc).is_err());
+        // "All mailboxes" wins over ticked ones.
+        let r = rights_from_form(l, &form("level=full&area_mail=1&all=1&acct_home=1"), &acc).expect("ok");
+        assert!(r.accounts.is_empty());
+    }
+
+    #[test]
+    fn a_connection_shows_its_facts_and_can_be_renamed() {
+        let a = app();
+        put(&a, "ann", "Home", "ann@example.org");
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        a.store.issue("ann", &cid, Rights::all()).expect("issue");
+        let conn = a.store.connections_of("ann", false).remove(0);
+        let html = page(&a, "ann");
+        assert!(html.contains(&format!("<code>{}</code>", &cid[..6])), "short client id");
+        assert!(
+            html.contains("UTC") && html.contains("Approuvée le"),
+            "approval date and time"
+        );
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/update",
+                &format!("id={}&label=mailCP+pro&level=drafts&area_mail=1&acct_home=1", conn.id),
+                ann(),
+            ),
+        );
+        assert_eq!(r.status, 302);
+        let conn = a.store.connections_of("ann", false).remove(0);
+        assert_eq!(
+            (conn.label.as_str(), conn.rights.level()),
+            ("mailCP pro", Level::Drafts)
+        );
+        let html = page(&a, "ann");
+        assert!(
+            html.contains("<div class=title>mailCP pro") && html.contains("Brouillons sans envoi · courrier · Home")
+        );
+        // A new approval keeps the name the owner gave.
+        a.store.issue("ann", &cid, Rights::all()).expect("again");
+        assert_eq!(a.store.connections_of("ann", false).remove(0).label, "mailCP pro");
     }
 
     #[test]
@@ -1747,7 +1994,7 @@ mod tests {
             &req(
                 "POST",
                 "/connections/update",
-                &format!("id={}&area_mail=1&area_send=1&readonly=1&all=1", conn.id),
+                &format!("id={}&level=readonly&area_mail=1&all=1", conn.id),
                 ann(),
             ),
         );
@@ -1756,31 +2003,45 @@ mod tests {
         assert_eq!(
             now.rights,
             Rights {
-                areas: vec!["mail".into()],
+                areas: vec!["mail".into(), "calendar".into(), "contacts".into()],
                 read_only: true,
                 accounts: vec![]
             }
         );
-        // Nothing ticked: refused, rights unchanged.
+        // No area under a level that needs a choice, or no mailbox: refused, rights unchanged.
         handle(
             &a,
-            &req("POST", "/connections/update", &format!("id={}&all=1", conn.id), ann()),
+            &req(
+                "POST",
+                "/connections/update",
+                &format!("id={}&level=drafts&all=1", conn.id),
+                ann(),
+            ),
         );
-        assert_eq!(a.store.authenticate(&token).expect("valid").rights.areas, vec!["mail"]);
+        handle(
+            &a,
+            &req(
+                "POST",
+                "/connections/update",
+                &format!("id={}&level=drafts&area_mail=1", conn.id),
+                ann(),
+            ),
+        );
+        assert!(a.store.authenticate(&token).expect("valid").rights.read_only);
         // Someone else cannot change it.
         handle(
             &a,
             &req(
                 "POST",
                 "/connections/update",
-                &format!("id={}&area_contacts=1&all=1", conn.id),
+                &format!("id={}&level=full&area_contacts=1&all=1", conn.id),
                 Origin::Ingress(Some("bob".into())),
             ),
         );
-        assert_eq!(a.store.authenticate(&token).expect("valid").rights.areas, vec!["mail"]);
+        assert!(a.store.authenticate(&token).expect("valid").rights.read_only);
         // The page offers the change, inside the advanced settings.
         let html = page(&a, "ann");
-        assert!(html.contains("connections/update") && html.contains("needsw") && html.contains("Réglages avancés"));
+        assert!(html.contains("connections/update") && html.contains("name=level value=readonly checked"));
     }
 
     fn app_with_clients() -> App {
