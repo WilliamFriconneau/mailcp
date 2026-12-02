@@ -26,7 +26,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "list_mails",
             Read,
-            "List the recent mails of a folder (sender, subject, date, read or not, uid), newest first. Does not mark anything as read.",
+            "Recent mails of a folder, newest first: id, date, sender, subject, one-line preview.",
             [
                 opt("folder", "string", "Folder name, INBOX by default"),
                 opt(
@@ -35,6 +35,7 @@ pub fn tools() -> Vec<Tool> {
                     "How many days back, 3 by default, between 1 and 3650"
                 ),
                 opt("unread_only", "boolean", "Only unread mails"),
+                opt("cursor", "string", "The cursor given by the previous page"),
                 opt(
                     "limit",
                     "integer",
@@ -46,7 +47,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "search_mails",
             Read,
-            "Search mails by sender, recipient, subject, text, dates, flags. Returns uid, date, sender, subject, read or not, newest first.",
+            "Search mails (sender, subject, text, dates, flags) in one mailbox or in all of them.",
             [
                 opt(
                     "text",
@@ -60,6 +61,7 @@ pub fn tools() -> Vec<Tool> {
                 opt("before", "string", "Before this day, YYYY-MM-DD"),
                 opt("unread", "boolean", "Only unread mails"),
                 opt("flagged", "boolean", "Only starred mails"),
+                opt("cursor", "string", "The cursor given by the previous page"),
                 opt("has_attachments", "boolean", "Only mails with attachments"),
                 opt("folder", "string", "Folder name, INBOX by default"),
                 opt("limit", "integer", "At most this many, 30 by default, 100 at most")
@@ -69,9 +71,10 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "read_mail",
             Read,
-            "Read one mail (headers and text, 12000 characters at most) without marking it as read. Attachments: get_attachments.",
+            "Read one mail as plain text, quoted history removed (full=true: everything). Marks nothing read.",
             [
-                req("uid", "string", "The uid from list_mails or search_mails"),
+                req("uid", "string", "The id from list_mails or search_mails"),
+                opt("full", "boolean", "true: the whole text, quoted history included"),
                 opt("folder", "string", "Folder name, INBOX by default")
             ],
             read_mail
@@ -79,7 +82,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "get_attachments",
             Read,
-            "List the attachments of a mail (name, type, size). With `name`, also returns that attachment's content in base64 (5 MB at most).",
+            "List a mail's attachments; with `name`, return that one in base64 (5 MB at most).",
             [
                 req("uid", "string", "The uid of the mail"),
                 opt("name", "string", "Name of the attachment to download"),
@@ -90,7 +93,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_draft",
             Write,
-            "Put a draft in the Drafts folder (send it later with send_draft). Nothing is sent.",
+            "Save a draft in Drafts. Nothing is sent.",
             [
                 req("to", "string", "One or more addresses, comma separated"),
                 req("subject", "string", "Subject"),
@@ -108,7 +111,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "send_mail",
             Send,
-            "Send a mail from this mailbox. A copy is kept in Sent.",
+            "Send a mail; a copy goes to Sent.",
             [
                 req("to", "string", "One or more addresses, comma separated"),
                 req("subject", "string", "Subject"),
@@ -128,7 +131,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "reply_mail",
             Send,
-            "Reply to a mail (same thread, the original quoted). Marks the original as answered.",
+            "Reply in the same thread, original quoted; marks it answered.",
             [
                 req("uid", "string", "The uid of the mail to answer"),
                 req("body", "string", "Plain text body of the reply"),
@@ -143,7 +146,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "forward_mail",
             Send,
-            "Forward a mail with its attachments to one or more addresses.",
+            "Forward a mail with its attachments.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "One or more addresses, comma separated"),
@@ -156,14 +159,14 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "send_draft",
             Send,
-            "Send a draft that is already in Drafts, then remove it from Drafts. Fails, naming it and sending nothing, if a recipient is not a valid address. If the mail is sent but the draft cannot be removed, the answer is a success with a warning: do not send it again.",
+            "Send a draft from Drafts, then remove it. If removal fails the answer is a success with a warning: do not resend.",
             [req("uid", "string", "The uid of the draft in Drafts"), idempotency()],
             send_draft
         ),
         tool!(
             "list_folders",
             Read,
-            "List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive).",
+            "List folders with their mail count, unread count and role.",
             [],
             list_folders
         ),
@@ -191,7 +194,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "move_mail",
             Write,
-            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
+            "Move one or several mails (`uids`) to a folder; `to` may be a role: Sent, Drafts, Trash, Junk, Archive.",
             [
                 opt("uid", "string", "Mail id"),
                 opt("uids", "strings", "Several mail ids: one result per id"),
@@ -203,7 +206,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "archive_mail",
             Write,
-            "Move a mail to Archive (created if missing). Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
+            "Move one or several mails (`uids`) to Archive.",
             [
                 opt("uid", "string", "Mail id"),
                 opt("uids", "strings", "Several mail ids: one result per id"),
@@ -214,7 +217,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "trash_mail",
             Write,
-            "Move a mail to the trash. It is not erased: it can be found there. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
+            "Move one or several mails (`uids`) to the trash; nothing is erased.",
             [
                 opt("uid", "string", "Mail id"),
                 opt("uids", "strings", "Several mail ids: one result per id"),
@@ -225,7 +228,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "mark_mail",
             Write,
-            "Mark a mail read or unread, starred or not. A parameter left out changes nothing.",
+            "Mark one or several mails (`uids`) read or unread, starred or not.",
             [
                 opt("uid", "string", "Mail id"),
                 opt("uids", "strings", "Several mail ids: one result per id"),
@@ -245,7 +248,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "tag_mail",
             Write,
-            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore). On Gmail, removing a label is refused, with nothing changed, on a server without UIDPLUS.",
+            "Add or remove a keyword label on one or several mails (`uids`).",
             [
                 opt("uid", "string", "Mail id"),
                 opt("uids", "strings", "Several mail ids: one result per id"),
@@ -272,7 +275,7 @@ fn folder_arg<'a>(a: &'a Args) -> &'a str {
 }
 
 /// Opens the folder: `write` selects it for changes.
-fn open(mb: &Mailbox, folder: &str, write: bool) -> Res<crate::imap::Lease> {
+pub(super) fn open(mb: &Mailbox, folder: &str, write: bool) -> Res<crate::imap::Lease> {
     let mut c = mb.imap()?;
     c.select(folder, write)?;
     Ok(c)
@@ -300,7 +303,7 @@ fn display(l: Option<mail_parser::AddressList<'_>>) -> String {
     .unwrap_or_default()
 }
 
-fn addresses(l: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
+pub(super) fn addresses(l: Option<mail_parser::AddressList<'_>>) -> Vec<String> {
     l.map(|l| l.mailboxes().filter_map(|m| m.address().map(str::to_string)).collect())
         .unwrap_or_default()
 }
@@ -328,7 +331,7 @@ fn cursor_of(a: &Args) -> Res<Option<u32>> {
 }
 
 /// A UTC minute, `2026-12-02T09:11Z`: short, and sortable as text.
-fn short_date(m: &mail_parser::Message<'_>) -> String {
+pub(super) fn short_date(m: &mail_parser::Message<'_>) -> String {
     m.date()
         .map(|d| {
             chrono::DateTime::from_timestamp(d.to_timestamp(), 0)
@@ -338,7 +341,7 @@ fn short_date(m: &mail_parser::Message<'_>) -> String {
         .unwrap_or_default()
 }
 
-fn first_sender(m: &mail_parser::Message<'_>) -> String {
+pub(super) fn first_sender(m: &mail_parser::Message<'_>) -> String {
     let f = m.from().and_then(|l| l.first());
     let s = match f {
         Some(x) => match (x.name().filter(|n| !n.is_empty()), x.address()) {
@@ -414,7 +417,7 @@ fn page(c: &mut Imap, uids: Vec<u32>, limit: usize, before: Option<u32>) -> Res<
 }
 
 /// "N days back" as an IMAP date. N is bounded: a huge value overflows the date arithmetic.
-fn since_days(days: i64) -> Res<String> {
+pub(super) fn since_days(days: i64) -> Res<String> {
     if !(1..=3650).contains(&days) {
         return Err(format!("`days` must be between 1 and 3650 (got {days})"));
     }
@@ -489,7 +492,7 @@ fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
     page(&mut c, uids, limit_of(a, 30), cursor_of(a)?)
 }
 
-fn body_of(m: &mail_parser::Message<'_>) -> String {
+pub(super) fn body_of(m: &mail_parser::Message<'_>) -> String {
     m.body_text(0).map(|b| b.into_owned()).unwrap_or_default()
 }
 
@@ -1540,14 +1543,23 @@ mod tests {
     }
 
     #[test]
-    fn tool_descriptions_state_the_refusals_and_warnings() {
-        let all = crate::tools::all();
-        let d = |n: &str| all.iter().find(|t| t.name == n).expect(n).description;
-        assert!(d("send_draft").contains("not a valid address") && d("send_draft").contains("warning"));
-        for n in ["move_mail", "archive_mail", "trash_mail"] {
-            assert!(d(n).contains("neither MOVE nor UIDPLUS"), "{n}");
+    fn tool_descriptions_are_one_short_sentence() {
+        for t in crate::tools::all() {
+            assert!(
+                t.description.len() <= 130,
+                "{}: {} characters",
+                t.name,
+                t.description.len()
+            );
+            assert!(!t.description.is_empty() && t.description.ends_with('.'), "{}", t.name);
         }
-        assert!(d("tag_mail").contains("UIDPLUS"));
+        let all = crate::tools::all();
+        let d = all
+            .iter()
+            .find(|t| t.name == "send_draft")
+            .expect("send_draft")
+            .description;
+        assert!(d.contains("do not resend"), "the warning about a failed removal stays");
     }
 
     #[test]

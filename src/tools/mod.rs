@@ -5,6 +5,7 @@ pub mod calendar;
 pub mod contacts;
 pub mod mail;
 pub mod tasks;
+pub mod today;
 
 use crate::auth::{Provider, Resource, Session};
 use crate::config::{Config, ServerDefaults};
@@ -54,6 +55,9 @@ pub struct Mailbox {
     pub ics: Vec<crate::ics::Source>,
     /// A calendar subscription itself: no mail, no CalDAV, only its own events.
     pub ics_only: bool,
+    /// Set by the server for `today`: the connection also reads the calendars / the contacts of this mailbox.
+    pub with_events: bool,
+    pub with_contacts: bool,
 }
 
 impl Mailbox {
@@ -84,6 +88,8 @@ impl Mailbox {
             max_attachment: 0,
             ics: vec![],
             ics_only: false,
+            with_events: false,
+            with_contacts: false,
         }
     }
 
@@ -122,6 +128,8 @@ impl Mailbox {
             max_attachment: cfg.max_attachment,
             ics: vec![],
             ics_only: a.is_ics(),
+            with_events: false,
+            with_contacts: false,
         };
         if a.is_ics() {
             mb.ics = vec![crate::ics::Source {
@@ -383,6 +391,7 @@ impl Args<'_> {
 pub fn all() -> Vec<Tool> {
     let mut v = Vec::new();
     v.extend(mail::tools());
+    v.extend(today::tools());
     v.extend(calendar::tools());
     v.extend(tasks::tools());
     v.extend(contacts::tools());

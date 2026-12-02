@@ -417,6 +417,11 @@ impl Imap {
         self.fetch(uids, "UID FLAGS BODY.PEEK[]<0.4096>")
     }
 
+    /// Chosen header lines of several messages, with their flags.
+    pub fn fetch_fields(&mut self, uids: &[u32], fields: &str) -> Res<Vec<Head>> {
+        self.fetch(uids, &format!("UID FLAGS BODY.PEEK[HEADER.FIELDS ({fields})]"))
+    }
+
     /// Says clearly when a message is not in the selected folder (a STORE or a MOVE on a missing uid answers OK
     /// and does nothing, which would pass for success).
     pub fn require_uid(&mut self, uid: u32) -> Res<()> {

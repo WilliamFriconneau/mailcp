@@ -36,14 +36,14 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "search_contacts",
             Read,
-            "Search the contacts (name, address, phone, organisation) in every address book. Returns name, emails, phones, birthday, organisation, note, groups and `ref`, to pass to the other contact tools.",
+            "Search the contacts of every address book; returns the `ref` the other contact tools take.",
             [req("text", "string", "Text to find")],
             search_contacts
         ),
         tool!(
             "list_contacts",
             Read,
-            "List the contacts of an address book (Contacts by default), optionally those of one group. 300 at most.",
+            "List the contacts of an address book or of one group (300 at most).",
             [
                 opt("book", "string", "Address book name, Contacts by default"),
                 opt("group", "string", "Only this group"),
@@ -54,14 +54,14 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "birthdays",
             Read,
-            "Birthdays of the contacts in the next days (30 at most), nearest first: name, date, days to go, the age they will have if the year is known.",
+            "Birthdays of the contacts in the next days, nearest first.",
             [opt("days", "integer", "14 by default")],
             birthdays
         ),
         tool!(
             "create_contact",
             Write,
-            "Create a contact. Search first with search_contacts to avoid a duplicate. birthday: YYYY-MM-DD or --MM-DD without the year.",
+            "Create a contact (search first to avoid a duplicate).",
             [
                 req(
                     "last_name",
@@ -82,13 +82,13 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "update_contact",
             Write,
-            "Change a contact (ref: see search_contacts). phones and emails REPLACE the whole list; note replaces the note; add_note, add_phone and add_email add one without erasing. A field left out does not change; address, organization or note set to an empty string clear it. The previous card is kept on the server running this program.",
+            "Change a contact (ref from search_contacts); a field left out does not change, an empty string clears it.",
             [
                 req("ref", "string", "The ref of the contact"),
                 opt("last_name", "string", "New family name"),
                 opt("first_name", "string", "New given name"),
-                opt("phones", "strings", "The complete list of phone numbers"),
-                opt("emails", "strings", "The complete list of email addresses"),
+                opt("phones", "strings", "The complete list: it REPLACES the phone numbers"),
+                opt("emails", "strings", "The complete list: it REPLACES the addresses"),
                 opt("address", "string", "Postal address, empty to clear"),
                 opt("organization", "string", "Organisation, empty to clear"),
                 opt("note", "string", "The note, replaced; empty to clear"),
@@ -102,7 +102,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "delete_contact",
             Write,
-            "Delete a contact (ref: see search_contacts). The card is kept on the server running this program.",
+            "Delete a contact (ref from search_contacts); the card is kept on the server.",
             [req("ref", "string", "The ref of the contact")],
             delete_contact
         ),
@@ -472,6 +472,17 @@ fn list_contacts(mb: &Mailbox, a: &Args) -> Res<Value> {
     v.sort_by_key(|c| c["name"].as_str().unwrap_or("").to_lowercase());
     v.truncate(a.int("limit").unwrap_or(100).clamp(1, 300) as usize);
     Ok(Value::Array(v))
+}
+
+/// Every email address of the mailbox's contacts, lower case: who counts as a known correspondent.
+pub fn known_addresses(mb: &Mailbox) -> Res<std::collections::HashSet<String>> {
+    let mut out = std::collections::HashSet::new();
+    for (href, name) in books(mb)? {
+        for c in cards(mb, &href, &name, "")? {
+            out.extend(fields(&c.text, "EMAIL").into_iter().map(|e| e.trim().to_lowercase()));
+        }
+    }
+    Ok(out)
 }
 
 // ---- birthdays ----

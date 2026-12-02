@@ -144,10 +144,15 @@ fn list(app: &App, conn: &Connection) -> Vec<Value> {
         "annotations": {"readOnlyHint": true},
     })];
     for t in registry().iter().filter(|t| allowed(t, conn)) {
+        let mut schema = t.schema(several);
+        if FANOUT.contains(&t.name) {
+            schema["properties"]["account"]["description"] =
+                json!("One mailbox (id, label or address; see list_accounts). All of them by default.");
+        }
         out.push(json!({
             "name": t.name,
             "description": t.description,
-            "inputSchema": t.schema(several),
+            "inputSchema": schema,
             "annotations": annotations(t),
         }));
     }
@@ -199,6 +204,230 @@ fn journal(app: &App, conn: &Connection, call: (&str, &str, &str), result: Value
     result
 }
 
+/// The mailbox a tool runs on. The calendar reads of a mailbox also cover the subscriptions this connection reaches;
+/// `today` reads the calendars and the contacts only when the connection may.
+fn mailbox_for(app: &App, conn: &Connection, tool: &Tool, account: &Account) -> tools::Mailbox {
+    let mut mb = app.mailbox(account);
+    let has = |area: &str| conn.rights.areas.iter().any(|a| a == area);
+    mb.with_events = has("calendar");
+    mb.with_contacts = has("contacts");
+    let calendar = tool.area == "calendar" || (tool.name == "today" && mb.with_events);
+    if !account.is_ics() && calendar {
+        mb.ics = accounts_for(app, conn)
+            .into_iter()
+            .filter(|a| a.is_ics())
+            .map(|a| crate::ics::Source {
+                name: a.label.clone(),
+                url: a.ics_url().to_string(),
+            })
+            .collect();
+    }
+    mb
+}
+
+/// Tools that, without `account`, run on every authorized mailbox and merge the answers.
+const FANOUT: [&str; 2] = ["search_mails", "today"];
+
+/// A sentence telling what to do, added to a failure whose cause is known: a mailbox to reconnect, a server that does
+/// not answer.
+pub fn with_hint(e: String) -> String {
+    let low = e.to_lowercase();
+    let hint = if low.contains("reconnect") || low.contains("réessayez") || low.contains("reconnectez") {
+        None
+    } else if [
+        "login refused",
+        "authentication",
+        "invalid_grant",
+        "unauthorized",
+        "401",
+        "token",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        Some("Reconnectez la boîte sur la page de mailCP (mot de passe ou autorisation à renouveler).")
+    } else if [
+        "timed out",
+        "timeout",
+        "connect",
+        "unreachable",
+        "refused",
+        "reset",
+        "resolve",
+        "dns",
+        "502",
+        "503",
+        "504",
+        "429",
+        "temporarily",
+        "too many requests",
+        "broken pipe",
+        "eof",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+    {
+        Some("Réessayez dans une minute ; si cela dure, vérifiez que le serveur de la boîte est joignable.")
+    } else {
+        None
+    };
+    match hint {
+        Some(h) => format!("{e}. {h}"),
+        None => e,
+    }
+}
+
+fn outer_cursor(a: &Args) -> Res<serde_json::Map<String, Value>> {
+    use base64::Engine as _;
+    let Some(c) = a.str("cursor") else {
+        return Ok(Default::default());
+    };
+    let bad = || "`cursor` is not valid: start again without it".to_string();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(c)
+        .map_err(|_| bad())?;
+    match serde_json::from_slice::<Value>(&raw) {
+        Ok(Value::Object(m)) => Ok(m),
+        _ => Err(bad()),
+    }
+}
+
+/// `search_mails` and `today` without `account`: each authorized mailbox in turn, at the same time, and one answer.
+/// A mailbox that fails is named in `errors` and does not hide the others.
+fn fanout(app: &App, conn: &Connection, tool: &Tool, args: &Value, boxes: &[Account]) -> Value {
+    let a = Args(args);
+    let outer = match outer_cursor(&a) {
+        Ok(o) => o,
+        Err(e) => return journal(app, conn, (tool.name, "*", ""), text_result(e, true), "failed"),
+    };
+    let jobs: Vec<(&Account, Option<String>)> = boxes
+        .iter()
+        .filter_map(|b| match outer.get(&b.id).and_then(Value::as_str) {
+            Some("") => None,
+            Some(c) => Some((b, Some(c.to_string()))),
+            None => Some((b, None)),
+        })
+        .collect();
+    eprintln!("tool {} by {} on {} mailboxes", tool.name, conn.person, jobs.len());
+    let answers: Vec<(&Account, Option<String>, Res<Value>)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|(b, cur)| {
+                sc.spawn(move || {
+                    let mb = mailbox_for(app, conn, tool, b);
+                    let mut one = args.clone();
+                    if let Some(o) = one.as_object_mut() {
+                        o.remove("account");
+                        match cur {
+                            Some(c) => o.insert("cursor".into(), json!(c)),
+                            None => o.remove("cursor"),
+                        };
+                    }
+                    match &mb.setup_error {
+                        Some(e) => Err(e.clone()),
+                        None => (tool.run)(&mb, &Args(&one)),
+                    }
+                })
+            })
+            .collect();
+        jobs.iter()
+            .zip(handles)
+            .map(|((b, cur), h)| {
+                let r = h
+                    .join()
+                    .unwrap_or_else(|_| Err("this mailbox could not be read (internal error)".into()));
+                (*b, cur.clone(), r)
+            })
+            .collect()
+    });
+    let mut errors: Vec<Value> = Vec::new();
+    let mut ok = Vec::new();
+    for (b, cur, r) in answers {
+        match r {
+            Ok(v) => ok.push((b, cur, v)),
+            Err(e) => errors.push(json!({"mailbox": b.id, "error": with_hint(e)})),
+        }
+    }
+    if ok.is_empty() && !errors.is_empty() {
+        let text = errors
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}: {}",
+                    e["mailbox"].as_str().unwrap_or(""),
+                    e["error"].as_str().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return journal(app, conn, (tool.name, "*", ""), text_result(text, true), "failed");
+    }
+    let mut out = if tool.name == "today" {
+        let list: Vec<Value> = ok.into_iter().map(|(_, _, v)| v).collect();
+        json!({"mailboxes": list})
+    } else {
+        merge_mails(&a, ok, &outer)
+    };
+    if !errors.is_empty() {
+        out["errors"] = json!(errors);
+    }
+    let text = serde_json::to_string(&out).unwrap_or_default();
+    journal(app, conn, (tool.name, "*", ""), text_result(text, false), "")
+}
+
+/// The mails of several mailboxes in one list, newest first, each with its mailbox, and the cursor that continues each.
+fn merge_mails(a: &Args, ok: Vec<(&Account, Option<String>, Value)>, outer: &serde_json::Map<String, Value>) -> Value {
+    use base64::Engine as _;
+    let limit = a.int("limit").unwrap_or(30).clamp(1, 100) as usize;
+    let mut all: Vec<Value> = Vec::new();
+    for (b, _, v) in &ok {
+        for m in v["mails"].as_array().into_iter().flatten() {
+            let mut m = m.clone();
+            m["mailbox"] = json!(b.id);
+            all.push(m);
+        }
+    }
+    all.sort_by(|x, y| (y["date"].as_str(), y["id"].as_u64()).cmp(&(x["date"].as_str(), x["id"].as_u64())));
+    let wanted = all.len().min(limit);
+    let kept = tools::mail::fit(&all[..wanted], tools::mail::MAX_REPLY);
+    let cut = kept < wanted;
+    all.truncate(kept);
+    let mut next = outer.clone();
+    for (b, cur, v) in &ok {
+        let mine: Vec<u32> = all
+            .iter()
+            .filter(|m| m["mailbox"] == json!(b.id))
+            .filter_map(|m| m["id"].as_u64().map(|n| n as u32))
+            .collect();
+        let returned = v["mails"].as_array().map_or(0, Vec::len);
+        let entry = if mine.len() < returned {
+            // Some of its mails did not fit: continue just below the last one shown.
+            match mine.iter().min() {
+                Some(m) => tools::mail::cursor_before(*m),
+                None => cur.clone().unwrap_or_default(),
+            }
+        } else {
+            v["next"].as_str().map(str::to_string).unwrap_or_default()
+        };
+        if entry.is_empty() && returned > 0 && mine.len() < returned {
+            continue;
+        }
+        next.insert(b.id.clone(), json!(entry));
+    }
+    let more = next.values().any(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    let mut out = json!({"mails": all});
+    if more {
+        let cur = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Value::Object(next).to_string());
+        out["next"] = json!(cur);
+        out["note"] = json!(if cut {
+            format!("tronqué, suite : cursor={cur}")
+        } else {
+            format!("suite : cursor={cur}")
+        });
+    }
+    out
+}
+
 fn call(app: &App, conn: &Connection, params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -213,7 +442,7 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
                 }
             })
             .collect();
-        let r = text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
+        let r = text_result(serde_json::to_string(&v).unwrap_or_default(), false);
         return journal(app, conn, (name, "", ""), r, "");
     }
     let Some(tool) = registry().iter().find(|t| t.name == name) else {
@@ -228,6 +457,12 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
         return journal(app, conn, (name, "", ""), r, "not-granted");
     }
     let a = Args(&args);
+    if FANOUT.contains(&name) && a.str("account").is_none() {
+        let boxes: Vec<Account> = accounts_for(app, conn).into_iter().filter(|x| !x.is_ics()).collect();
+        if !boxes.is_empty() {
+            return fanout(app, conn, tool, &args, &boxes);
+        }
+    }
     let account = match pick(app, conn, a.str("account")) {
         Ok(x) => x,
         Err(e) => return journal(app, conn, (name, "", ""), text_result(e, true), "no-mailbox"),
@@ -245,18 +480,7 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
         return journal(app, conn, (name, &account.id, ""), r, "read-only-calendar");
     }
     eprintln!("tool {name} by {} on {}", conn.person, account.id);
-    let mut mb = app.mailbox(&account);
-    if !account.is_ics() && tool.area == "calendar" {
-        // The calendar reads of a mailbox also cover the subscriptions this connection reaches.
-        mb.ics = accounts_for(app, conn)
-            .into_iter()
-            .filter(|a| a.is_ics())
-            .map(|a| crate::ics::Source {
-                name: a.label.clone(),
-                url: a.ics_url().to_string(),
-            })
-            .collect();
-    }
+    let mb = mailbox_for(app, conn, tool, &account);
     if let Some(e) = &mb.setup_error {
         return journal(
             app,
@@ -308,11 +532,8 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
     }
     let (r, detail) = match (tool.run)(&mb, &a) {
         Ok(Value::String(s)) => (text_result(s, false), ""),
-        Ok(v) => (
-            text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
-            "",
-        ),
-        Err(e) => (text_result(e, true), "failed"),
+        Ok(v) => (text_result(serde_json::to_string(&v).unwrap_or_default(), false), ""),
+        Err(e) => (text_result(with_hint(e), true), "failed"),
     };
     if !keys.is_empty() {
         if r["isError"] == json!(true) {
@@ -450,7 +671,7 @@ mod tests {
         let r = call(&app, &c, &json!({"name": "list_events", "arguments": {"days": 60}}));
         assert_eq!(r["isError"], json!(false), "{}", text(&r));
         assert!(
-            text(&r).contains("Standup") && text(&r).contains("\"calendar\": \"Team\""),
+            text(&r).contains("Standup") && text(&r).contains("\"calendar\":\"Team\""),
             "{}",
             text(&r)
         );
@@ -695,5 +916,64 @@ mod tests {
             let t = registry().iter().find(|t| t.name == n).expect(n);
             assert_eq!(annotations(t)["destructiveHint"], json!(false), "{n}");
         }
+    }
+
+    #[test]
+    fn a_failure_with_a_known_cause_says_what_to_do() {
+        let e = with_hint("login refused by imap.example.com: bad password".into());
+        assert!(e.contains("Reconnectez la boîte"), "{e}");
+        let e = with_hint("connect to imap.example.com:993 timed out".into());
+        assert!(e.contains("Réessayez dans une minute"), "{e}");
+        // Nothing is added when the cause is unknown or the message already says it.
+        assert_eq!(with_hint("`uid` is required".into()), "`uid` is required");
+        let said = "token expired: reconnect the mailbox".to_string();
+        assert_eq!(with_hint(said.clone()), said);
+    }
+
+    fn acct(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            ..Account::default()
+        }
+    }
+
+    fn mail(id: u64, date: &str) -> Value {
+        json!({"id": id, "date": date, "subject": "s"})
+    }
+
+    #[test]
+    fn mails_of_several_mailboxes_are_merged_by_date_with_their_mailbox_and_cursors() {
+        let (a, b) = (acct("home"), acct("work"));
+        let ok = vec![
+            (
+                &a,
+                None,
+                json!({"mails": [mail(9, "2026-12-02T10:00Z"), mail(8, "2026-12-01T10:00Z")], "next": tools::mail::cursor_before(8)}),
+            ),
+            (
+                &b,
+                None,
+                json!({"mails": [mail(5, "2026-12-02T12:00Z"), mail(4, "2026-12-02T09:00Z")]}),
+            ),
+        ];
+        let args = json!({"limit": 3});
+        let out = merge_mails(&Args(&args), ok, &Default::default());
+        let list = out["mails"].as_array().expect("mails");
+        let order: Vec<(&str, u64)> = list
+            .iter()
+            .map(|m| (m["mailbox"].as_str().unwrap_or(""), m["id"].as_u64().unwrap_or(0)))
+            .collect();
+        assert_eq!(order, vec![("work", 5), ("home", 9), ("work", 4)]);
+        let note = out["note"].as_str().expect("a cursor continues the list");
+        assert!(note.starts_with("suite : cursor="), "{note}");
+        // The cursor continues home below 9 (8 was left out) and marks work as done.
+        let cur = out["next"].as_str().expect("next");
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cur)
+            .expect("base64");
+        let m: Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(m["work"], json!(""));
+        assert_eq!(m["home"], json!(tools::mail::cursor_before(9)));
     }
 }

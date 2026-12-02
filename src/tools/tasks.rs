@@ -27,7 +27,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_task",
             Write,
-            "Create a task. due is YYYY-MM-DD or YYYY-MM-DDTHH:MM in the mailbox's time zone, optional.",
+            "Create a task, optionally with a due date.",
             [
                 req("title", "string", "Title"),
                 opt("due", "string", "Due date"),
@@ -49,7 +49,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "delete_task",
             Write,
-            "Delete a task. A copy is kept on the server running this program.",
+            "Delete a task.",
             [req("uid", "string", "The uid from list_tasks")],
             delete_task
         ),
