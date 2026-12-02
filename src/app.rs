@@ -24,6 +24,9 @@ pub struct Consent {
     pub expires: i64,
     /// A digest of the authorization request the page was shown for.
     pub digest: String,
+    /// Once approved: where the browser was sent. A second submission of the same page (the browser did not
+    /// follow the first redirect) is sent there again instead of failing.
+    pub approved: Option<String>,
 }
 
 /// Counts events per key in a sliding window.

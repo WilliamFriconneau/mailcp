@@ -130,6 +130,16 @@ fn page(title: &str, body: &str) -> Resp {
     Resp::html(200, crate::web::shell(title, body))
 }
 
+/// The consent page: its form may go to this server and, through the redirect that follows, to the return
+/// address of the client (a loopback address included).
+fn consent_resp_for(redirect: &str, title: &str, body: &str) -> Resp {
+    let sources = match origin_of(redirect) {
+        Some(o) => format!("'self' {o}"),
+        None => "'self'".to_string(),
+    };
+    page(title, body).with_form_action(&sources)
+}
+
 fn error_page(status: u16, message: &str) -> Resp {
     let mut r = Resp::html(
         status,
@@ -229,7 +239,13 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         let person = {
             let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
             match m.get(nonce.as_str()) {
-                Some(c) if c.expires > now_t && c.digest == bind => c.person.clone(),
+                Some(c) if c.expires > now_t && c.digest == bind => {
+                    if let Some(location) = &c.approved {
+                        // Already approved: the browser lost the first redirect (sent again, not a new code).
+                        return Resp::redirect(location);
+                    }
+                    c.person.clone()
+                }
                 Some(_) => {
                     m.remove(nonce.as_str());
                     return error_page(400, "This page has expired. Start again from your assistant.");
@@ -272,12 +288,21 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         if stored.is_err() {
             return error_page(500, "The approval could not be saved.");
         }
-        app.consents
+        let sent = back(&format!("code={code}"));
+        if let Some(c) = app
+            .consents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(nonce.as_str());
+            .get_mut(nonce.as_str())
+        {
+            c.approved = sent
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.clone());
+        }
         eprintln!("approved: {} for {person} ({})", client.name, rights.summary());
-        return back(&format!("code={code}"));
+        return sent;
     }
 
     // The first step: who is asking. A connector added with /mcp/<person> is for that person only.
@@ -335,6 +360,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 person: person.clone(),
                 expires: now_t + CONSENT_TTL,
                 digest: bind,
+                approved: None,
             },
         );
     }
@@ -365,6 +391,21 @@ fn invite_form(client: &str, q: &std::collections::HashMap<String, String>, note
     )
 }
 
+/// The origin (scheme, host, port) of a return address, for the form-action of the consent page: after the
+/// form is sent the browser is redirected there, and form-action also governs that redirect. `None` when the
+/// address is not a plain http(s) origin.
+fn origin_of(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let ok = !host.is_empty()
+        && !host.contains('@')
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+    ok.then(|| format!("{scheme}://{host}"))
+}
+
 fn consent_page(
     app: &App,
     person: &str,
@@ -380,7 +421,8 @@ fn consent_page(
         accounts: vec![],
     };
     let fields = crate::web::rights_fields(&defaults, &mine);
-    page(
+    consent_resp_for(
+        q.get("redirect_uri").map(String::as_str).unwrap_or(""),
         "Connect",
         &format!(
             "<h1>Connect {c}</h1><p><b>{c}</b> asks to use the mail, calendars and contacts of <b>{p}</b>. Tick what it may do:</p>{note}\
@@ -708,5 +750,80 @@ mod tests {
             ),
         );
         assert_eq!(r.status, 403);
+    }
+    #[test]
+    fn the_consent_page_lets_the_form_reach_a_loopback_return_address_and_a_resent_form_goes_back_there() {
+        let a = app();
+        let cb = "http://127.0.0.1:28417/mcp-auth";
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                &format!(r#"{{"client_name":"Local","redirect_uris":["{cb}"]}}"#),
+                Origin::Public,
+            ),
+        );
+        assert_eq!(r.status, 201);
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let (_, challenge) = pkce();
+        let auth = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s1&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encode(cb)
+        );
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        let r = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public),
+        );
+        let csp = r
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Content-Security-Policy")
+            .map(|(_, v)| v.clone())
+            .expect("csp");
+        // The browser applies form-action to the redirect that follows the form: the return address must be in it.
+        assert!(csp.contains("form-action 'self' http://127.0.0.1:28417;"), "{csp}");
+        assert!(!csp.contains("https:;"), "{csp}");
+        let html = String::from_utf8_lossy(&r.body).into_owned();
+        let nonce = html
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("nonce")
+            .to_string();
+        let approve = format!("{auth}&nonce={nonce}&decision=allow&area_mail=1&all=1");
+        let first = authorize(&a, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(first.status, 302);
+        let loc = |r: &Resp| {
+            r.headers
+                .iter()
+                .find(|(k, _)| k == "Location")
+                .map(|(_, v)| v.clone())
+                .expect("location")
+        };
+        assert!(loc(&first).starts_with("http://127.0.0.1:28417/mcp-auth?code="));
+        // The same form sent again (the browser did not follow the first redirect): same place, no new code.
+        let again = authorize(&a, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(again.status, 302);
+        assert_eq!(loc(&again), loc(&first));
+    }
+
+    #[test]
+    fn origin_of_keeps_scheme_host_and_port_only() {
+        assert_eq!(
+            origin_of("http://127.0.0.1:28417/mcp-auth?x=1").as_deref(),
+            Some("http://127.0.0.1:28417")
+        );
+        assert_eq!(
+            origin_of("https://claude.ai/api/mcp/auth_callback").as_deref(),
+            Some("https://claude.ai")
+        );
+        assert_eq!(origin_of("http://[::1]:9/cb").as_deref(), Some("http://[::1]:9"));
+        assert_eq!(origin_of("javascript:alert(1)"), None);
+        assert_eq!(origin_of("https://a b/"), None);
+        assert_eq!(origin_of("https://u@evil.example/"), None);
     }
 }
