@@ -46,7 +46,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_event",
             Write,
-            "Create an event. start and end are YYYY-MM-DDTHH:MM in the mailbox's time zone, or YYYY-MM-DD with all_day=true. Without end: one hour (or one day).",
+            "Create an event. start and end are YYYY-MM-DDTHH:MM in the mailbox's time zone, or YYYY-MM-DD with all_day=true. Without end: one hour (or one day). Participants are never added here: use invite.",
             [
                 req("title", "string", "Title"),
                 req("start", "string", "Start"),
@@ -63,11 +63,6 @@ pub fn tools() -> Vec<Tool> {
                     "reminder_minutes",
                     "integer",
                     "Reminder before the start, 30 by default, -1 for none"
-                ),
-                opt(
-                    "attendees",
-                    "strings",
-                    "Ignored: participants are not added here because the server could mail them at once. Use invite"
                 )
             ],
             create_event
@@ -584,11 +579,11 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     )))
 }
 
-/// The attendees of `create_event` are never written: a CalDAV server (Google, iCloud, Nextcloud) may mail an invitation
-/// by itself for each ATTENDEE. Only `invite` sends mail, so the model is pointed to it.
+/// `create_event` has no attendees (it is not in its schema) and never writes any: only `invite` sends invitations. A
+/// model that passes the field anyway is told where it went.
 fn attendees_note(a: &Args) -> &'static str {
     if a.strings("attendees").is_some_and(|v| !v.is_empty()) {
-        " The attendees were not added (the server could mail them at once): use invite."
+        " The attendees were not added: create_event does not handle them, use invite."
     } else {
         ""
     }
@@ -1048,5 +1043,22 @@ mod tests {
             assert!(e.contains("not a valid address"), "{bad}: {e}");
         }
         assert!(valid_attendees(&["first.last+tag@x.fr".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn create_event_has_no_attendees_in_its_schema_or_its_note() {
+        let t = tools();
+        let ce = t.iter().find(|t| t.name == "create_event").expect("create_event");
+        assert!(
+            !ce.schema(false)["properties"]
+                .as_object()
+                .expect("props")
+                .contains_key("attendees")
+        );
+        assert!(ce.description.contains("use invite"));
+        let note = attendees_note(&Args(&json!({"attendees": ["x@y.fr"]})));
+        for brand in ["Google", "iCloud", "Nextcloud"] {
+            assert!(!note.contains(brand) && !ce.description.contains(brand));
+        }
     }
 }
