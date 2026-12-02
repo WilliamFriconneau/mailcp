@@ -162,6 +162,14 @@ the same account.
   Microsoft time-zone names in task due times, the exact consent wording of both consoles, and the Gmail label commands.
   If one of them fails on your account, the error text of the tool says which call was refused.
 
+## Proxy in front of the add-on
+
+The limits per client address (sign-in attempts, registrations) count the address in the `X-Forwarded-For` header, and only
+when the request comes from a private address (a proxy on the same machine or network). Several lines of that header are
+read as one list, and **the rightmost entry is the one used**: the proxy in front of the add-on must **append** the address
+of its client to the header, and not pass on a header written by the
+client as if it were its own. An entry that is not an IP address is ignored and the address of the proxy is used instead.
+
 ## Rights
 
 When a connection is approved the person ticks what it may do. Nothing about sending is ticked by default. A connection
