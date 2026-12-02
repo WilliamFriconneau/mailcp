@@ -1,13 +1,14 @@
 //! Mail tools: read, search, draft, send, reply, forward, sort, and the folders.
 
 use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, opt, req};
-use crate::imap::{self, Imap, Seg, t};
+use crate::auth::Provider;
+use crate::imap::{self, Imap, Seg, string, t};
 use crate::util::{self, Res};
 use base64::Engine as _;
 use lettre::address::Envelope;
 use lettre::message::header::{self, ContentType};
 use lettre::message::{Attachment, Mailboxes, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
 use lettre::{Address, Message, SmtpTransport, Transport};
 use mail_parser::MessageParser;
 use serde_json::{Value, json};
@@ -594,10 +595,21 @@ fn without_bcc(raw: &[u8]) -> Vec<u8> {
 }
 
 fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
+    let login = mb.mail_login()?;
+    if login.xoauth {
+        // Google and Microsoft: port 587 (STARTTLS), SASL XOAUTH2 with the access token.
+        return Ok(SmtpTransport::starttls_relay(&mb.smtp_host)
+            .map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?
+            .port(mb.smtp_port)
+            .credentials(Credentials::new(login.user, login.password))
+            .authentication(vec![Mechanism::Xoauth2])
+            .timeout(Some(Duration::from_secs(60)))
+            .build());
+    }
     Ok(SmtpTransport::relay(&mb.smtp_host)
         .map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?
         .port(mb.smtp_port)
-        .credentials(Credentials::new(mb.login.user.clone(), mb.login.password.clone()))
+        .credentials(Credentials::new(login.user, login.password))
         .timeout(Some(Duration::from_secs(60)))
         .build())
 }
@@ -611,6 +623,10 @@ fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Vec<String>> {
     transport(mb)?
         .send_raw(envelope, raw)
         .map_err(|e| format!("the server refused the mail: {e}"))?;
+    // Gmail and Outlook file what goes through their SMTP server in Sent themselves: a copy would be a duplicate.
+    if mb.files_sent_mail() {
+        return Ok(dests);
+    }
     let mut c = mb.imap()?;
     let sent = c.special("\\Sent", "Sent")?;
     // The mail is gone already; a failed copy must not look like a failed send.
@@ -896,7 +912,21 @@ fn list_folders(mb: &Mailbox, _a: &Args) -> Res<Value> {
             continue;
         }
         let (mails, unread) = c.status(&f.name).unwrap_or((0, 0));
-        let role = ["Sent", "Drafts", "Trash", "Junk", "Archive"]
+        let roles: &[&str] = if mb.provider == Some(Provider::Google) {
+            &[
+                "Sent",
+                "Drafts",
+                "Trash",
+                "Junk",
+                "Archive",
+                "All",
+                "Important",
+                "Flagged",
+            ]
+        } else {
+            &["Sent", "Drafts", "Trash", "Junk", "Archive"]
+        };
+        let role = roles
             .iter()
             .find(|r| f.attrs.iter().any(|a| a.eq_ignore_ascii_case(&format!("\\{r}"))))
             .copied()
@@ -906,21 +936,62 @@ fn list_folders(mb: &Mailbox, _a: &Args) -> Res<Value> {
     Ok(Value::Array(out))
 }
 
+/// Gmail: the folders `INBOX` and `[Gmail]/…` (All Mail, Important, Starred, Sent, Drafts, Spam, Trash) are the system's;
+/// every other folder is a label.
+fn gmail_system_folder(c: &mut Imap, name: &str) -> bool {
+    if name.eq_ignore_ascii_case("INBOX") || name.starts_with('[') {
+        return true;
+    }
+    c.list().unwrap_or_default().iter().any(|f| {
+        f.name == name
+            && f.attrs.iter().any(|a| {
+                [
+                    "\\All",
+                    "\\Drafts",
+                    "\\Important",
+                    "\\Sent",
+                    "\\Junk",
+                    "\\Trash",
+                    "\\Flagged",
+                ]
+                .iter()
+                .any(|r| a.eq_ignore_ascii_case(r))
+            })
+    })
+}
+
+fn guard_system_folder(mb: &Mailbox, c: &mut Imap, name: &str, what: &str) -> Res<()> {
+    if mb.provider == Some(Provider::Google) && gmail_system_folder(c, name) {
+        return Err(format!(
+            "{what} refused: \"{name}\" is a system folder of Gmail (only your own labels can be changed)"
+        ));
+    }
+    Ok(())
+}
+
 fn create_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
     let name = a.need("name")?;
-    mb.imap()?.create(name)?;
+    let mut c = mb.imap()?;
+    if mb.provider == Some(Provider::Google) && (name.starts_with('[') || name.eq_ignore_ascii_case("INBOX")) {
+        return Err(format!("\"{name}\" is reserved by Gmail: choose another label name"));
+    }
+    c.create(name)?;
     Ok(json!(format!("folder created: {name}")))
 }
 
 fn rename_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
     let (from, to) = (a.need("from")?, a.need("to")?);
-    mb.imap()?.rename(from, to)?;
+    let mut c = mb.imap()?;
+    guard_system_folder(mb, &mut c, from, "rename")?;
+    guard_system_folder(mb, &mut c, to, "rename")?;
+    c.rename(from, to)?;
     Ok(json!(format!("folder renamed: {from} -> {to}")))
 }
 
 fn delete_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
     let name = a.need("name")?;
     let mut c = mb.imap()?;
+    guard_system_folder(mb, &mut c, name, "deletion")?;
     let (n, _) = c.status(name).map_err(|_| format!("folder not found: {name}"))?;
     if n > 0 {
         return Err(format!("folder \"{name}\" is not empty ({n} mails): refused"));
@@ -930,8 +1001,12 @@ fn delete_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
 }
 
 /// `Sent`, `Trash`… name a role when no folder has that name.
-fn resolve_role(c: &mut Imap, name: &str) -> Res<String> {
+fn resolve_role(mb: &Mailbox, c: &mut Imap, name: &str) -> Res<String> {
+    let gmail = mb.provider == Some(Provider::Google);
     let role = match name.to_ascii_lowercase().as_str() {
+        "all" | "all mail" if gmail => "\\All",
+        "important" if gmail => "\\Important",
+        "starred" if gmail => "\\Flagged",
         "sent" => "\\Sent",
         "drafts" => "\\Drafts",
         "trash" => "\\Trash",
@@ -944,7 +1019,7 @@ fn resolve_role(c: &mut Imap, name: &str) -> Res<String> {
 
 fn move_to(mb: &Mailbox, uid: u32, from: &str, to: &str) -> Res<String> {
     let mut c = mb.imap()?;
-    let to = resolve_role(&mut c, to)?;
+    let to = resolve_role(mb, &mut c, to)?;
     c.select(from, true)?;
     c.move_uid(uid, &to)?;
     Ok(to)
@@ -958,14 +1033,23 @@ fn move_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
 
 fn archive_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
+    let gmail = mb.provider == Some(Provider::Google);
     let archive = {
         let mut c = mb.imap()?;
-        let name = c.special("\\Archive", "Archive")?;
-        if c.status(&name).is_err() {
-            c.create(&name)?;
+        if gmail {
+            // Gmail has no Archive folder: a mail is archived when it leaves the Inbox, and stays in All Mail.
+            c.special("\\All", "[Gmail]/All Mail")?
+        } else {
+            let name = c.special("\\Archive", "Archive")?;
+            if c.status(&name).is_err() {
+                c.create(&name)?;
+            }
+            name
         }
-        name
     };
+    if gmail && folder_arg(a) == archive {
+        return Err(format!("mail {uid} is already in {archive}: nothing to archive"));
+    }
     move_to(mb, uid, folder_arg(a), &archive)?;
     Ok(json!(format!("mail {uid} archived in {archive}")))
 }
@@ -1001,12 +1085,48 @@ fn tag_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         return Err("label: letters, digits, dash and underscore only (40 at most)".into());
     }
     let remove = a.bool("remove").unwrap_or(false);
+    if mb.provider == Some(Provider::Google) {
+        return gmail_label(mb, uid, folder_arg(a), label, remove);
+    }
     let mut c = open(mb, folder_arg(a), true)?;
     c.store(uid, if remove { "-FLAGS" } else { "+FLAGS" }, label)?;
     Ok(json!(format!(
         "label {}: {label}",
         if remove { "removed" } else { "added" }
     )))
+}
+
+/// Gmail: a label is a folder. Adding it copies the mail into the label's folder (it stays where it is); removing it
+/// takes the copy out of the label's folder, found by its Message-ID.
+fn gmail_label(mb: &Mailbox, uid: u32, folder: &str, label: &str, remove: bool) -> Res<Value> {
+    let mut c = open(mb, folder, true)?;
+    if gmail_system_folder(&mut c, label) {
+        return Err(format!("\"{label}\" is a system folder of Gmail, not a label of yours"));
+    }
+    if !remove {
+        if c.status(label).is_err() {
+            c.create(label)?;
+        }
+        c.select(folder, true)?;
+        c.copy_uid(uid, label)?;
+        return Ok(json!(format!("label added: {label} (the mail stays in {folder})")));
+    }
+    let raw = c.fetch_header_fields(uid, "MESSAGE-ID")?;
+    let id = MessageParser::new()
+        .parse_headers(&raw)
+        .and_then(|m| m.message_id().map(str::to_string))
+        .ok_or("this mail has no Message-ID: its label cannot be found")?;
+    c.select(label, true).map_err(|_| format!("label not found: {label}"))?;
+    let mut crit = vec![t("HEADER Message-ID ")];
+    crit.extend(string(&format!("<{}>", id.trim_matches(['<', '>']))));
+    let found = c.uid_search(crit)?;
+    if found.is_empty() {
+        return Ok(json!(format!("the mail does not carry the label {label}")));
+    }
+    for u in found {
+        c.remove_uid(u)?;
+    }
+    Ok(json!(format!("label removed: {label} (the mail is kept)")))
 }
 
 fn quota(mb: &Mailbox, _a: &Args) -> Res<Value> {

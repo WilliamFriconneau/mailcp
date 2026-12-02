@@ -1,0 +1,31 @@
+{
+  "value": [
+    {
+      "id": "AAMkADEXAMPLEtask1=",
+      "title": "Send the report",
+      "status": "notStarted",
+      "importance": "normal",
+      "body": {"contentType": "text", "content": "Final version, PDF"},
+      "dueDateTime": {"dateTime": "2026-12-05T00:00:00.0000000", "timeZone": "UTC"}
+    },
+    {
+      "id": "AAMkADEXAMPLEtask2=",
+      "title": "Call the supplier",
+      "status": "notStarted",
+      "body": {"contentType": "text", "content": ""},
+      "dueDateTime": {"dateTime": "2026-12-04T14:30:00.0000000", "timeZone": "Europe/Paris"}
+    },
+    {
+      "id": "AAMkADEXAMPLEtask3=",
+      "title": "Old thing",
+      "status": "completed",
+      "body": {"contentType": "text", "content": ""}
+    },
+    {
+      "id": "AAMkADEXAMPLEtask4=",
+      "title": "Half done",
+      "status": "inProgress",
+      "body": {"contentType": "text", "content": ""}
+    }
+  ]
+}

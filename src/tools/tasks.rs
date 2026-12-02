@@ -2,7 +2,9 @@
 
 use super::calendar::parse_when;
 use super::{Args, Kind, Mailbox, Tool, opt, req};
+use crate::auth::Provider;
 use crate::dav::{self, calendar_query};
+use crate::graph;
 use crate::util::{self, Res, escape_text, fields, fold_all, unfold};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -54,6 +56,33 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
+/// Where the tasks of this mailbox are: not on Google over CalDAV.
+fn guard(mb: &Mailbox) -> Res<()> {
+    if mb.provider == Some(Provider::Google) {
+        return Err("tasks are not available for a Google mailbox: Google Calendar does not offer tasks (VTODO) over CalDAV, and Google Tasks has no CalDAV access".into());
+    }
+    Ok(())
+}
+
+/// (list id, task) of every task of every Microsoft To Do list.
+fn graph_tasks(g: &graph::Graph) -> Res<Vec<(String, serde_json::Value)>> {
+    let mut out = Vec::new();
+    for (id, _, _) in g.task_lists()? {
+        out.extend(g.tasks(&id)?.into_iter().map(|t| (id.clone(), t)));
+    }
+    Ok(out)
+}
+
+fn graph_default_list(g: &graph::Graph) -> Res<String> {
+    let lists = g.task_lists()?;
+    lists
+        .iter()
+        .find(|l| l.2)
+        .or(lists.first())
+        .map(|l| l.0.clone())
+        .ok_or_else(|| "no task list was found".to_string())
+}
+
 fn task_list(mb: &Mailbox) -> Res<(String, String)> {
     mb.dav
         .calendars()?
@@ -93,8 +122,34 @@ fn due_text(ics: &str, mb: &Mailbox) -> String {
         .unwrap_or_default()
 }
 
+fn sort_tasks(out: &mut [Value]) {
+    out.sort_by(|x, y| {
+        let key = |v: &Value| {
+            (
+                v["due"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("9999")
+                    .to_string(),
+                v["title"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(x).cmp(&key(y))
+    });
+}
+
 fn list_tasks(mb: &Mailbox, a: &Args) -> Res<Value> {
+    guard(mb)?;
     let completed = a.bool("completed").unwrap_or(false);
+    if let Some(g) = &mb.graph {
+        let mut out: Vec<Value> = graph_tasks(g)?
+            .iter()
+            .filter(|(_, t)| completed || graph::task_status(t) != "COMPLETED")
+            .map(|(l, t)| graph::task_from_graph(t, l, mb.tz))
+            .collect();
+        sort_tasks(&mut out);
+        return Ok(Value::Array(out));
+    }
     let mut out = Vec::new();
     for (_, ics, _) in all_tasks(mb)? {
         let status = fields(&ics, "STATUS")
@@ -109,24 +164,30 @@ fn list_tasks(mb: &Mailbox, a: &Args) -> Res<Value> {
                         "due": due_text(&ics, mb), "status": status,
                         "description": util::truncate(&fields(&ics, "DESCRIPTION").into_iter().next().unwrap_or_default(), 500)}));
     }
-    out.sort_by(|x, y| {
-        let key = |v: &Value| {
-            (
-                v["due"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("9999")
-                    .to_string(),
-                v["title"].as_str().unwrap_or("").to_string(),
-            )
-        };
-        key(x).cmp(&key(y))
-    });
+    sort_tasks(&mut out);
     Ok(Value::Array(out))
 }
 
 fn create_task(mb: &Mailbox, a: &Args) -> Res<Value> {
+    guard(mb)?;
     let title = a.need("title")?;
+    if let Some(g) = &mb.graph {
+        let due = a
+            .str("due")
+            .map(|d| parse_when(d, mb.tz).map(|x| (x, d.len() <= 10)))
+            .transpose()?;
+        let body = graph::task_body(
+            title,
+            due.as_ref().map(|(d, date_only)| (d, *date_only)),
+            a.or("description", ""),
+            a.int("reminder_minutes"),
+            mb.tz,
+        );
+        let list = graph_default_list(g)?;
+        let made = g.create_task(&list, &body)?;
+        let uid = format!("{list}~{}", made["id"].as_str().unwrap_or(""));
+        return Ok(json!(format!("task created: {title} (uid {uid})")));
+    }
     let (href, _) = task_list(mb)?;
     let uid = util::uuid4();
     let now = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -177,8 +238,16 @@ fn create_task(mb: &Mailbox, a: &Args) -> Res<Value> {
 }
 
 fn complete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
+    guard(mb)?;
     let uid = a.need("uid")?;
     let done = a.bool("completed").unwrap_or(true);
+    if let Some(g) = &mb.graph {
+        let (list, id) = graph::split_task_uid(uid).ok_or("`uid` must be the uid given by list_tasks")?;
+        mb.backup(&format!("task-{id}.json"), &json!({"list": list, "id": id}).to_string());
+        let status = if done { "completed" } else { "notStarted" };
+        g.patch_task(list, id, &json!({"status": status}))?;
+        return Ok(json!(if done { "task completed" } else { "task reopened" }));
+    }
     let (href, ics, etag) = find(mb, uid)?;
     mb.backup(&format!("task-{uid}.ics"), &ics);
     let now = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -217,7 +286,20 @@ fn complete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
 }
 
 fn delete_task(mb: &Mailbox, a: &Args) -> Res<Value> {
+    guard(mb)?;
     let uid = a.need("uid")?;
+    if let Some(g) = &mb.graph {
+        let (list, id) = graph::split_task_uid(uid).ok_or("`uid` must be the uid given by list_tasks")?;
+        // The task is read first: a copy is kept, and a wrong uid is an error and not a silent success.
+        let task = g
+            .tasks(list)?
+            .into_iter()
+            .find(|t| t["id"].as_str() == Some(id))
+            .ok_or_else(|| format!("task not found: {uid}"))?;
+        mb.backup(&format!("task-{id}.json"), &task.to_string());
+        g.delete_task(list, id)?;
+        return Ok(json!("task deleted. A copy was kept."));
+    }
     let (href, ics, etag) = find(mb, uid)?;
     mb.backup(&format!("task-{uid}.ics"), &ics);
     mb.dav.delete(&href, etag.as_deref())?;

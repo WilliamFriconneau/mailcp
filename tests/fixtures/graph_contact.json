@@ -1,0 +1,20 @@
+{
+  "id": "AAMkAGEXAMPLEcontact1=",
+  "displayName": "Ada Lovelace",
+  "givenName": "Ada",
+  "surname": "Lovelace",
+  "companyName": "Analytical; Engines",
+  "jobTitle": "Mathematician",
+  "emailAddresses": [
+    {"name": "Ada", "address": "ada@example.org"},
+    {"name": "Ada work", "address": "ada.lovelace@example.net"}
+  ],
+  "mobilePhone": "+33 6 00 00 00 01",
+  "businessPhones": ["+33 1 00 00 00 02"],
+  "homePhones": ["+33 1 00 00 00 03"],
+  "birthday": "1815-12-10T00:00:00Z",
+  "personalNotes": "Met at the fair, loves tea",
+  "homeAddress": {"street": "1 Example Street", "city": "Paris", "state": "", "postalCode": "75000", "countryOrRegion": "France"},
+  "categories": ["Family", "Friends, close"],
+  "parentFolderId": "AAMkAGEXAMPLEfolder1="
+}

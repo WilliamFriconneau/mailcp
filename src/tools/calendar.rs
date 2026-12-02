@@ -2,6 +2,7 @@
 
 use super::{Args, CALENDAR_WARNING, Kind, Mailbox, Tool, opt, req};
 use crate::dav::{calendar_query, event_by_uid};
+use crate::graph;
 use crate::util::{self, Res, clean_text, escape_text, fields, fold_all, unescape_text, unfold};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -292,6 +293,20 @@ fn parse_events(ics: &str, calendar: &str, tz: Tz) -> Vec<Event> {
 
 /// Events overlapping [from, to], recurring ones expanded by the server.
 pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Vec<Event>> {
+    if let Some(g) = &mb.graph {
+        let mut out = Vec::new();
+        for (id, name, _) in g.calendars()? {
+            if only.is_some_and(|o| !name.trim().eq_ignore_ascii_case(o.trim())) {
+                continue;
+            }
+            // A calendar that fails must not hide the others.
+            let Ok(items) = g.calendar_view(&id, from, to) else {
+                continue;
+            };
+            out.extend(items.iter().filter_map(|v| graph::event_from_graph(v, &name, mb.tz)));
+        }
+        return Ok(out);
+    }
     let q = calendar_query(
         "VEVENT",
         Some((&from.format(UTC_FMT).to_string(), &to.format(UTC_FMT).to_string())),
@@ -315,6 +330,14 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
 }
 
 fn calendars(mb: &Mailbox, _a: &Args) -> Res<Value> {
+    if let Some(g) = &mb.graph {
+        return Ok(Value::Array(
+            g.calendars()?
+                .into_iter()
+                .map(|(id, name, _)| json!({"name": name, "ref": id}))
+                .collect(),
+        ));
+    }
     Ok(Value::Array(
         mb.dav
             .calendars()?
@@ -447,6 +470,26 @@ pub fn vevent(
     fold_all(&l)
 }
 
+/// A Graph calendar by name, the default one without a name.
+fn pick_graph_calendar(g: &graph::Graph, name: Option<&str>) -> Res<(String, String)> {
+    let cals = g.calendars()?;
+    match name {
+        None => cals
+            .iter()
+            .find(|c| c.2)
+            .or(cals.first())
+            .map(|c| (c.0.clone(), c.1.clone()))
+            .ok_or_else(|| "no calendar".to_string()),
+        Some(w) => {
+            let names: Vec<String> = cals.iter().map(|c| c.1.clone()).collect();
+            cals.into_iter()
+                .find(|c| c.1.trim().eq_ignore_ascii_case(w.trim()))
+                .map(|c| (c.0, c.1))
+                .ok_or_else(|| format!("unknown calendar: {w}. Existing: {}", names.join(", ")))
+        }
+    }
+}
+
 fn pick_calendar(mb: &Mailbox, name: Option<&str>) -> Res<(String, String)> {
     let cals = mb.dav.calendars()?;
     let tasks = |n: &str| ["tasks", "tâches", "taches"].contains(&n.trim().to_lowercase().as_str());
@@ -484,13 +527,35 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     if end < start {
         return Err("the event ends before it starts".into());
     }
-    let (href, name) = pick_calendar(mb, a.str("calendar"))?;
-    let uid = util::uuid4();
     let reminder = match a.int("reminder_minutes") {
         Some(m) => Some(m),
         None if a.value("reminder_minutes").is_some_and(Value::is_null) => None,
         None => Some(30),
     };
+    if let Some(g) = &mb.graph {
+        let (cal, name) = pick_graph_calendar(g, a.str("calendar"))?;
+        let body = graph::event_body(
+            title,
+            &start,
+            &end,
+            all_day,
+            a.or("location", ""),
+            a.or("description", ""),
+            reminder,
+        );
+        let made = g.create_event(&cal, &body)?;
+        let uid = made["id"].as_str().unwrap_or("");
+        let note = if a.strings("attendees").is_some_and(|v| !v.is_empty()) {
+            " The attendees were not added (Microsoft would mail them at once): use invite."
+        } else {
+            ""
+        };
+        return Ok(json!(format!(
+            "event created in \"{name}\": {title} (uid {uid}).{note}"
+        )));
+    }
+    let (href, name) = pick_calendar(mb, a.str("calendar"))?;
+    let uid = util::uuid4();
     let body = vevent(
         &uid,
         title,
@@ -555,7 +620,35 @@ fn rewrite(ics: &str, add: &[String], drop: &[&str]) -> String {
     fold_all(&out)
 }
 
+fn update_event_graph(mb: &Mailbox, g: &graph::Graph, a: &Args) -> Res<Value> {
+    let uid = a.need("uid")?;
+    let ev = g.event(uid)?;
+    mb.backup(&format!("event-{uid}.json"), &ev.to_string());
+    let when = |key: &str| a.str(key).map(|v| parse_when(v, mb.tz)).transpose();
+    let patch = graph::event_patch(
+        &ev,
+        mb.tz,
+        a.str("title"),
+        when("start")?,
+        when("end")?,
+        a.bool("all_day"),
+        a.str_raw("location"),
+        a.str_raw("description"),
+    );
+    if patch.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Ok(json!("nothing to change"));
+    }
+    g.patch_event(uid, &patch)?;
+    let name = g.event_calendar_name(uid);
+    Ok(json!(format!(
+        "event changed in \"{name}\" (uid {uid}). The previous version was kept."
+    )))
+}
+
 fn update_event(mb: &Mailbox, a: &Args) -> Res<Value> {
+    if let Some(g) = &mb.graph {
+        return update_event_graph(mb, g, a);
+    }
     let uid = a.need("uid")?;
     let (href, etag, ics, name) = find_event(mb, uid)?;
     mb.backup(&format!("event-{uid}.ics"), &ics);
@@ -601,6 +694,13 @@ fn update_event(mb: &Mailbox, a: &Args) -> Res<Value> {
 
 fn delete_event(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
+    if let Some(g) = &mb.graph {
+        let ev = g.event(uid)?;
+        mb.backup(&format!("event-{uid}.json"), &ev.to_string());
+        let name = g.event_calendar_name(uid);
+        g.delete_event(uid)?;
+        return Ok(json!(format!("event deleted from \"{name}\". A copy was kept.")));
+    }
     let (href, etag, ics, name) = find_event(mb, uid)?;
     mb.backup(&format!("event-{uid}.ics"), &ics);
     mb.dav.delete(&href, etag.as_deref())?;
@@ -671,13 +771,36 @@ fn free_slots(mb: &Mailbox, a: &Args) -> Res<Value> {
     Ok(Value::Array(out))
 }
 
+/// The iCalendar text of a Graph event, from which the invitation is made (the mail goes through SMTP, as for CalDAV).
+fn graph_ics(mb: &Mailbox, g: &graph::Graph, id: &str) -> Res<String> {
+    let v = g.event(id)?;
+    let e = graph::event_from_graph(&v, "", mb.tz).ok_or("the event cannot be read")?;
+    let uid = v["iCalUId"].as_str().filter(|u| !u.is_empty()).unwrap_or(id);
+    // The model's end of a whole-day event is its last day; iCalendar wants the day after.
+    let end = if e.all_day { e.end + Duration::days(1) } else { e.end };
+    Ok(vevent(
+        uid,
+        &e.title,
+        &e.start,
+        &end,
+        e.all_day,
+        &e.location,
+        &clean_text(&e.description, 4000),
+        None,
+        &[],
+    ))
+}
+
 fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.need("uid")?;
     let attendees = a
         .strings("attendees")
         .filter(|v| !v.is_empty())
         .ok_or("`attendees` is required")?;
-    let (_, _, ics, _) = find_event(mb, uid)?;
+    let ics = match &mb.graph {
+        Some(g) => graph_ics(mb, g, uid)?,
+        None => find_event(mb, uid)?.2,
+    };
     let plain = unfold(&ics);
     let mut lines: Vec<String> = plain
         .split('\n')

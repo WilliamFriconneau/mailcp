@@ -2,6 +2,7 @@
 
 use super::{Args, CONTACT_WARNING, Kind, Mailbox, Tool, opt, req};
 use crate::dav::{self, card_query};
+use crate::graph;
 use crate::util::{self, Res, clean_text, escape_text, fields, fold_all, prop_name, unfold, xml_escape};
 use chrono::{Datelike, Duration, Utc};
 use chrono_tz::Tz;
@@ -165,8 +166,54 @@ struct Card {
     text: String,
 }
 
+/// (ref, name) of the address books: the CardDAV ones, or the contact folders of Microsoft Graph (ref: the folder id,
+/// empty for the default folder).
+fn books(mb: &Mailbox) -> Res<Vec<(String, String)>> {
+    let Some(g) = &mb.graph else {
+        return mb.card_dav.address_books();
+    };
+    let mut v = g.contact_folders()?;
+    if !v.iter().any(|(_, n)| n.eq_ignore_ascii_case("Contacts")) {
+        v.insert(0, (String::new(), "Contacts".to_string()));
+    }
+    Ok(v)
+}
+
+/// A contact of Microsoft Graph is referred to as `graph:<id>`; a contact still to create as `new:<folder id>`.
+fn graph_id(r: &str) -> Res<&str> {
+    r.trim()
+        .strip_prefix("graph:")
+        .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_=+.".contains(c)))
+        .ok_or_else(|| "`ref` must be the reference given by search_contacts".to_string())
+}
+
+fn card_of(c: &serde_json::Value, book: &str) -> Card {
+    Card {
+        href: format!("graph:{}", c["id"].as_str().unwrap_or("")),
+        book: book.to_string(),
+        etag: None,
+        text: graph::vcard_from_contact(c),
+    }
+}
+
+/// The reference a new card of this book will have.
+fn new_ref(mb: &Mailbox, book_href: &str, uid: &str) -> String {
+    if mb.graph.is_some() {
+        format!("new:{book_href}")
+    } else {
+        format!("{}/{uid}.vcf", book_href.trim_end_matches('/'))
+    }
+}
+
+fn delete_card(mb: &Mailbox, card: &Card) -> Res<()> {
+    if let Some(g) = &mb.graph {
+        return g.delete_contact(graph_id(&card.href)?);
+    }
+    mb.card_dav.delete(&card.href, card.etag.as_deref()).map(|_| ())
+}
+
 fn book(mb: &Mailbox, name: &str) -> Res<(String, String)> {
-    let books = mb.dav.address_books()?;
+    let books = books(mb)?;
     let names: Vec<String> = books.iter().map(|(_, n)| n.clone()).collect();
     books
         .into_iter()
@@ -175,6 +222,21 @@ fn book(mb: &Mailbox, name: &str) -> Res<(String, String)> {
 }
 
 fn cards(mb: &Mailbox, href: &str, name: &str, text: &str) -> Res<Vec<Card>> {
+    if let Some(g) = &mb.graph {
+        // Graph has no such search: the contacts of the folder are read and filtered here, on the same fields as CardDAV.
+        let needle = text.to_lowercase();
+        return Ok(g
+            .contacts(href)?
+            .iter()
+            .map(|c| card_of(c, name))
+            .filter(|c| {
+                needle.is_empty()
+                    || ["FN", "EMAIL", "TEL", "NICKNAME", "ORG"]
+                        .iter()
+                        .any(|n| fields(&c.text, n).iter().any(|v| v.to_lowercase().contains(&needle)))
+            })
+            .collect());
+    }
     Ok(mb
         .dav
         .objects(href, &card_query(text))?
@@ -192,7 +254,10 @@ fn cards(mb: &Mailbox, href: &str, name: &str, text: &str) -> Res<Vec<Card>> {
 
 /// Only paths of the address-book home are accepted as a contact reference.
 fn check_ref(mb: &Mailbox, r: &str) -> Res<String> {
-    let home = mb.dav.addressbook_home();
+    if mb.graph.is_some() {
+        return graph_id(r).map(|id| format!("graph:{id}"));
+    }
+    let home = mb.card_dav.addressbook_home();
     let path = r.trim();
     if !path.starts_with('/') || path.contains("..") || !path.starts_with(home.trim_end_matches('/')) {
         return Err("`ref` must be the reference given by search_contacts".into());
@@ -202,7 +267,12 @@ fn check_ref(mb: &Mailbox, r: &str) -> Res<String> {
 
 fn load(mb: &Mailbox, r: &str) -> Res<Card> {
     let href = check_ref(mb, r)?;
-    let resp = mb.dav.get(&href)?;
+    if let Some(g) = &mb.graph {
+        let c = g.contact(graph_id(&href)?)?;
+        let folder = c["parentFolderId"].as_str().unwrap_or("").to_string();
+        return Ok(card_of(&c, &folder));
+    }
+    let resp = mb.card_dav.get(&href)?;
     Ok(Card {
         book: String::new(),
         etag: resp.etag,
@@ -231,7 +301,7 @@ fn summary(c: &Card) -> Value {
            "groups": groups_of(&c.text)})
 }
 
-fn groups_of(text: &str) -> Vec<String> {
+pub fn groups_of(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for l in text.split('\n').filter(|l| prop_name(l) == "CATEGORIES") {
         let v = l.split_once(':').map(|(_, v)| v).unwrap_or("");
@@ -259,10 +329,24 @@ fn groups_of(text: &str) -> Vec<String> {
     out
 }
 
-fn put_card(mb: &Mailbox, href: &str, lines: &[String], etag: Option<&str>, create_only: bool) -> Res<()> {
-    mb.dav
+/// Writes a card and returns its reference.
+fn put_card(mb: &Mailbox, href: &str, lines: &[String], etag: Option<&str>, create_only: bool) -> Res<String> {
+    if let Some(g) = &mb.graph {
+        let text = lines.join("\n");
+        return match href.strip_prefix("new:") {
+            Some(folder) => {
+                let made = g.create_contact(folder, &graph::new_contact_from_vcard(&text))?;
+                Ok(format!("graph:{}", made["id"].as_str().unwrap_or("")))
+            }
+            None => {
+                g.patch_contact(graph_id(href)?, &graph::contact_from_vcard(&text))?;
+                Ok(href.to_string())
+            }
+        };
+    }
+    mb.card_dav
         .put(href, &fold_all(lines), "text/vcard; charset=utf-8", etag, create_only)
-        .map(|_| ())
+        .map(|_| href.to_string())
 }
 
 fn lines_of(text: &str) -> Vec<String> {
@@ -321,7 +405,7 @@ fn today(tz: Tz) -> String {
 
 fn address_books(mb: &Mailbox, _a: &Args) -> Res<Value> {
     let mut out = Vec::new();
-    for (href, name) in mb.dav.address_books()? {
+    for (href, name) in books(mb)? {
         let n = cards(mb, &href, &name, "").map(|c| c.len()).ok();
         out.push(json!({"book": name, "ref": href, "contacts": n}));
     }
@@ -330,13 +414,12 @@ fn address_books(mb: &Mailbox, _a: &Args) -> Res<Value> {
 
 fn create_address_book(mb: &Mailbox, a: &Args) -> Res<Value> {
     let name = a.need("name")?;
-    if mb
-        .dav
-        .address_books()?
-        .iter()
-        .any(|(_, n)| n.eq_ignore_ascii_case(name))
-    {
+    if books(mb)?.iter().any(|(_, n)| n.eq_ignore_ascii_case(name)) {
         return Ok(json!(format!("the address book \"{name}\" already exists")));
+    }
+    if let Some(g) = &mb.graph {
+        g.create_contact_folder(name)?;
+        return Ok(json!(format!("address book created: {name}")));
     }
     let slug: String = name
         .to_lowercase()
@@ -345,7 +428,7 @@ fn create_address_book(mb: &Mailbox, a: &Args) -> Res<Value> {
         .collect();
     let path = format!(
         "{}/{}-book/",
-        mb.dav.addressbook_home().trim_end_matches('/'),
+        mb.card_dav.addressbook_home().trim_end_matches('/'),
         slug.trim_matches('-')
     );
     let body = format!(
@@ -353,7 +436,7 @@ fn create_address_book(mb: &Mailbox, a: &Args) -> Res<Value> {
         dav::NS_CARD,
         xml_escape(name)
     );
-    mb.dav
+    mb.card_dav
         .xml_request("MKCOL", &path, &body, "0")?
         .check("create the address book")?;
     Ok(json!(format!("address book created: {name}")))
@@ -362,7 +445,7 @@ fn create_address_book(mb: &Mailbox, a: &Args) -> Res<Value> {
 fn search_contacts(mb: &Mailbox, a: &Args) -> Res<Value> {
     let text = a.need("text")?;
     let mut out = vec![json!({"warning": CONTACT_WARNING})];
-    for (href, name) in mb.dav.address_books()? {
+    for (href, name) in books(mb)? {
         for c in cards(mb, &href, &name, text)? {
             out.push(summary(&c));
         }
@@ -425,7 +508,7 @@ fn all_birthdays(mb: &Mailbox) -> Res<Vec<Birthday>> {
         return Ok(v.clone());
     }
     let mut out = Vec::new();
-    for (href, name) in mb.dav.address_books()? {
+    for (href, name) in books(mb)? {
         for c in cards(mb, &href, &name, "")? {
             let first = |n: &str| fields(&c.text, n).into_iter().next().unwrap_or_default();
             if let Some((m, d, y)) = parse_birthday(&first("BDAY")) {
@@ -496,10 +579,13 @@ fn create_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
         l.push(format!("NOTE:{}", escape_text(&format!("{} : {}", today(mb.tz), n))));
     }
     l.push("END:VCARD".into());
-    let href = format!("{}/{uid}.vcf", book_href.trim_end_matches('/'));
-    put_card(mb, &href, &l, None, true)?;
+    let href = put_card(mb, &new_ref(mb, &book_href, &uid), &l, None, true)?;
     cache_clear(mb);
     Ok(json!(format!("contact created: {full} (ref {href})")))
+}
+
+fn slug_of(href: &str) -> String {
+    href.chars().filter(|c| c.is_ascii_alphanumeric()).take(40).collect()
 }
 
 fn cache_clear(_mb: &Mailbox) {}
@@ -614,13 +700,22 @@ fn delete_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
         &format!("contact-{}", card.href.rsplit('/').next().unwrap_or("card")),
         &card.text,
     );
-    mb.dav.delete(&card.href, card.etag.as_deref())?;
+    delete_card(mb, &card)?;
     Ok(json!("contact deleted. The card was kept."))
 }
 
 fn move_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
     let card = load(mb, a.need("ref")?)?;
     let (target, name) = book(mb, a.need("to_book")?)?;
+    if mb.graph.is_some() {
+        if card.book == target {
+            return Ok(json!(format!("the contact is already in \"{name}\"")));
+        }
+        mb.backup(&format!("contact-{}.vcf", slug_of(&card.href)), &card.text);
+        put_card(mb, &new_ref(mb, &target, ""), &lines_of(&card.text), None, true)?;
+        delete_card(mb, &card)?;
+        return Ok(json!(format!("contact moved to \"{name}\"")));
+    }
     let file = card.href.rsplit('/').next().unwrap_or("card.vcf").to_string();
     let parent = card
         .href
@@ -640,14 +735,14 @@ fn move_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
         None,
         true,
     )?;
-    mb.dav.delete(&card.href, card.etag.as_deref())?;
+    delete_card(mb, &card)?;
     Ok(json!(format!("contact moved to \"{name}\"")))
 }
 
 fn list_groups(mb: &Mailbox, a: &Args) -> Res<Value> {
     let only = a.str("book");
     let mut count: BTreeMap<(String, String), u32> = BTreeMap::new();
-    for (href, name) in mb.dav.address_books()? {
+    for (href, name) in books(mb)? {
         if only.is_some_and(|o| !name.eq_ignore_ascii_case(o)) {
             continue;
         }

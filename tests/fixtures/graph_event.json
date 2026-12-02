@@ -1,0 +1,30 @@
+{
+  "value": [
+    {
+      "id": "AAMkAEXAMPLEevent1=",
+      "subject": "Weekly sync",
+      "isAllDay": false,
+      "start": {"dateTime": "2026-12-03T09:00:00.0000000", "timeZone": "UTC"},
+      "end": {"dateTime": "2026-12-03T10:30:00.0000000", "timeZone": "UTC"},
+      "location": {"displayName": "Room 4"},
+      "body": {"contentType": "html", "content": "<html><body><p>Agenda &amp; notes</p></body></html>"},
+      "createdDateTime": "2026-11-20T08:15:30.1234567Z",
+      "lastModifiedDateTime": "2026-11-21T10:00:00Z",
+      "iCalUId": "040000008200E00074C5B7101A82E00800000000EXAMPLE",
+      "attendees": [{"emailAddress": {"name": "Ada Example", "address": "ada@example.org"}, "type": "required"}],
+      "type": "singleInstance"
+    },
+    {
+      "id": "AAMkAEXAMPLEevent2=",
+      "subject": "Public holiday",
+      "isAllDay": true,
+      "start": {"dateTime": "2026-12-25T00:00:00.0000000", "timeZone": "UTC"},
+      "end": {"dateTime": "2026-12-26T00:00:00.0000000", "timeZone": "UTC"},
+      "location": {"displayName": ""},
+      "body": {"contentType": "text", "content": ""},
+      "createdDateTime": "2026-01-02T00:00:00Z",
+      "lastModifiedDateTime": "2026-01-02T00:00:00Z",
+      "type": "occurrence"
+    }
+  ]
+}
