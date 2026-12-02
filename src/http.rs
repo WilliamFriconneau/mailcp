@@ -154,6 +154,22 @@ fn is_private(ip: &str) -> bool {
 
 type Built = Result<(tiny_http::Request, Req), Box<(tiny_http::Request, Resp)>>;
 
+/// The address the per-IP limits count. Behind a proxy it is in X-Forwarded-For, and only believed from a private sender.
+/// Each proxy appends the address it saw, so the rightmost entry is the one added by our trusted proxy; the entries to
+/// its left are written by the client and can be anything.
+fn client_ip(peer: &str, headers: &HashMap<String, String>) -> String {
+    if is_private(peer) {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.rsplit(',').next())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| peer.to_string())
+    } else {
+        peer.to_string()
+    }
+}
+
 fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
     let mut headers = HashMap::new();
     for h in rq.headers() {
@@ -177,17 +193,7 @@ fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
     }
     let peer = peer_ip(&rq);
     let trusted = door.trusted.iter().any(|t| t == &peer);
-    // Behind a proxy the visitor's address is in X-Forwarded-For; it is only believed from a private sender.
-    let ip = if is_private(&peer) {
-        headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.split(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(peer.clone())
-    } else {
-        peer.clone()
-    };
+    let ip = client_ip(&peer, &headers);
     let origin = match door.kind {
         DoorKind::Public => Origin::Public,
         DoorKind::Tailnet => Origin::Tailnet(
@@ -263,4 +269,30 @@ pub fn serve(listen: &str, door: Door, handler: Handler) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xff(v: &str) -> HashMap<String, String> {
+        HashMap::from([("x-forwarded-for".to_string(), v.to_string())])
+    }
+
+    #[test]
+    fn the_rightmost_forwarded_address_is_the_visitor_seen_by_the_proxy() {
+        assert_eq!(
+            client_ip("172.30.32.2", &xff("1.1.1.1, 2.2.2.2, 203.0.113.9")),
+            "203.0.113.9"
+        );
+        assert_eq!(client_ip("172.30.32.2", &xff("203.0.113.9")), "203.0.113.9");
+        assert_eq!(client_ip("172.30.32.2", &xff("6.6.6.6,  203.0.113.9 ")), "203.0.113.9");
+    }
+
+    #[test]
+    fn the_header_is_ignored_from_a_public_sender_or_when_empty() {
+        assert_eq!(client_ip("198.51.100.4", &xff("1.1.1.1")), "198.51.100.4");
+        assert_eq!(client_ip("172.30.32.2", &xff("")), "172.30.32.2");
+        assert_eq!(client_ip("172.30.32.2", &HashMap::new()), "172.30.32.2");
+    }
 }
