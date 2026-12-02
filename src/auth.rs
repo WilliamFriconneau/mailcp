@@ -337,8 +337,9 @@ pub fn refresh_call(
     token_call(&ep.token_url, &f)
 }
 
-/// The address of the account, from the answer of userinfo (Google) or Graph `/me` (Microsoft).
-pub fn email_from_userinfo(p: Provider, v: &Value) -> Option<String> {
+/// The addresses an account is known by, the one to use first: from the answer of userinfo (Google) or Graph `/me`
+/// (Microsoft: the sign-in name, then `mail`). A mailbox created earlier may carry either, so a reconnection accepts both.
+pub fn emails_from_userinfo(p: Provider, v: &Value) -> Vec<String> {
     let pick = |k: &str| {
         v[k].as_str()
             .map(str::trim)
@@ -353,15 +354,29 @@ pub fn email_from_userinfo(p: Provider, v: &Value) -> Option<String> {
                 Value::String(s) => s.eq_ignore_ascii_case("true"),
                 _ => false,
             };
-            verified.then(|| pick("email")).flatten()
+            verified.then(|| pick("email")).flatten().into_iter().collect()
         }
-        // The sign-in name is set by the directory; `mail` is an attribute a user may be able to edit, so it only
-        // serves when there is no sign-in name.
-        Provider::Microsoft => pick("userPrincipalName").or_else(|| pick("mail")),
+        // The sign-in name is set by the directory; `mail` is an attribute a user may be able to edit, so it comes
+        // second, and only for recognising a mailbox that already exists.
+        Provider::Microsoft => {
+            let mut v: Vec<String> = pick("userPrincipalName").into_iter().collect();
+            if let Some(m) = pick("mail")
+                && !v.iter().any(|x| x.eq_ignore_ascii_case(&m))
+            {
+                v.push(m);
+            }
+            v
+        }
     }
 }
 
-pub fn account_email(p: Provider, ep: &Endpoints, access_token: &str) -> Res<String> {
+/// The address to create a mailbox with.
+#[cfg(test)]
+pub fn email_from_userinfo(p: Provider, v: &Value) -> Option<String> {
+    emails_from_userinfo(p, v).into_iter().next()
+}
+
+pub fn account_emails(p: Provider, ep: &Endpoints, access_token: &str) -> Res<Vec<String>> {
     let a = httpc::request_oauth(
         "GET",
         &ep.userinfo_url,
@@ -379,7 +394,11 @@ pub fn account_email(p: Provider, ep: &Endpoints, access_token: &str) -> Res<Str
         ));
     }
     let v: Value = serde_json::from_slice(&a.body).map_err(|_| "unreadable answer from the provider".to_string())?;
-    email_from_userinfo(p, &v).ok_or_else(|| "the provider did not give an email address for this account".to_string())
+    let v = emails_from_userinfo(p, &v);
+    if v.is_empty() {
+        return Err("the provider did not give a verified email address for this account".into());
+    }
+    Ok(v)
 }
 
 // ---- SASL XOAUTH2 ----

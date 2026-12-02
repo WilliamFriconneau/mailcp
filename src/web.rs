@@ -332,6 +332,41 @@ fn connect_section(app: &App) -> String {
     h
 }
 
+/// Whether a mailbox address is one of the addresses the provider gave for the account (case does not matter).
+fn is_one_of(user: &str, emails: &[String]) -> bool {
+    emails.iter().any(|e| e.eq_ignore_ascii_case(user))
+}
+
+/// The mailbox a finished sign-in belongs to, if it is one that exists: the one being reconnected (it must be the same
+/// account), or, for a new sign-in, a mailbox of the same provider with the same address. `emails` are all the addresses
+/// the provider knows the account by: a mailbox made with the sign-in name is recognised by `mail` and the other way round.
+fn known_account<'a>(
+    mine: &'a [Account],
+    reconnect: Option<&str>,
+    provider: &str,
+    emails: &[String],
+) -> Result<Option<&'a Account>, String> {
+    match reconnect {
+        Some(id) => {
+            let a = mine
+                .iter()
+                .find(|a| a.id == id && a.oauth.is_some())
+                .ok_or("The mailbox to reconnect no longer exists.")?;
+            if !is_one_of(&a.user, emails) {
+                return Err(format!(
+                    "You signed in as {}, but this mailbox is {}. Sign in with that account.",
+                    emails.first().map_or("another account", String::as_str),
+                    a.user
+                ));
+            }
+            Ok(Some(a))
+        }
+        None => Ok(mine
+            .iter()
+            .find(|a| a.oauth.as_ref().is_some_and(|l| l.provider == provider) && is_one_of(&a.user, emails))),
+    }
+}
+
 /// Ends a Google or Microsoft sign-in: the code is exchanged, the address of the account read, and the mailbox
 /// created (or, when it is a known one, reconnected). Returns what to tell the person.
 fn finish_connect(
@@ -384,32 +419,15 @@ fn finish_connect(
             provider.label()
         )
     })?;
-    let email = auth::account_email(provider, &ep, &tokens.access_token)?;
+    let emails = auth::account_emails(provider, &ep, &tokens.access_token)?;
+    let email = emails[0].clone();
     let link = OAuthLink {
         provider: provider.as_str().into(),
         refresh_token: refresh,
         needs_reconnect: false,
     };
     let mine = app.store.accounts_of(person);
-    let same = |a: &&Account| {
-        a.oauth.as_ref().is_some_and(|l| l.provider == link.provider) && a.user.eq_ignore_ascii_case(&email)
-    };
-    let known = match &flow.reconnect {
-        Some(id) => {
-            let a = mine
-                .iter()
-                .find(|a| &a.id == id && a.oauth.is_some())
-                .ok_or("The mailbox to reconnect no longer exists.")?;
-            if !a.user.eq_ignore_ascii_case(&email) {
-                return Err(format!(
-                    "You signed in as {email}, but this mailbox is {}. Sign in with that account.",
-                    a.user
-                ));
-            }
-            Some(a.clone())
-        }
-        None => mine.iter().find(same).cloned(),
-    };
+    let known = known_account(&mine, flow.reconnect.as_deref(), &link.provider, &emails)?.cloned();
     let reconnected = known.is_some();
     let account = match known {
         Some(mut a) => {
@@ -900,6 +918,61 @@ mod tests {
     fn page(a: &App, person: &str) -> String {
         String::from_utf8_lossy(&handle(a, &req("GET", "/", "", Origin::Ingress(Some(person.into())))).body)
             .into_owned()
+    }
+
+    #[test]
+    fn a_reconnection_accepts_the_sign_in_name_or_the_mail_address_whatever_the_case() {
+        let acct = |id: &str, user: &str, provider: &str| Account {
+            id: id.into(),
+            person: "ann".into(),
+            label: id.into(),
+            user: user.into(),
+            oauth: Some(OAuthLink {
+                provider: provider.into(),
+                refresh_token: "r".into(),
+                needs_reconnect: true,
+            }),
+            ..Default::default()
+        };
+        // Graph says: sign-in name ada@example.net, mail Ada@Example.org (they differ).
+        let me = serde_json::json!({"userPrincipalName": "ada@example.net", "mail": "Ada@Example.org"});
+        let emails = auth::emails_from_userinfo(Provider::Microsoft, &me);
+        assert_eq!(emails, vec!["ada@example.net", "Ada@Example.org"]);
+        // A mailbox made earlier with `mail`, one made with the sign-in name: both are reconnected.
+        let by_mail = [acct("old", "ada@example.ORG", "microsoft")];
+        assert_eq!(
+            known_account(&by_mail, Some("old"), "microsoft", &emails)
+                .expect("ok")
+                .map(|a| a.id.clone())
+                .as_deref(),
+            Some("old")
+        );
+        let by_upn = [acct("new", "ADA@example.net", "microsoft")];
+        assert!(
+            known_account(&by_upn, Some("new"), "microsoft", &emails)
+                .expect("ok")
+                .is_some()
+        );
+        // Without being asked to reconnect, the same recognition applies, for the same provider only.
+        assert!(
+            known_account(&by_mail, None, "microsoft", &emails)
+                .expect("ok")
+                .is_some()
+        );
+        assert!(known_account(&by_mail, None, "google", &emails).expect("ok").is_none());
+        // Another account is refused, and says so.
+        let other = [acct("x", "someone@example.org", "microsoft")];
+        let e = known_account(&other, Some("x"), "microsoft", &emails).expect_err("another account");
+        assert!(
+            e.contains("someone@example.org") && e.contains("ada@example.net"),
+            "{e}"
+        );
+        assert!(known_account(&other, Some("gone"), "microsoft", &emails).is_err());
+        // A new mailbox is made with the sign-in name.
+        assert_eq!(
+            auth::email_from_userinfo(Provider::Microsoft, &me).as_deref(),
+            Some("ada@example.net")
+        );
     }
 
     #[test]
