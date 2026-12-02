@@ -193,21 +193,25 @@ impl Store {
                 None
             };
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-            let sealed_in_file = raw.as_ref().is_some_and(|r| r.contains(seal::PREFIX));
+            if let Some(raw) = &raw {
+                data = serde_json::from_str(raw).map_err(|e| format!("invalid {}: {e}", p.display()))?;
+            }
+            // Whether the file holds sealed secrets is read from the secret fields, not from the text: a label that
+            // happens to contain the prefix says nothing.
+            let sealed_in_file = data.accounts.iter().any(|a| {
+                seal::is_sealed(&a.password) || a.oauth.as_ref().is_some_and(|l| seal::is_sealed(&l.refresh_token))
+            });
             let k = seal::load_key(&dir.join("state.key"), sealed_in_file)?;
-            if let Some(raw) = raw {
-                data = serde_json::from_str(&raw).map_err(|e| format!("invalid {}: {e}", p.display()))?;
-                // Secrets are clear in memory; one still in clear in the file (an earlier version) is sealed by
-                // the rewrite that follows.
-                for a in &mut data.accounts {
-                    migrate |= (!a.password.is_empty() && !seal::is_sealed(&a.password))
-                        || a.oauth
-                            .as_ref()
-                            .is_some_and(|l| !l.refresh_token.is_empty() && !seal::is_sealed(&l.refresh_token));
-                    a.password = seal::unseal(&k, &a.password)?;
-                    if let Some(l) = a.oauth.as_mut() {
-                        l.refresh_token = seal::unseal(&k, &l.refresh_token)?;
-                    }
+            // Secrets are clear in memory; one still in clear in the file (an earlier version) is sealed by
+            // the rewrite that follows.
+            for a in &mut data.accounts {
+                migrate |= (!a.password.is_empty() && !seal::is_sealed(&a.password))
+                    || a.oauth
+                        .as_ref()
+                        .is_some_and(|l| !l.refresh_token.is_empty() && !seal::is_sealed(&l.refresh_token));
+                a.password = seal::unseal(&k, &a.password)?;
+                if let Some(l) = a.oauth.as_mut() {
+                    l.refresh_token = seal::unseal(&k, &l.refresh_token)?;
                 }
             }
             key = Some(k);
@@ -681,6 +685,26 @@ mod tests {
             }),
             ..Account::default()
         }
+    }
+
+    #[test]
+    fn a_label_holding_the_prefix_does_not_make_a_plaintext_file_look_encrypted() {
+        // An old file, secrets in clear, no key yet; the label happens to hold "enc:v1:".
+        let dir = temp("label");
+        let mut a = acct("ann", "enc:v1: work");
+        a.id = "a".into();
+        a.password = "pw-fake".into();
+        let raw = serde_json::to_string(&Data {
+            accounts: vec![a],
+            ..Data::default()
+        })
+        .expect("json");
+        std::fs::write(dir.join("state.json"), &raw).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("opens: nothing is encrypted yet");
+        assert_eq!(s.account("ann", "a").expect("account").password, "pw-fake");
+        let after = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!after.contains("pw-fake"), "migrated to encrypted");
+        assert!(dir.join("state.key").exists());
     }
 
     #[test]
