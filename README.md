@@ -78,17 +78,17 @@ of the machine running it and list the logins in `tailnet_users`.
 | `send_mail` | mail (sends) | Send a mail from this mailbox |
 | `reply_mail` | mail (sends) | Reply to a mail (same thread, the original quoted) |
 | `forward_mail` | mail (sends) | Forward a mail with its attachments to one or more addresses |
-| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts; fails, naming it, if a recipient is not a valid address |
+| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts; fails, naming it, if a recipient is not a valid address; if only the removal of the draft fails, the answer is a success with a warning |
 | `list_folders` | mail (reads) | List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive) |
 | `create_folder` | mail (changes) | Create a mail folder (a sub-folder is written Parent/Child) |
 | `rename_folder` | mail (changes) | Rename a mail folder |
 | `delete_folder` | mail (changes) | Delete a mail folder, only if it is empty (move or archive its mails first) |
-| `move_mail` | mail (changes) | Move a mail to another folder |
-| `archive_mail` | mail (changes) | Move a mail to Archive (created if missing) |
-| `trash_mail` | mail (changes) | Move a mail to the trash |
+| `move_mail` | mail (changes) | Move a mail to another folder (refused, with nothing changed, on a server with neither MOVE nor UIDPLUS) |
+| `archive_mail` | mail (changes) | Move a mail to Archive (created if missing; refused on a server with neither MOVE nor UIDPLUS) |
+| `trash_mail` | mail (changes) | Move a mail to the trash (refused, with nothing changed, on a server with neither MOVE nor UIDPLUS) |
 | `mark_mail` | mail (changes) | Mark a mail read or unread, starred or not |
 | `mark_folder_read` | mail (changes) | Mark every mail of a folder as read |
-| `tag_mail` | mail (changes) | Add (or remove) a keyword label on a mail (letters, digits, dash, underscore) |
+| `tag_mail` | mail (changes) | Add (or remove) a keyword label on a mail (letters, digits, dash, underscore); on Gmail, removing a label needs UIDPLUS |
 | `mailbox_quota` | mail (reads) | Space used and available in the mailbox, if the server says |
 | `calendars` | calendar (reads) | List the calendars of the mailbox |
 | `list_events` | calendar (reads) | Events of the calendars, oldest first, recurring events expanded |
