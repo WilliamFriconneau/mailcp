@@ -146,7 +146,7 @@ fn list_tasks(mb: &Mailbox, a: &Args) -> Res<Value> {
             .iter()
             .filter(|(_, t)| completed || graph::task_status(t) != "COMPLETED")
             .map(|(l, t)| graph::task_from_graph(t, l, mb.tz))
-            .collect();
+            .collect::<Res<_>>()?;
         sort_tasks(&mut out);
         return Ok(Value::Array(out));
     }
@@ -181,8 +181,7 @@ fn create_task(mb: &Mailbox, a: &Args) -> Res<Value> {
             due.as_ref().map(|(d, date_only)| (d, *date_only)),
             a.or("description", ""),
             a.int("reminder_minutes"),
-            mb.tz,
-        );
+        )?;
         let list = graph_default_list(g)?;
         let made = g.create_task(&list, &body)?;
         let uid = format!("{list}~{}", made["id"].as_str().unwrap_or(""));

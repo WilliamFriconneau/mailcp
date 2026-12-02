@@ -303,7 +303,9 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
             let Ok(items) = g.calendar_view(&id, from, to) else {
                 continue;
             };
-            out.extend(items.iter().filter_map(|v| graph::event_from_graph(v, &name, mb.tz)));
+            for v in &items {
+                out.push(graph::event_from_graph(v, &name, mb.tz)?);
+            }
         }
         return Ok(out);
     }
@@ -634,7 +636,7 @@ fn update_event_graph(mb: &Mailbox, g: &graph::Graph, a: &Args) -> Res<Value> {
         a.bool("all_day"),
         a.str_raw("location"),
         a.str_raw("description"),
-    );
+    )?;
     if patch.as_object().is_some_and(serde_json::Map::is_empty) {
         return Ok(json!("nothing to change"));
     }
@@ -774,7 +776,7 @@ fn free_slots(mb: &Mailbox, a: &Args) -> Res<Value> {
 /// The iCalendar text of a Graph event, from which the invitation is made (the mail goes through SMTP, as for CalDAV).
 fn graph_ics(mb: &Mailbox, g: &graph::Graph, id: &str) -> Res<String> {
     let v = g.event(id)?;
-    let e = graph::event_from_graph(&v, "", mb.tz).ok_or("the event cannot be read")?;
+    let e = graph::event_from_graph(&v, "", mb.tz)?;
     let uid = v["iCalUId"].as_str().filter(|u| !u.is_empty()).unwrap_or(id);
     // The model's end of a whole-day event is its last day; iCalendar wants the day after.
     let end = if e.all_day { e.end + Duration::days(1) } else { e.end };

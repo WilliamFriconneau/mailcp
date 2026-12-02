@@ -246,7 +246,10 @@ impl Graph {
     }
 
     pub fn tasks(&self, list: &str) -> Res<Vec<Value>> {
-        self.all(&format!("/me/todo/lists/{}/tasks?$top=100", percent_encode(list)), None)
+        self.all(
+            &format!("/me/todo/lists/{}/tasks?$top=100", percent_encode(list)),
+            Some(PREFER_UTC),
+        )
     }
 
     pub fn create_task(&self, list: &str, body: &Value) -> Res<Value> {
@@ -254,7 +257,7 @@ impl Graph {
             "POST",
             &format!("/me/todo/lists/{}/tasks", percent_encode(list)),
             Some(body),
-            None,
+            Some(PREFER_UTC),
         )
     }
 
@@ -263,7 +266,7 @@ impl Graph {
             "PATCH",
             &format!("/me/todo/lists/{}/tasks/{}", percent_encode(list), percent_encode(id)),
             Some(patch),
-            None,
+            Some(PREFER_UTC),
         )
     }
 
@@ -337,27 +340,83 @@ impl Graph {
 
 // ---- dates ----
 
-/// A Graph `dateTimeTimeZone`: the local date-time and the zone it is written in (UTC when it says nothing known).
-fn naive_and_zone(v: &Value) -> Option<(NaiveDateTime, Option<Tz>)> {
-    let s = v["dateTime"].as_str()?;
-    let n = NaiveDateTime::parse_from_str(s.get(..19)?, "%Y-%m-%dT%H:%M:%S").ok()?;
-    let zone = v["timeZone"].as_str().and_then(|z| z.parse::<Tz>().ok());
-    Some((n, zone))
+/// The zone of a Graph `timeZone`: UTC, an IANA name, or a Windows name (Graph's own). An unknown name is an error: a
+/// date read in the wrong zone would be wrong without any sign of it.
+pub fn zone_of(name: &str) -> Res<Tz> {
+    let n = name.trim();
+    if n.is_empty() || n.eq_ignore_ascii_case("utc") {
+        return Ok(chrono_tz::UTC);
+    }
+    if let Ok(z) = n.parse::<Tz>() {
+        return Ok(z);
+    }
+    let iana = match n {
+        "GMT Standard Time" => "Europe/London",
+        "Greenwich Standard Time" => "Atlantic/Reykjavik",
+        "W. Europe Standard Time" => "Europe/Berlin",
+        "Romance Standard Time" => "Europe/Paris",
+        "Central Europe Standard Time" => "Europe/Budapest",
+        "Central European Standard Time" => "Europe/Warsaw",
+        "E. Europe Standard Time" => "Europe/Chisinau",
+        "GTB Standard Time" => "Europe/Bucharest",
+        "FLE Standard Time" => "Europe/Helsinki",
+        "Russian Standard Time" => "Europe/Moscow",
+        "Turkey Standard Time" => "Europe/Istanbul",
+        "Eastern Standard Time" => "America/New_York",
+        "Central Standard Time" => "America/Chicago",
+        "Mountain Standard Time" => "America/Denver",
+        "US Mountain Standard Time" => "America/Phoenix",
+        "Pacific Standard Time" => "America/Los_Angeles",
+        "Alaskan Standard Time" => "America/Anchorage",
+        "Hawaiian Standard Time" => "Pacific/Honolulu",
+        "Atlantic Standard Time" => "America/Halifax",
+        "Newfoundland Standard Time" => "America/St_Johns",
+        "Canada Central Standard Time" => "America/Regina",
+        "Central Standard Time (Mexico)" => "America/Mexico_City",
+        "SA Pacific Standard Time" => "America/Bogota",
+        "E. South America Standard Time" => "America/Sao_Paulo",
+        "India Standard Time" => "Asia/Kolkata",
+        "China Standard Time" => "Asia/Shanghai",
+        "Tokyo Standard Time" => "Asia/Tokyo",
+        "AUS Eastern Standard Time" => "Australia/Sydney",
+        _ => return Err(format!("the time zone `{n}` of this item is not known to this server")),
+    };
+    iana.parse::<Tz>()
+        .map_err(|_| format!("the time zone `{n}` is not known to this server"))
+}
+
+/// A Graph `dateTimeTimeZone`: the local date-time, and the name of the zone it is written in.
+fn naive_and_zone(v: &Value) -> Res<(NaiveDateTime, String)> {
+    let s = v["dateTime"]
+        .as_str()
+        .ok_or("a date is missing in an item from Microsoft")?;
+    let n = s
+        .get(..19)
+        .and_then(|t| NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S").ok())
+        .ok_or_else(|| format!("unreadable date from Microsoft: {s}"))?;
+    Ok((n, v["timeZone"].as_str().unwrap_or("UTC").to_string()))
+}
+
+/// A local time in a zone. In the hour a clock change skips, the time moves on by that hour (and in the hour it
+/// repeats, the first one counts): the item never disappears for want of a valid time.
+fn local(z: Tz, n: &NaiveDateTime) -> Res<DateTime<Tz>> {
+    z.from_local_datetime(n)
+        .earliest()
+        .or_else(|| z.from_local_datetime(n).latest())
+        .or_else(|| z.from_local_datetime(&(*n + Duration::hours(1))).earliest())
+        .ok_or_else(|| format!("{n} cannot be placed in {z}"))
 }
 
 /// The moment of a `dateTimeTimeZone`, in `tz`.
-fn moment(v: &Value, tz: Tz) -> Option<DateTime<Tz>> {
+fn moment(v: &Value, tz: Tz) -> Res<DateTime<Tz>> {
     let (n, zone) = naive_and_zone(v)?;
-    match zone {
-        Some(z) if z != chrono_tz::UTC => Some(z.from_local_datetime(&n).earliest()?.with_timezone(&tz)),
-        _ => Some(Utc.from_utc_datetime(&n).with_timezone(&tz)),
-    }
+    Ok(local(zone_of(&zone)?, &n)?.with_timezone(&tz))
 }
 
-/// A whole-day value: its calendar date, at midnight of `tz`.
-fn day(v: &Value, tz: Tz) -> Option<DateTime<Tz>> {
+/// A whole-day value: its calendar date, at midnight of `tz` (the day after a skipped midnight starts at 01:00).
+fn day(v: &Value, tz: Tz) -> Res<DateTime<Tz>> {
     let (n, _) = naive_and_zone(v)?;
-    tz.from_local_datetime(&n.date().and_time(NaiveTime::MIN)).earliest()
+    local(tz, &n.date().and_time(NaiveTime::MIN))
 }
 
 fn stamp(s: Option<&str>, tz: Tz) -> String {
@@ -374,7 +433,7 @@ fn utc_text(d: &DateTime<Tz>) -> String {
 
 /// A Graph event as the event model of the tools. A whole-day event ends the day before its exclusive end,
 /// as it does when read from CalDAV.
-pub fn event_from_graph(v: &Value, calendar: &str, tz: Tz) -> Option<Event> {
+pub fn event_from_graph(v: &Value, calendar: &str, tz: Tz) -> Res<Event> {
     let all_day = v["isAllDay"].as_bool().unwrap_or(false);
     let (start, mut end) = if all_day {
         (day(&v["start"], tz)?, day(&v["end"], tz)?)
@@ -384,7 +443,7 @@ pub fn event_from_graph(v: &Value, calendar: &str, tz: Tz) -> Option<Event> {
     if all_day && end > start {
         end -= Duration::days(1);
     }
-    Some(Event {
+    Ok(Event {
         calendar: calendar.to_string(),
         title: v["subject"].as_str().unwrap_or("").trim().to_string(),
         start,
@@ -451,7 +510,7 @@ pub fn event_patch(
     all_day: Option<bool>,
     location: Option<&str>,
     description: Option<&str>,
-) -> Value {
+) -> Res<Value> {
     let mut p = json!({});
     if let Some(t) = title {
         p["subject"] = json!(t);
@@ -461,14 +520,16 @@ pub fn event_patch(
     if start.is_some() || end.is_some() || all != was_all_day {
         // What is not given stays as it is (read the way the stored kind of event reads it).
         let read = |v: &Value| if was_all_day { day(v, tz) } else { moment(v, tz) };
-        let s = start.or_else(|| read(&existing["start"]));
-        let e = end.or_else(|| read(&existing["end"]));
-        if let Some(s) = s {
-            p["start"] = graph_time(&s, all);
-        }
-        if let Some(e) = e {
-            p["end"] = graph_time(&e, all);
-        }
+        let s = match start {
+            Some(s) => s,
+            None => read(&existing["start"])?,
+        };
+        let e = match end {
+            Some(e) => e,
+            None => read(&existing["end"])?,
+        };
+        p["start"] = graph_time(&s, all);
+        p["end"] = graph_time(&e, all);
         p["isAllDay"] = json!(all);
     }
     if let Some(l) = location {
@@ -477,7 +538,7 @@ pub fn event_patch(
     if let Some(d) = description {
         p["body"] = json!({"contentType": "text", "content": d});
     }
-    p
+    Ok(p)
 }
 
 // ---- tasks ----
@@ -491,40 +552,43 @@ pub fn task_status(v: &Value) -> &'static str {
     }
 }
 
-/// `YYYY-MM-DD` for a due date without a time (midnight), `YYYY-MM-DDTHH:MM` in `tz` otherwise.
-pub fn task_due(v: &Value, tz: Tz) -> String {
-    let Some((n, zone)) = naive_and_zone(&v["dueDateTime"]) else {
-        return String::new();
-    };
-    if n.time() == NaiveTime::MIN {
-        return n.format("%Y-%m-%d").to_string();
+/// The due date of a task. Microsoft To Do keeps a date alone as midnight written in UTC and has no flag that says so:
+/// that, and only that, reads as a date (`YYYY-MM-DD`); any other value is a moment, shown as `YYYY-MM-DDTHH:MM` in `tz`.
+pub fn task_due(v: &Value, tz: Tz) -> Res<String> {
+    if v["dueDateTime"].is_null() {
+        return Ok(String::new());
     }
-    let at = zone.unwrap_or(chrono_tz::UTC).from_local_datetime(&n).earliest();
-    at.map(|d| d.with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string())
-        .unwrap_or_default()
+    let (n, zone) = naive_and_zone(&v["dueDateTime"])?;
+    if n.time() == NaiveTime::MIN && zone.eq_ignore_ascii_case("utc") {
+        return Ok(n.format("%Y-%m-%d").to_string());
+    }
+    Ok(local(zone_of(&zone)?, &n)?
+        .with_timezone(&tz)
+        .format("%Y-%m-%dT%H:%M")
+        .to_string())
 }
 
 /// A task as the tools show it. `list` makes the uid, so that the task can be found again: `list~task`.
-pub fn task_from_graph(v: &Value, list: &str, tz: Tz) -> Value {
-    json!({"uid": format!("{list}~{}", v["id"].as_str().unwrap_or("")),
+pub fn task_from_graph(v: &Value, list: &str, tz: Tz) -> Res<Value> {
+    Ok(json!({"uid": format!("{list}~{}", v["id"].as_str().unwrap_or("")),
            "title": v["title"].as_str().unwrap_or(""),
-           "due": task_due(v, tz),
+           "due": task_due(v, tz)?,
            "status": task_status(v),
-           "description": util::truncate(v["body"]["content"].as_str().unwrap_or(""), 500)})
+           "description": util::truncate(v["body"]["content"].as_str().unwrap_or(""), 500)}))
 }
 
 pub fn split_task_uid(uid: &str) -> Option<(&str, &str)> {
     uid.split_once('~').filter(|(l, t)| !l.is_empty() && !t.is_empty())
 }
 
-/// The body that creates a task. `due`: the date or moment, and whether it is a date alone.
+/// The body that creates a task. `due`: the date or moment, and whether it is a date alone. A moment is written in UTC;
+/// one that falls exactly on midnight UTC would read back as a date, so it is refused (pick another minute, or a date).
 pub fn task_body(
     title: &str,
     due: Option<(&DateTime<Tz>, bool)>,
     description: &str,
     reminder_minutes: Option<i64>,
-    tz: Tz,
-) -> Value {
+) -> Res<Value> {
     let mut b = json!({"title": title});
     if !description.is_empty() {
         b["body"] = json!({"contentType": "text", "content": description});
@@ -533,16 +597,18 @@ pub fn task_body(
         b["dueDateTime"] = if date_only {
             json!({"dateTime": format!("{}T00:00:00", d.format("%Y-%m-%d")), "timeZone": "UTC"})
         } else {
-            json!({"dateTime": d.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": tz.name()})
+            if d.with_timezone(&Utc).time() == NaiveTime::MIN {
+                return Err("a due time exactly at midnight UTC cannot be told from a date: choose another minute, or give a date".into());
+            }
+            json!({"dateTime": utc_text(d), "timeZone": "UTC"})
         };
         if let Some(m) = reminder_minutes {
             let at = *d - Duration::minutes(m);
             b["isReminderOn"] = json!(true);
-            b["reminderDateTime"] =
-                json!({"dateTime": at.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": tz.name()});
+            b["reminderDateTime"] = json!({"dateTime": utc_text(&at), "timeZone": "UTC"});
         }
     }
-    b
+    Ok(b)
 }
 
 // ---- contacts, written as vCards ----
@@ -846,38 +912,44 @@ mod tests {
     fn a_patch_holds_only_what_changed() {
         let v = j(EVENTS);
         let ev = &v["value"][0];
-        let p = event_patch(ev, PARIS, Some("Renamed"), None, None, None, Some(""), None);
+        let p = event_patch(ev, PARIS, Some("Renamed"), None, None, None, Some(""), None).expect("patch");
         assert_eq!(p, json!({"subject": "Renamed", "location": {"displayName": ""}}));
         // A new start alone keeps the end as it was.
         let s = PARIS.with_ymd_and_hms_helper(2026, 12, 3, 14, 0);
-        let p = event_patch(ev, PARIS, None, Some(s), None, None, None, Some("New text"));
+        let p = event_patch(ev, PARIS, None, Some(s), None, None, None, Some("New text")).expect("patch");
         assert_eq!(p["start"]["dateTime"], "2026-12-03T13:00:00");
         assert_eq!(p["end"]["dateTime"], "2026-12-03T10:30:00");
         assert_eq!(p["isAllDay"], false);
         assert_eq!(p["body"]["content"], "New text");
         assert!(p.get("subject").is_none());
-        assert_eq!(event_patch(ev, PARIS, None, None, None, None, None, None), json!({}));
+        assert_eq!(
+            event_patch(ev, PARIS, None, None, None, None, None, None).expect("patch"),
+            json!({})
+        );
     }
 
     #[test]
     fn tasks_map_to_the_status_due_and_uid_of_the_tools() {
         let v = j(TASKS);
         let t = &v["value"];
-        let a = task_from_graph(&t[0], "LIST1=", PARIS);
+        let a = task_from_graph(&t[0], "LIST1=", PARIS).expect("task");
         assert_eq!(a["uid"], "LIST1=~AAMkADEXAMPLEtask1=");
         assert_eq!(
             (a["title"].clone(), a["due"].clone(), a["status"].clone()),
             (json!("Send the report"), json!("2026-12-05"), json!("NEEDS-ACTION"))
         );
         assert_eq!(a["description"], "Final version, PDF");
-        let b = task_from_graph(&t[1], "LIST1=", PARIS);
+        let b = task_from_graph(&t[1], "LIST1=", PARIS).expect("task");
         assert_eq!(
             b["due"], "2026-12-04T14:30",
             "a due time keeps its zone, shown in the mailbox's"
         );
-        assert_eq!(task_from_graph(&t[2], "L", PARIS)["status"], "COMPLETED");
-        assert_eq!(task_from_graph(&t[2], "L", PARIS)["due"], "");
-        assert_eq!(task_from_graph(&t[3], "L", PARIS)["status"], "IN-PROCESS");
+        assert_eq!(task_from_graph(&t[2], "L", PARIS).expect("task")["status"], "COMPLETED");
+        assert_eq!(task_from_graph(&t[2], "L", PARIS).expect("task")["due"], "");
+        assert_eq!(
+            task_from_graph(&t[3], "L", PARIS).expect("task")["status"],
+            "IN-PROCESS"
+        );
         assert_eq!(split_task_uid("LIST1=~AAMk=="), Some(("LIST1=", "AAMk==")));
         assert_eq!(split_task_uid("nolist"), None);
     }
@@ -885,35 +957,108 @@ mod tests {
     #[test]
     fn a_task_is_written_with_a_date_or_a_zoned_moment() {
         let d = PARIS.with_ymd_and_hms_helper(2026, 12, 5, 0, 0);
-        let b = task_body("Pay", Some((&d, true)), "Invoice 12", None, PARIS);
+        let b = task_body("Pay", Some((&d, true)), "Invoice 12", None).expect("body");
         assert_eq!(
             b["dueDateTime"],
             json!({"dateTime": "2026-12-05T00:00:00", "timeZone": "UTC"})
         );
         assert_eq!(b["body"]["content"], "Invoice 12");
         let m = PARIS.with_ymd_and_hms_helper(2026, 12, 5, 16, 0);
-        let b = task_body("Call", Some((&m, false)), "", Some(30), PARIS);
+        let b = task_body("Call", Some((&m, false)), "", Some(30)).expect("body");
         assert_eq!(
             b["dueDateTime"],
-            json!({"dateTime": "2026-12-05T16:00:00", "timeZone": "Europe/Paris"})
+            json!({"dateTime": "2026-12-05T15:00:00", "timeZone": "UTC"}),
+            "a moment is written in UTC"
         );
-        assert_eq!(b["reminderDateTime"]["dateTime"], "2026-12-05T15:30:00");
+        assert_eq!(b["reminderDateTime"]["dateTime"], "2026-12-05T14:30:00");
         assert_eq!(b["isReminderOn"], true);
-        let b = task_body("Plain", None, "", Some(30), PARIS);
+        let b = task_body("Plain", None, "", Some(30)).expect("body");
         assert!(
             b.get("dueDateTime").is_none() && b.get("isReminderOn").is_none(),
             "no reminder without a due date"
         );
         // And it reads back as it was written.
-        let back = task_due(
-            &b_with_due(&task_body("Call", Some((&m, false)), "", None, PARIS)),
-            PARIS,
-        );
+        let back = task_due(&task_body("Call", Some((&m, false)), "", None).expect("body"), PARIS).expect("due");
         assert_eq!(back, "2026-12-05T16:00");
+        // Midnight UTC would read back as a date: refused.
+        let midnight = PARIS.with_ymd_and_hms_helper(2026, 12, 6, 1, 0);
+        let e = task_body("Edge", Some((&midnight, false)), "", None).expect_err("ambiguous");
+        assert!(e.contains("midnight UTC"), "{e}");
     }
 
-    fn b_with_due(b: &Value) -> Value {
-        b.clone()
+    #[test]
+    fn a_date_only_due_is_midnight_utc_and_nothing_else() {
+        let due = |dt: &str, z: &str| json!({"dueDateTime": {"dateTime": dt, "timeZone": z}});
+        assert_eq!(
+            task_due(&due("2026-12-05T00:00:00.0000000", "UTC"), PARIS).expect("d"),
+            "2026-12-05"
+        );
+        // Midnight in another zone is a moment: 00:00 in Paris, shown as such.
+        assert_eq!(
+            task_due(&due("2026-12-05T00:00:00.0000000", "Romance Standard Time"), PARIS).expect("d"),
+            "2026-12-05T00:00"
+        );
+        assert_eq!(
+            task_due(&due("2026-12-05T00:00:00.0000000", "Pacific Standard Time"), PARIS).expect("d"),
+            "2026-12-05T09:00"
+        );
+        assert_eq!(task_due(&json!({}), PARIS).expect("none"), "");
+        let e = task_due(&due("2026-12-05T10:00:00.0000000", "Mars Standard Time"), PARIS).expect_err("unknown");
+        assert!(e.contains("Mars Standard Time"), "{e}");
+    }
+
+    #[test]
+    fn windows_zone_names_are_mapped_and_an_unknown_one_is_an_error_never_utc() {
+        for (name, want) in [
+            ("Romance Standard Time", "Europe/Paris"),
+            ("W. Europe Standard Time", "Europe/Berlin"),
+            ("GMT Standard Time", "Europe/London"),
+            ("Central European Standard Time", "Europe/Warsaw"),
+            ("Eastern Standard Time", "America/New_York"),
+            ("Pacific Standard Time", "America/Los_Angeles"),
+            ("Central Standard Time", "America/Chicago"),
+            ("Europe/Madrid", "Europe/Madrid"),
+            ("UTC", "UTC"),
+        ] {
+            assert_eq!(zone_of(name).expect(name).name(), want, "{name}");
+        }
+        for bad in ["Mars Standard Time", "Customized Time Zone", "not a zone"] {
+            assert!(zone_of(bad).expect_err(bad).contains(bad), "{bad}");
+        }
+        // An event in a Windows zone is placed correctly; in an unknown one, the listing says so.
+        let ev = |z: &str| {
+            json!({"id": "e", "subject": "S", "isAllDay": false,
+                   "start": {"dateTime": "2026-12-03T09:00:00.0000000", "timeZone": z},
+                   "end": {"dateTime": "2026-12-03T10:00:00.0000000", "timeZone": z}})
+        };
+        let e = event_from_graph(&ev("Pacific Standard Time"), "C", PARIS).expect("event");
+        assert_eq!(e.start.format("%Y-%m-%dT%H:%M").to_string(), "2026-12-03T18:00");
+        assert!(event_from_graph(&ev("Mars Standard Time"), "C", PARIS).is_err());
+    }
+
+    #[test]
+    fn a_time_the_clock_change_skips_moves_on_and_the_event_does_not_vanish() {
+        // 2027-03-28 02:30 does not exist in Paris (the clocks go from 02:00 to 03:00).
+        let ev = json!({"id": "e", "subject": "Night", "isAllDay": false,
+            "start": {"dateTime": "2027-03-28T02:30:00.0000000", "timeZone": "Romance Standard Time"},
+            "end": {"dateTime": "2027-03-28T03:30:00.0000000", "timeZone": "Romance Standard Time"}});
+        let e = event_from_graph(&ev, "C", PARIS).expect("kept");
+        assert_eq!(
+            e.start.format("%Y-%m-%dT%H:%M%:z").to_string(),
+            "2027-03-28T03:30+02:00"
+        );
+        // A whole day starting in a skipped midnight (a zone whose clock change is at midnight) is kept too.
+        let sao = chrono_tz::America::Havana;
+        let d = json!({"id": "d", "subject": "Day", "isAllDay": true,
+            "start": {"dateTime": "2027-03-14T00:00:00.0000000", "timeZone": "UTC"},
+            "end": {"dateTime": "2027-03-15T00:00:00.0000000", "timeZone": "UTC"}});
+        assert!(event_from_graph(&d, "C", sao).is_ok());
+        // The repeated hour of autumn: the first one counts.
+        let ev = json!({"id": "e", "subject": "Twice", "isAllDay": false,
+            "start": {"dateTime": "2026-10-25T02:30:00.0000000", "timeZone": "Europe/Paris"},
+            "end": {"dateTime": "2026-10-25T03:30:00.0000000", "timeZone": "Europe/Paris"}});
+        let e = event_from_graph(&ev, "C", PARIS).expect("kept");
+        assert_eq!(e.start.format("%:z").to_string(), "+02:00");
     }
 
     #[test]
