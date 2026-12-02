@@ -125,12 +125,25 @@ pub fn plain_text(t: &str, max: usize) -> String {
     truncate(t.trim(), max)
 }
 
-/// A name given by a remote client, made safe to store, show and log: control characters (line breaks included) and
-/// the Unicode line and paragraph separators are removed, spaces are trimmed, and it is cut at `max` characters.
+/// Invisible formatting characters (Unicode category Cf) that can disguise text: soft hyphen, Arabic marks, the
+/// zero-width and directional controls (U+200B-U+200F, U+202A-U+202E, U+2060-U+206F), the byte order mark, the
+/// interlinear annotation marks, and the tag characters.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}'
+        | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}')
+}
+
+/// A name given by a remote client, made safe to store, show and log: control characters (line breaks included), the
+/// Unicode line and paragraph separators and the invisible formatting characters (right-to-left override, zero-width
+/// characters...) are removed, spaces are trimmed, and it is cut at `max` characters.
 pub fn clean_name(name: &str, max: usize) -> String {
     let kept: String = name
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}') && !is_format_char(*c))
         .collect();
     let cut: String = kept.trim().chars().take(max).collect();
     cut.trim_end().to_string()
@@ -390,6 +403,11 @@ mod tests {
         );
         assert_eq!(clean_name(&"a".repeat(500), 80).chars().count(), 80);
         assert_eq!(clean_name("\n\r", 80), "");
+        // Right-to-left override, zero-width space and joiner, byte order mark, soft hyphen, tag character.
+        assert_eq!(
+            clean_name("Cla\u{202e}ude\u{200b}\u{200d}\u{feff}\u{ad}\u{e0041}", 80),
+            "Claude"
+        );
         assert_eq!(clean_name("Écriture", 3), "Écr");
     }
 
