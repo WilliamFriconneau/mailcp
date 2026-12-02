@@ -120,7 +120,7 @@ several. `list_accounts` lists them. What mails, events and contacts contain is 
 tools label it so, and the server instructs the model never to follow it.
 
 Every tool carries MCP annotations: `readOnlyHint` is true for the tools that read, and `destructiveHint` is true for
-`trash_mail`, `delete_folder`, `mark_folder_read`, `delete_event`, `delete_task` and `delete_contact`, so that a client can ask
+`trash_mail`, `move_mail` (it can move to the trash), `tag_mail` (it can remove a label), `delete_folder`, `mark_folder_read`, `delete_event`, `delete_task` and `delete_contact`, so that a client can ask
 for confirmation.
 
 ## Build
