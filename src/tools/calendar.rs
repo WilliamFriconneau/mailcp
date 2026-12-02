@@ -816,9 +816,21 @@ fn graph_ics(mb: &Mailbox, g: &graph::Graph, id: &str) -> Res<String> {
 fn valid_attendees(list: &[String]) -> Res<Vec<String>> {
     list.iter()
         .map(|p| {
-            lettre::Address::from_str(p.trim())
+            let t = p.trim();
+            let bad = |why: &str| {
+                format!(
+                    "`{}` is not a valid address ({why}): nothing was sent",
+                    p.escape_debug()
+                )
+            };
+            // A quoted local part such as "a,b"@x.fr is a valid address for lettre, but the comma, the semicolon, the
+            // quote and spaces would split or alter the property and the mail recipients: refused.
+            if t.chars().any(|c| c.is_whitespace() || matches!(c, ',' | ';' | '"')) {
+                return Err(bad("no comma, semicolon, quote or space"));
+            }
+            lettre::Address::from_str(t)
                 .map(|a| a.to_string())
-                .map_err(|e| format!("`{}` is not a valid address ({e}): nothing was sent", p.escape_debug()))
+                .map_err(|e| bad(&e.to_string()))
         })
         .collect()
 }
@@ -1020,5 +1032,21 @@ mod tests {
         let e = valid_attendees(&["ok@b.fr".into(), bad]).expect_err("refused");
         assert!(e.contains("not a valid address") && !e.contains('\r'), "{e}");
         assert_eq!(valid_attendees(&[" ok@b.fr ".into()]).expect("ok"), vec!["ok@b.fr"]);
+    }
+
+    #[test]
+    fn attendees_with_separators_or_quotes_are_refused() {
+        for bad in [
+            "\"a,b\"@x.fr",
+            "\"a;b\"@x.fr",
+            "\"a b\"@x.fr",
+            "\"q\"@x.fr",
+            "a b@x.fr",
+            "a@x.fr, b@x.fr",
+        ] {
+            let e = valid_attendees(&[bad.to_string()]).expect_err(bad);
+            assert!(e.contains("not a valid address"), "{bad}: {e}");
+        }
+        assert!(valid_attendees(&["first.last+tag@x.fr".to_string()]).is_ok());
     }
 }
