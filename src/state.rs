@@ -149,6 +149,7 @@ struct Token {
 }
 
 /// Where a secret is kept, as the associated data of its encryption: the account and the field.
+/// Renaming a person or an account id must re-seal its secrets, or the next start cannot decrypt them.
 fn place(person: &str, id: &str, field: &str) -> String {
     format!("account/{person}/{id}/{field}")
 }

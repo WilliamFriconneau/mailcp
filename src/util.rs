@@ -313,7 +313,9 @@ pub fn write_private_atomic(path: &std::path::Path, body: &[u8]) -> Res<()> {
         } else {
             dir
         };
-        std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(fail)?;
+        // The file is already in place: a directory that cannot be synced
+        // (some file systems refuse it) must not turn a done write into an error.
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     }
     Ok(())
 }
