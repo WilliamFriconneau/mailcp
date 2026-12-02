@@ -7,6 +7,16 @@ use std::io::Read;
 use std::sync::Arc;
 
 const MAX_BODY: u64 = 14 * 1024 * 1024;
+/// The OAuth endpoints are open to anyone before any authentication, and their bodies are small forms or JSON.
+const MAX_OAUTH_BODY: u64 = 64 * 1024;
+
+fn body_cap(path: &str) -> u64 {
+    if path.starts_with("/oauth/") {
+        MAX_OAUTH_BODY
+    } else {
+        MAX_BODY
+    }
+}
 
 /// Which door the request came through, and what that door proves about the visitor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,13 +192,14 @@ fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
     let (path, q) = url.split_once('?').unwrap_or((&url, ""));
     let (path, query) = (util::percent_decode(path), util::form(q));
     let mut body = Vec::new();
+    let cap = body_cap(&path);
     if let Some(n) = rq.body_length()
-        && n as u64 > MAX_BODY
+        && n as u64 > cap
     {
         return Err(Box::new((rq, Resp::text(413, "request too large"))));
     }
-    let _ = rq.as_reader().take(MAX_BODY + 1).read_to_end(&mut body);
-    if body.len() as u64 > MAX_BODY {
+    let _ = rq.as_reader().take(cap + 1).read_to_end(&mut body);
+    if body.len() as u64 > cap {
         return Err(Box::new((rq, Resp::text(413, "request too large"))));
     }
     let peer = peer_ip(&rq);
@@ -294,5 +305,13 @@ mod tests {
         assert_eq!(client_ip("198.51.100.4", &xff("1.1.1.1")), "198.51.100.4");
         assert_eq!(client_ip("172.30.32.2", &xff("")), "172.30.32.2");
         assert_eq!(client_ip("172.30.32.2", &HashMap::new()), "172.30.32.2");
+    }
+
+    #[test]
+    fn oauth_bodies_are_capped_at_64_kb_before_authentication() {
+        assert_eq!(body_cap("/oauth/register"), 64 * 1024);
+        assert_eq!(body_cap("/oauth/token"), 64 * 1024);
+        assert_eq!(body_cap("/mcp"), 14 * 1024 * 1024);
+        assert_eq!(body_cap("/"), 14 * 1024 * 1024);
     }
 }
