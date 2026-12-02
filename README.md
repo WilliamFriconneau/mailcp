@@ -13,9 +13,13 @@ add-on or as a single static binary.
   Graph, behind the same tools. See [the add-on documentation](ha-addon/mailcp/DOCS.md).
 - **Several mailboxes per person, several people per server.** Each Home Assistant user (or Tailscale user) has their own
   mailboxes and their own connections, and never sees the others'.
-- **Rights per connection.** When a connection is approved the person chooses what it may do: mail, sending mail,
-  calendars and tasks, contacts; read-only or not; which mailboxes. A tool the connection may not use does not exist for
-  it. Sending is never ticked by default. Any connection is revoked with one button.
+- **A page that starts from the address.** Type an address and press Continue: the server recognises Gmail, Google
+  Workspace, Outlook.com and Microsoft 365 (then you sign in on the provider's site, mailCP never sees the password) or
+  asks for a password and fills the servers in. The page is in French, or in English when the browser asks for it.
+- **Full access by default, restrictions on request.** A new connection or key may use every tool (read, write, send,
+  delete): the assistant itself allows or refuses each tool. A connection can still be restricted (areas, read-only,
+  which mailboxes) in its *Advanced settings*; connections made before this change keep the rights they have. Any
+  connection is revoked with one button and a confirmation. A tool the connection may not use does not exist for it.
 - Written in Rust, no runtime: about 3 MB static.
 
 It was built and tested against [mailbox.org](https://mailbox.org); any provider with IMAP, SMTP, CalDAV and CardDAV
@@ -26,7 +30,7 @@ should work (each mailbox can name its own servers).
 1. Add this repository to the add-on store: **Settings → Add-ons → Add-on store → ⋮ → Repositories** →
    `https://github.com/WilliamFriconneau/mailcp`.
 2. Install **Mail MCP**, set the options (see [the add-on documentation](ha-addon/mailcp/DOCS.md)), start it.
-3. Open **Mail** in the sidebar, add a mailbox.
+3. Open **Mail** in the sidebar, type the address of a mailbox and press **Continue**.
 4. Expose it to Claude (below), then add the custom connector in Claude with `https://<your public address>/mcp/<your name>` (your Home Assistant user name: each person has an address of their own).
 
 ## Make it reachable by Claude on the web

@@ -17,8 +17,9 @@ and on the Home Assistant ingress listener. Who is visiting is believed only fro
 
 ## What a connection can do
 
-A connection carries the rights its owner ticked: areas (mail, send, calendar, contacts), read-only or not, and which
-mailboxes. A tool outside the rights is not listed and is refused if called. A read-only connection can never change
+A connection carries rights: areas (mail, send, calendar, contacts), read-only or not, and which mailboxes. A new
+connection or key has every right unless its owner restricts it in the advanced settings; a stored connection keeps the
+rights it was given. A tool outside the rights is not listed and is refused if called. A read-only connection can never change
 anything or send. Tokens last an hour and are refreshed with rotating refresh tokens; a refresh keeps the rights.
 Revoking a connection invalidates its tokens at once.
 
@@ -50,8 +51,9 @@ data directory. Mails are never erased by the tools: "delete" moves to the trash
 ## Content from third parties
 
 Mail, calendar and contact content is written by others. The tools mark it as data and the server's instructions tell the
-model not to act on it. This reduces, but cannot remove, the risk of prompt injection: grant **read-only** connections
-when an assistant does not need to act, and do not tick *Send mail* unless it does.
+model not to act on it. This reduces, but cannot remove, the risk of prompt injection: restrict a connection
+(advanced settings: read-only, or without *Send mail*) when an assistant does not need to act. New connections are not
+restricted by default.
 
 ## Reporting
 
