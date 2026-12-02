@@ -8,6 +8,9 @@ add-on or as a single static binary.
   attachments.
 - **Calendars and tasks** over CalDAV: events (recurring ones expanded by the server), free slots, invitations, tasks.
 - **Contacts** over CardDAV: address books, groups, birthdays.
+- **Gmail, Google Calendar and Contacts, Outlook.com and Microsoft 365** by signing in with the account (OAuth 2.0 with PKCE):
+  mail over IMAP/SMTP with XOAUTH2, Google over CalDAV/CardDAV, Microsoft calendars, tasks and contacts over Microsoft
+  Graph, behind the same tools. See [the add-on documentation](ha-addon/mailcp/DOCS.md).
 - **Several mailboxes per person, several people per server.** Each Home Assistant user (or Tailscale user) has their own
   mailboxes and their own connections, and never sees the others'.
 - **Rights per connection.** When a connection is approved the person chooses what it may do: mail, sending mail,

@@ -3,11 +3,10 @@
 //! Home Assistant (ingress) or Tailscale serve, never through the public address.
 
 use crate::app::App;
-use crate::config::Config;
+use crate::auth::{self, Provider};
 use crate::http::{Origin, Req, Resp};
 use crate::imap::Imap;
-use crate::state::{AREAS, Account, Rights, now, slug};
-use crate::tools::Mailbox;
+use crate::state::{AREAS, Account, OAuthLink, Rights, now, slug};
 use crate::util::{html_escape, truncate};
 use chrono::TimeZone;
 
@@ -158,9 +157,28 @@ fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<Stri
                 id = html_escape(&a.id)
             )
         };
+        let (kind, reconnect) = match &a.oauth {
+            Some(l) => (
+                format!(
+                    " · {} sign-in",
+                    Provider::parse(&l.provider).map_or("OAuth", Provider::label)
+                ),
+                if l.needs_reconnect {
+                    format!(
+                        "<p class=bad><b>To reconnect.</b> The provider no longer accepts the saved sign-in. \
+                         <form method=post action=connect/start target=_blank><input type=hidden name=provider value=\"{}\"><input type=hidden name=reconnect value=\"{id}\"><button>Reconnect</button></form></p>",
+                        html_escape(&l.provider),
+                        id = html_escape(&a.id)
+                    )
+                } else {
+                    String::new()
+                },
+            ),
+            None => (String::new(), String::new()),
+        };
         h.push_str(&format!(
-            "<section><div class=row><div><b>{}</b> <span class=mute>{} · id <code>{}</code></span></div><div class=row>\
-             <form method=post action=accounts/test><input type=hidden name=id value=\"{id}\"><button class=plain>Test</button></form>{actions}</div></div></section>",
+            "<section><div class=row><div><b>{}</b> <span class=mute>{}{kind} · id <code>{}</code></span></div><div class=row>\
+             <form method=post action=accounts/test><input type=hidden name=id value=\"{id}\"><button class=plain>Test</button></form>{actions}</div></div>{reconnect}</section>",
             html_escape(&a.label),
             html_escape(&a.user),
             html_escape(&a.id),
@@ -190,6 +208,10 @@ fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<Stri
             dv = html_escape(&cfg.defaults.dav_url),
             tz = cfg.timezone,
         ));
+    }
+
+    if mine.len() < MAX_MAILBOXES {
+        h.push_str(&connect_section(app));
     }
 
     // Connections.
@@ -261,6 +283,8 @@ fn absolute(html: &str, prefix: &str) -> String {
         "accounts/remove",
         "accounts/test",
         "accounts/add",
+        "connect/start",
+        "connect/paste",
         "connections/revoke",
         "keys/create",
         "invite",
@@ -269,6 +293,129 @@ fn absolute(html: &str, prefix: &str) -> String {
         out = out.replace(&format!("action={a} "), &format!("action=\"{prefix}/{a}\" "));
     }
     out
+}
+
+/// Add a Google or Microsoft account. The sign-in opens in a tab of its own (the providers refuse to be framed, and the
+/// page may be shown inside Home Assistant); the field to paste the address of that tab is always shown.
+fn connect_section(app: &App) -> String {
+    let mut h = String::from("<section><b>Add a Google or Microsoft account</b>");
+    let mut buttons = String::new();
+    for p in [Provider::Google, Provider::Microsoft] {
+        if app.cfg.oauth_client(p).is_some() {
+            buttons.push_str(&format!(
+                "<form method=post action=connect/start target=_blank><input type=hidden name=provider value={}><button>Add a {} account</button></form>",
+                p.as_str(),
+                p.label()
+            ));
+        } else {
+            buttons.push_str(&format!("<p class=mute>{}.</p>", html_escape(&auth::not_configured(p))));
+        }
+    }
+    h.push_str(&format!("<div class=row>{buttons}</div>"));
+    h.push_str(
+        "<p class=mute>The sign-in opens in a new tab. After signing in, copy the address of the tab and paste it here. \
+         (If the new tab shows this page again, nothing more is needed.)</p>\
+         <form method=post action=connect/paste><label>Address of the tab after the sign-in \
+         <input type=text name=url autocomplete=off placeholder=\"https://…/connect/callback?code=…&state=…\"></label>\
+         <button>Finish adding the account</button></form>",
+    );
+    h.push_str(&format!(
+        "<details><summary>Address to declare at Google and Microsoft</summary><p><span class=code>{}</span></p>\
+         <p class=mute>It must be declared exactly like this as the redirect URI of the application (see the add-on documentation).</p></details></section>",
+        html_escape(&app.cfg.redirect_uri())
+    ));
+    h
+}
+
+/// Ends a Google or Microsoft sign-in: the code is exchanged, the address of the account read, and the mailbox
+/// created (or, when it is a known one, reconnected). Returns what to tell the person.
+fn finish_connect(
+    app: &App,
+    person: &str,
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+) -> Result<String, String> {
+    if let Some(e) = error {
+        return Err(format!("The provider ended the sign-in: {}.", truncate(&e, 80)));
+    }
+    let (Some(code), Some(state)) = (code, state) else {
+        return Err(
+            "This address holds no sign-in code. Copy the whole address of the tab, once the sign-in is done.".into(),
+        );
+    };
+    let flow = app
+        .flows
+        .take(&state, person)
+        .ok_or("This sign-in is unknown or has expired (it lasts 10 minutes and works once). Start it again.")?;
+    let provider = flow.provider;
+    let client = app
+        .cfg
+        .oauth_client(provider)
+        .ok_or_else(|| auth::not_configured(provider))?;
+    let ep = provider.endpoints();
+    let tokens =
+        auth::exchange_code(&ep, &client, &app.cfg.redirect_uri(), &code, &flow.verifier).map_err(|e| e.message())?;
+    let refresh = tokens.refresh_token.clone().ok_or_else(|| {
+        format!(
+            "{} sent no refresh token. Remove this application from the access of your {} account, then sign in again.",
+            provider.label(),
+            provider.label()
+        )
+    })?;
+    let email = auth::account_email(provider, &ep, &tokens.access_token)?;
+    let link = OAuthLink {
+        provider: provider.as_str().into(),
+        refresh_token: refresh,
+        needs_reconnect: false,
+    };
+    let mine = app.store.accounts_of(person);
+    let same = |a: &&Account| {
+        a.oauth.as_ref().is_some_and(|l| l.provider == link.provider) && a.user.eq_ignore_ascii_case(&email)
+    };
+    let known = match &flow.reconnect {
+        Some(id) => {
+            let a = mine
+                .iter()
+                .find(|a| &a.id == id && a.oauth.is_some())
+                .ok_or("The mailbox to reconnect no longer exists.")?;
+            if !a.user.eq_ignore_ascii_case(&email) {
+                return Err(format!(
+                    "You signed in as {email}, but this mailbox is {}. Sign in with that account.",
+                    a.user
+                ));
+            }
+            Some(a.clone())
+        }
+        None => mine.iter().find(same).cloned(),
+    };
+    let reconnected = known.is_some();
+    let account = match known {
+        Some(mut a) => {
+            a.oauth = Some(link);
+            a
+        }
+        None => {
+            if mine.len() >= MAX_MAILBOXES {
+                return Err("Too many mailboxes.".into());
+            }
+            Account {
+                person: person.to_string(),
+                label: truncate(&email, 60),
+                user: email.clone(),
+                oauth: Some(link),
+                ..Account::default()
+            }
+        }
+    };
+    let saved = app.store.put_account(account)?;
+    let test = check(&saved, app).unwrap_or_else(|e| format!("{}: added, but the test failed ({e})", saved.label));
+    Ok(format!(
+        "{} {}. {test} Its id is {}.",
+        if reconnected { "Reconnected" } else { "Added" },
+        email,
+        saved.id
+    ))
 }
 
 fn secret_box(title: &str, value: &str, hint: &str) -> String {
@@ -331,15 +478,23 @@ fn account_from_form(person: &str, f: &std::collections::HashMap<String, String>
         dav_url: dav.trim_end_matches('/').to_string(),
         timezone: tz,
         from_options: false,
+        oauth: None,
     })
 }
 
 /// Tries to sign in to the mail server and to find the calendars: what the person needs to know before saving.
-fn check(a: &Account, cfg: &Config) -> Result<String, String> {
-    let mb = Mailbox::resolve(a, cfg);
-    Imap::connect(&mb.login)?.logout();
-    let cal = match mb.dav.calendars() {
-        Ok(c) => format!("{} calendar(s)", c.len()),
+fn check(a: &Account, app: &App) -> Result<String, String> {
+    let mb = app.mailbox(a);
+    if let Some(e) = &mb.setup_error {
+        return Err(e.clone());
+    }
+    Imap::connect(&mb.mail_login()?)?.logout();
+    let cal = match &mb.graph {
+        Some(g) => g.calendars().map(|c| c.len()),
+        None => mb.dav.calendars().map(|c| c.len()),
+    };
+    let cal = match cal {
+        Ok(n) => format!("{n} calendar(s)"),
         Err(e) => format!("calendars not reachable ({e})"),
     };
     Ok(format!("{}: mail login works; {cal}.", a.label))
@@ -361,6 +516,13 @@ pub fn handle(app: &App, req: &Req) -> Resp {
         let note = req.query.get("note").cloned().unwrap_or_default();
         return dashboard(app, req, &person, &note, None);
     }
+    // Where Google and Microsoft send the browser back to (through Tailscale serve); a state only this person holds.
+    if req.method == "GET" && path == "/connect/callback" {
+        let (code, state, error) = auth::parse_return(&format!("?{}", raw_query(req)));
+        return match finish_connect(app, &person, code, state, error) {
+            Ok(m) | Err(m) => back(req, &m),
+        };
+    }
     if req.method != "POST" {
         return Resp::text(404, "not found");
     }
@@ -378,7 +540,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 Ok(a) => a,
                 Err(e) => return back(req, &e),
             };
-            match check(&a, &app.cfg) {
+            match check(&a, app) {
                 Ok(msg) => match app.store.put_account(a) {
                     Ok(saved) => back(req, &format!("Added. {msg} Its id is {}.", saved.id)),
                     Err(e) => back(req, &e),
@@ -387,12 +549,47 @@ pub fn handle(app: &App, req: &Req) -> Resp {
             }
         }
         "/accounts/test" => match app.store.account(&person, id) {
-            Some(a) => match check(&a, &app.cfg) {
+            Some(a) => match check(&a, app) {
                 Ok(m) => back(req, &m),
                 Err(e) => back(req, &format!("{}: {e}", a.label)),
             },
             None => back(req, "Unknown mailbox."),
         },
+        "/connect/start" => {
+            let Some(provider) = f.get("provider").and_then(|p| Provider::parse(p)) else {
+                return Resp::text(400, "unknown provider");
+            };
+            let Some(client) = app.cfg.oauth_client(provider) else {
+                return back(req, &auth::not_configured(provider));
+            };
+            let reconnect = f.get("reconnect").filter(|r| !r.is_empty()).cloned();
+            if let Some(r) = &reconnect
+                && app.store.account(&person, r).is_none_or(|a| a.oauth.is_none())
+            {
+                return back(req, "Unknown mailbox.");
+            }
+            if reconnect.is_none() && app.store.accounts_of(&person).len() >= MAX_MAILBOXES {
+                return back(req, "Too many mailboxes.");
+            }
+            let Some((state, challenge)) = app.flows.start(&person, provider, reconnect) else {
+                return back(req, "Too many sign-ins are waiting: finish or wait ten minutes.");
+            };
+            Resp::redirect(&auth::authorize_url(
+                provider,
+                &provider.endpoints(),
+                &client.id,
+                &app.cfg.redirect_uri(),
+                &state,
+                &challenge,
+            ))
+        }
+        "/connect/paste" => {
+            let text = f.get("url").map(String::as_str).unwrap_or("");
+            let (code, state, error) = auth::parse_return(text);
+            match finish_connect(app, &person, code, state, error) {
+                Ok(m) | Err(m) => back(req, &m),
+            }
+        }
         "/connections/update" => {
             let Some(c) = app
                 .store
@@ -468,6 +665,15 @@ pub fn handle(app: &App, req: &Req) -> Resp {
     }
 }
 
+/// The query string of a request as it came (decoded once already into `query`: it is put back together).
+fn raw_query(req: &Req) -> String {
+    req.query
+        .iter()
+        .map(|(k, v)| format!("{}={}", crate::util::percent_encode(k), crate::util::percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 #[allow(dead_code)]
 fn _slug(s: &str) -> String {
     slug(s)
@@ -476,6 +682,7 @@ fn _slug(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::state::Store;
     use std::collections::HashMap;
 
@@ -650,6 +857,206 @@ mod tests {
         let html = String::from_utf8_lossy(&handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into())))).body)
             .into_owned();
         assert!(html.contains("connections/update") && html.contains("needsw"));
+    }
+
+    fn app_with_clients() -> App {
+        let mut cfg = Config::load(None).expect("config");
+        cfg.google_client_id = "gid.apps.example".into();
+        cfg.google_client_secret = "gsecret".into();
+        cfg.microsoft_client_id = "ms-client-id".into();
+        cfg.consent_url = "https://node.example.ts.net:8796".into();
+        App::new(cfg, Store::open(None).expect("store"))
+    }
+
+    fn location(r: &Resp) -> String {
+        r.headers
+            .iter()
+            .find(|(k, _)| k == "Location")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn page(a: &App, person: &str) -> String {
+        String::from_utf8_lossy(&handle(a, &req("GET", "/", "", Origin::Ingress(Some(person.into())))).body)
+            .into_owned()
+    }
+
+    #[test]
+    fn the_page_offers_both_providers_a_tab_of_its_own_and_an_always_visible_paste_field() {
+        let a = app_with_clients();
+        let html = page(&a, "ann");
+        assert!(html.contains("Add a Google account") && html.contains("Add a Microsoft account"));
+        assert!(html.contains("target=_blank"), "the sign-in opens in a top-level tab");
+        assert!(html.contains("copy the address of the tab and paste it here"));
+        assert!(html.contains("name=url") && html.contains("connect/paste"));
+        assert!(
+            html.contains("https://node.example.ts.net:8796/connect/callback"),
+            "the address to declare is shown"
+        );
+        // Not configured: the buttons are replaced by what to fill in, the paste field stays.
+        let bare = page(&app(), "ann");
+        assert!(!bare.contains("Add a Google account") && bare.contains("google_client_id"));
+        assert!(bare.contains("microsoft_client_id") && bare.contains("name=url"));
+        assert!(bare.contains("http://localhost/connect/callback"));
+    }
+
+    #[test]
+    fn starting_a_sign_in_redirects_to_the_provider_with_state_and_pkce() {
+        let a = app_with_clients();
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=google",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert_eq!(r.status, 302);
+        let loc = location(&r);
+        assert!(
+            loc.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
+            "{loc}"
+        );
+        for want in [
+            "client_id=gid.apps.example",
+            "code_challenge_method=S256",
+            "state=",
+            "code_challenge=",
+            "access_type=offline",
+        ] {
+            assert!(loc.contains(want), "{want} in {loc}");
+        }
+        assert!(!loc.contains("gsecret"), "the secret never goes through the browser");
+        let m = handle(
+            &a,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=microsoft",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert!(location(&m).starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"));
+        assert!(!location(&m).contains("client_secret"));
+        // Unknown provider, or not set up: nothing is started.
+        assert_eq!(
+            handle(
+                &a,
+                &req(
+                    "POST",
+                    "/connect/start",
+                    "provider=yahoo",
+                    Origin::Ingress(Some("ann".into()))
+                )
+            )
+            .status,
+            400
+        );
+        let r = handle(
+            &app(),
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=google",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert!(location(&r).contains("note=") && !location(&r).contains("accounts.google.com"));
+    }
+
+    #[test]
+    fn a_pasted_address_is_checked_before_anything_is_exchanged() {
+        let a = app_with_clients();
+        let paste = |text: &str, who: &str| {
+            let r = handle(
+                &a,
+                &req(
+                    "POST",
+                    "/connect/paste",
+                    &format!("url={}", crate::util::percent_encode(text)),
+                    Origin::Ingress(Some(who.into())),
+                ),
+            );
+            crate::util::percent_decode(&location(&r))
+        };
+        assert!(paste("", "ann").contains("holds no sign-in code"));
+        assert!(paste("https://x/connect/callback?error=access_denied&state=s", "ann").contains("access_denied"));
+        assert!(
+            paste("https://x/connect/callback?code=c&state=never-started", "ann").contains("unknown or has expired")
+        );
+        // A state started by ann is not usable by bob, and a failed try uses it up.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=google",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        let state = crate::util::form(location(&r).split_once('?').expect("query").1)["state"].clone();
+        let tab = format!("https://node.example.ts.net:8796/connect/callback?state={state}&code=c");
+        assert!(paste(&tab, "bob").contains("unknown or has expired"));
+        assert!(paste(&tab, "ann").contains("unknown or has expired"));
+    }
+
+    #[test]
+    fn a_mailbox_to_reconnect_is_shown_with_its_button_and_a_password_one_is_not() {
+        let a = app_with_clients();
+        a.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Gmail".into(),
+                user: "ann@example.org".into(),
+                oauth: Some(OAuthLink {
+                    provider: "google".into(),
+                    refresh_token: "rt-secret".into(),
+                    needs_reconnect: true,
+                }),
+                ..Default::default()
+            })
+            .expect("put");
+        a.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Plain".into(),
+                user: "plain@example.org".into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("put");
+        let html = page(&a, "ann");
+        assert!(html.contains("To reconnect") && html.contains("name=reconnect") && html.contains("Google sign-in"));
+        assert_eq!(html.matches("To reconnect").count(), 1);
+        assert!(
+            !html.contains("rt-secret") && !html.contains("gsecret"),
+            "no secret on the page"
+        );
+        // Reconnecting starts a flow for that mailbox only.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=google&reconnect=gmail",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert!(location(&r).starts_with("https://accounts.google.com/"));
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=google&reconnect=plain",
+                Origin::Ingress(Some("ann".into())),
+            ),
+        );
+        assert!(
+            location(&r).contains("note="),
+            "a password mailbox has nothing to reconnect"
+        );
     }
 
     #[test]

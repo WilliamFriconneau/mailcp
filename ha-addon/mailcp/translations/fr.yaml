@@ -29,6 +29,18 @@ configuration:
   extra_redirects:
     name: Autres adresses de retour
     description: Les adresses de retour d'autres assistants autorisés à s'inscrire, en plus de Claude, ChatGPT et Le Chat.
+  google_client_id:
+    name: ID client Google
+    description: L'ID du client OAuth de type Web créé dans Google Cloud (voir la documentation). Nécessaire pour ajouter des comptes Google.
+  google_client_secret:
+    name: Secret client Google
+    description: Le secret de ce client Google.
+  microsoft_client_id:
+    name: ID d'application (client) Microsoft
+    description: L'ID de l'application inscrite dans Microsoft Entra, en client public sans secret. Nécessaire pour ajouter des comptes Microsoft.
+  oauth_redirect_uri:
+    name: Adresse de redirection (facultatif)
+    description: Seulement pour remplacer l'adresse où Google et Microsoft vous renvoient. Par défaut, l'adresse privée de la page suivie de /connect/callback.
   imap_host:
     name: Serveur IMAP par défaut
     description: Utilisé par une boîte qui n'indique pas le sien. mailbox.org par défaut.

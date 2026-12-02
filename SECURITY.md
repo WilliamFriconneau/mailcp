@@ -25,8 +25,10 @@ Revoking a connection invalidates its tokens at once.
 ## Stored data
 
 The state file (`state.json` under the data directory, mode 0600) holds the mailbox logins **in clear** (the program must
-present them to the mail server), and only hashes of tokens, codes and invitations. Treat the data directory like the
-passwords it holds, and prefer application passwords. Home Assistant add-on backups include it.
+present them to the mail server), and only hashes of tokens, codes and invitations. The refresh token of a Google or Microsoft mailbox is kept the same way (clear, mode 0600): it is the equivalent of a
+password, and is never shown, logged or returned by a tool. Access tokens live in memory only. Treat the data directory
+like the passwords it holds, and prefer application passwords; a Google or Microsoft access can be withdrawn at any time in
+the account's security page. Sign-ins in progress (state and PKCE verifier) are kept in memory for ten minutes. Home Assistant add-on backups include it.
 
 Before an event, task or contact is changed or deleted, a copy of the previous version is kept under `backups/` in the
 data directory. Mails are never erased by the tools: "delete" moves to the trash.

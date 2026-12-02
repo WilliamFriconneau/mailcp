@@ -29,6 +29,18 @@ configuration:
   extra_redirects:
     name: More redirect addresses
     description: Return addresses of other assistants allowed to register, besides Claude, ChatGPT and Le Chat.
+  google_client_id:
+    name: Google client ID
+    description: The client ID of the OAuth client of type Web made in Google Cloud (see the documentation). Needed to add Google accounts.
+  google_client_secret:
+    name: Google client secret
+    description: The secret of that Google client.
+  microsoft_client_id:
+    name: Microsoft application (client) ID
+    description: The application ID registered in Microsoft Entra, as a public client without a secret. Needed to add Microsoft accounts.
+  oauth_redirect_uri:
+    name: Redirect address (optional)
+    description: Only to override the address Google and Microsoft send you back to. By default the private address of the page followed by /connect/callback.
   imap_host:
     name: Default IMAP server
     description: Used by a mailbox that does not name its own. mailbox.org by default.

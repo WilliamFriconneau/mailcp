@@ -34,6 +34,10 @@ options:
   tailnet_users: []
   admins: []
   extra_redirects: []
+  google_client_id: ""
+  google_client_secret: ""
+  microsoft_client_id: ""
+  oauth_redirect_uri: ""
   accounts: []
 schema:
   tailscale: bool
@@ -50,6 +54,10 @@ schema:
     - str
   extra_redirects:
     - str
+  google_client_id: str?
+  google_client_secret: password?
+  microsoft_client_id: str?
+  oauth_redirect_uri: str?
   imap_host: str?
   imap_port: port?
   smtp_host: str?
