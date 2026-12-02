@@ -66,7 +66,7 @@ pub fn tools() -> Vec<Tool> {
                 opt(
                     "attendees",
                     "strings",
-                    "Addresses of participants (they are listed, not mailed: use invite)"
+                    "Ignored: participants are not added here because the server could mail them at once. Use invite"
                 )
             ],
             create_event
@@ -441,7 +441,6 @@ pub fn vevent(
     location: &str,
     description: &str,
     reminder: Option<i64>,
-    attendees: &[String],
 ) -> String {
     let (ps, s) = ical_value(start, all_day);
     let (pe, e) = ical_value(end, all_day);
@@ -465,9 +464,6 @@ pub fn vevent(
     }
     if !description.is_empty() {
         l.push(format!("DESCRIPTION:{}", escape_text(description)));
-    }
-    for p in attendees {
-        l.push(format!("ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:{p}"));
     }
     if let Some(m) = reminder.filter(|m| *m >= 0) {
         l.extend([
@@ -557,13 +553,9 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
         );
         let made = g.create_event(&cal, &body)?;
         let uid = made["id"].as_str().unwrap_or("");
-        let note = if a.strings("attendees").is_some_and(|v| !v.is_empty()) {
-            " The attendees were not added (Microsoft would mail them at once): use invite."
-        } else {
-            ""
-        };
         return Ok(json!(format!(
-            "event created in \"{name}\": {title} (uid {uid}).{note}"
+            "event created in \"{name}\": {title} (uid {uid}).{}",
+            attendees_note(a)
         )));
     }
     let (href, name) = pick_calendar(mb, a.str("calendar"))?;
@@ -577,7 +569,6 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
         a.or("location", ""),
         a.or("description", ""),
         reminder,
-        &a.strings("attendees").unwrap_or_default(),
     );
     mb.dav.put(
         &format!("{}/{uid}.ics", href.trim_end_matches('/')),
@@ -586,7 +577,20 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
         None,
         true,
     )?;
-    Ok(json!(format!("event created in \"{name}\": {title} (uid {uid})")))
+    Ok(json!(format!(
+        "event created in \"{name}\": {title} (uid {uid}).{}",
+        attendees_note(a)
+    )))
+}
+
+/// The attendees of `create_event` are never written: a CalDAV server (Google, iCloud, Nextcloud) may mail an invitation
+/// by itself for each ATTENDEE. Only `invite` sends mail, so the model is pointed to it.
+fn attendees_note(a: &Args) -> &'static str {
+    if a.strings("attendees").is_some_and(|v| !v.is_empty()) {
+        " The attendees were not added (the server could mail them at once): use invite."
+    } else {
+        ""
+    }
 }
 
 /// An event by its exact UID: (href, etag, ics, calendar name). The server may ignore the filter, so the UID line of
@@ -803,7 +807,6 @@ fn graph_ics(mb: &Mailbox, g: &graph::Graph, id: &str) -> Res<String> {
         &e.location,
         &clean_text(&e.description, 4000),
         None,
-        &[],
     ))
 }
 
@@ -974,12 +977,21 @@ mod tests {
             "",
             "",
             Some(30),
-            &[],
         );
         let e = parse_events(&body, "C", PARIS).remove(0);
         assert_eq!(
             (e.title.as_str(), e.start.hour(), e.end.hour()),
             ("Dentist; 2nd", 14, 15)
         );
+    }
+
+    #[test]
+    fn create_event_does_not_write_attendees_and_points_to_invite() {
+        let a = Args(&json!({"attendees": ["x@y.fr"]}));
+        assert!(attendees_note(&a).contains("use invite"));
+        assert_eq!(attendees_note(&Args(&json!({}))), "");
+        let s = parse_when("2026-11-26T14:00", PARIS).expect("s");
+        let body = vevent("u1", "T", &s, &(s + Duration::hours(1)), false, "", "", None);
+        assert!(!body.contains("ATTENDEE"));
     }
 }
