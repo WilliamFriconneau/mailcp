@@ -405,7 +405,8 @@ async def main():
             await asyncio.sleep(0.1)
         check(Callback.seen.is_set(), "allowing read only reaches the return address too")
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(await browser.js("location.href")).query)
-        names = tools(exchange(qs["code"][0], verifier))
+        ro_token = exchange(qs["code"][0], verifier)
+        names = tools(ro_token)
         check("read_mail" in names and "list_events" in names, "read only: the tools that read exist")
         check(not names & {"send_mail", "create_draft", "trash_mail", "create_event", "send_draft", "invite"}, "read only: no tool writes or sends")
         check(not browser.csp_violations(), "still no CSP violation")
@@ -428,6 +429,29 @@ async def main():
         await browser.goto(f"{ing}/")
         check("Pro assistant" in await browser.js("document.body.innerText"), "the new name is shown")
         check("Brouillons sans envoi" in await browser.js("document.body.innerText"), "the new level is shown")
+        check("send_mail" not in tools(ro_token) and "create_draft" in tools(ro_token), "the connection now sees drafts but no send tool")
+
+        async def choose(level, expect_send, expect_draft):
+            """Opens the connection's form, clicks a level and Save with the mouse, then asks the server for the tools."""
+            await browser.goto(f"{ing}/")
+            await browser.js("[...document.querySelectorAll('details')].filter(d=>/Renommer/.test(d.querySelector('summary').textContent)).forEach(d=>d.open=true)")
+            form = "form[action$='connections/update']"
+            await browser.click(f"{form} input[name=level][value={level}]")
+            check(await browser.js(f"document.querySelector(\"{form} input[name=level][value={level}]\").checked"), f"level {level} is selected on the page")
+            await browser.click(f"{form} button")
+            await browser.settled()
+            check("k=ok" in await browser.js("location.href"), f"saving level {level} is accepted")
+            names = tools(ro_token)
+            check(("send_mail" in names) == expect_send and ("send_draft" in names) == expect_send, f"after {level}: send tools {'offered' if expect_send else 'absent'}")
+            check(("create_draft" in names) == expect_draft, f"after {level}: draft tools {'offered' if expect_draft else 'absent'}")
+            await browser.goto(f"{ing}/")
+            check(await browser.js(f"document.querySelector(\"form[action$='connections/update'] input[name=level][value={level}]\").checked"), f"the page shows level {level} as stored")
+
+        # Everything, then twice more (down and up again): each change is stored and effective without a new sign-in.
+        await choose("full", True, True)
+        await choose("readonly", False, False)
+        await choose("drafts", False, True)
+        await choose("full", True, True)
         if args.shots:
             await browser.js("[...document.querySelectorAll('details')].filter(d=>/Journal|Renommer/.test(d.querySelector('summary').textContent)).forEach(d=>d.open=true)")
             await browser.shot(os.path.join(args.shots, "connexions.png"))

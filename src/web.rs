@@ -2207,6 +2207,73 @@ mod tests {
         assert!(!body(&r).contains("SECRET-TOKEN"));
     }
 
+    /// The names of the tools a token is offered.
+    fn offered(a: &App, token: &str) -> Vec<String> {
+        let mut r = req(
+            "POST",
+            "/mcp",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            Origin::Public,
+        );
+        r.headers.insert("authorization".into(), format!("Bearer {token}"));
+        let v: serde_json::Value = serde_json::from_slice(&crate::mcp::handle(a, &r, None).body).expect("json");
+        v["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|t| t["name"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn choosing_everything_on_the_page_is_stored_and_the_send_tools_follow() {
+        let a = app();
+        put(&a, "ann", "Home", "ann@example.org");
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        // Approved with everything.
+        let (token, _) = a.store.issue("ann", &cid, Rights::all()).expect("issue");
+        let id = a.store.connections_of("ann", false).remove(0).id;
+        let can_send = |a: &App| {
+            let n = offered(a, &token);
+            (
+                n.contains(&"send_mail".to_string()),
+                n.contains(&"send_draft".to_string()),
+                n.contains(&"create_draft".to_string()),
+            )
+        };
+        assert_eq!(can_send(&a), (true, true, true));
+        let update = |f: &str| {
+            let r = handle(&a, &req("POST", "/connections/update", &format!("id={id}&{f}"), ann()));
+            assert_eq!(r.status, 302);
+            assert!(location(&r).contains("k=ok"), "{}", location(&r));
+        };
+        // Down to read only, then to drafts, then back to everything, each stored and effective at once.
+        update("level=readonly&all=1");
+        assert_eq!(a.store.connections_of("ann", false)[0].rights.level(), Level::ReadOnly);
+        assert_eq!(can_send(&a), (false, false, false));
+        update("level=drafts&area_mail=1&area_calendar=1&area_contacts=1&all=1");
+        assert_eq!(can_send(&a), (false, false, true));
+        update("level=full&area_mail=1&area_calendar=1&area_contacts=1&all=1");
+        let rights = a.store.connections_of("ann", false).remove(0).rights;
+        assert_eq!(rights, Rights::all());
+        assert_eq!(can_send(&a), (true, true, true));
+        // The page shows it, and a second change from "everything" is stored too.
+        assert!(page(&a, "ann").contains("name=level value=full checked"));
+        update("level=full&area_mail=1&all=1");
+        let rights = a.store.connections_of("ann", false).remove(0).rights;
+        assert_eq!((rights.level(), rights.zones()), (Level::Full, vec!["mail"]));
+        // Back to every area: the same rights as at the start.
+        update("level=full&area_mail=1&area_calendar=1&area_contacts=1&acct_home=1&label=x");
+        assert_eq!(can_send(&a), (true, true, true));
+        // A refused form changes nothing.
+        let r = handle(
+            &a,
+            &req("POST", "/connections/update", &format!("id={id}&level=readonly"), ann()),
+        );
+        assert!(location(&r).contains("k=err"));
+        assert_eq!(can_send(&a), (true, true, true));
+    }
+
     #[test]
     fn the_log_of_a_connection_shows_sends_with_their_key_and_no_recipient() {
         let a = app();
