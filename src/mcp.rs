@@ -404,14 +404,11 @@ fn merge_mails(a: &Args, ok: Vec<(&Account, Option<String>, Value)>, outer: &ser
             // Some of its mails did not fit: continue just below the last one shown.
             match mine.iter().min() {
                 Some(m) => tools::mail::cursor_before(*m),
-                None => cur.clone().unwrap_or_default(),
+                None => cur.clone().unwrap_or_else(|| tools::mail::cursor_before(u32::MAX)),
             }
         } else {
             v["next"].as_str().map(str::to_string).unwrap_or_default()
         };
-        if entry.is_empty() && returned > 0 && mine.len() < returned {
-            continue;
-        }
         next.insert(b.id.clone(), json!(entry));
     }
     let more = next.values().any(|v| v.as_str().is_some_and(|s| !s.is_empty()));
@@ -975,5 +972,27 @@ mod tests {
         let m: Value = serde_json::from_slice(&raw).expect("json");
         assert_eq!(m["work"], json!(""));
         assert_eq!(m["home"], json!(tools::mail::cursor_before(9)));
+    }
+
+    #[test]
+    fn a_mailbox_whose_mails_did_not_fit_is_not_forgotten_by_the_cursor() {
+        let (a, b) = (acct("home"), acct("work"));
+        let ok = vec![
+            (&a, None, json!({"mails": [mail(3, "2026-12-02T08:00Z")]})),
+            (&b, None, json!({"mails": [mail(4, "2026-12-02T09:00Z")]})),
+        ];
+        let args = json!({"limit": 1});
+        let out = merge_mails(&Args(&args), ok, &Default::default());
+        assert_eq!(out["mails"][0]["mailbox"], json!("work"));
+        let cur = out["next"]
+            .as_str()
+            .expect("the other mailbox still has a mail to give");
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(cur)
+            .expect("base64");
+        let m: Value = serde_json::from_slice(&raw).expect("json");
+        assert_eq!(m["work"], json!(""));
+        assert_eq!(m["home"], json!(tools::mail::cursor_before(u32::MAX)));
     }
 }

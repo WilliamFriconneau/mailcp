@@ -181,10 +181,10 @@ def scenario(call, check, ann, bob, dav, imaps, smtps, ctx):
         return count(box, folder, search) >= n
 
     def uid_of(subject, folder="INBOX"):
-        err, text = call("search_mails", subject=subject, folder=folder)
-        data = jload(text) or []
+        err, text = call("search_mails", subject=subject, folder=folder, account="home")
+        data = (jload(text) or {}).get("mails", [])
         rows = [r for r in data if isinstance(r, dict) and subject in r.get("subject", "")]
-        return str(rows[0]["uid"]) if rows else None
+        return str(rows[0]["id"]) if rows else None
 
     print("account and folders")
     err, text = run("list_accounts")
@@ -319,6 +319,193 @@ def scenario(call, check, ann, bob, dav, imaps, smtps, ctx):
     check(dav.req("GET", ref2)[0] == 404, "delete_contact: the card is gone from the server")
 
 
+def extra(call, check, ann, bob, dav, imaps, smtps, ctx, dead_port):
+    """Round 3: compact lists and cursors, batches, today, search across mailboxes, relations, a server that never answers."""
+    import imaplib
+    from email.utils import format_datetime
+
+    def run(_tool, _expect_ok=True, **a):
+        err, text = call(_tool, **a)
+        if _expect_ok:
+            check(not err, f"{_tool} answers without an error", text)
+        return err, text
+
+    def wait_count(box, folder, n, search="ALL", tries=20):
+        for _ in range(tries):
+            if count(box, folder, search) >= n:
+                return True
+            time.sleep(0.5)
+        return count(box, folder, search) >= n
+
+    def put(who, folder, sender, to, subject, body, age_hours=0, flags="", headers=None):
+        from email.message import EmailMessage
+        m = EmailMessage()
+        m["From"], m["To"], m["Subject"] = sender, to, subject
+        m["Date"] = format_datetime(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=age_hours))
+        m["Message-ID"] = f"<{uuid.uuid4()}@example.com>"
+        for k, v in (headers or {}).items():
+            m[k] = v
+        m.set_content(body)
+        box = imap_box(imaps, ctx, f"{who}@example.com")  # a fresh connection: the server closes idle ones
+        try:
+            box.append(f'"{folder}"', flags, None, m.as_bytes())
+        finally:
+            box.logout()
+        return m["Message-ID"]
+
+    print("compact lists, cursor, read without quoted history")
+    for i in range(5):
+        put("ann", "INBOX", "bob@example.com", "ann@example.com", f"e2e page {i}", f"Body {i}\n\n> an old quoted line {i}\n")
+    err, text = run("list_mails", days=7, limit=2, folder="INBOX")
+    page = jload(text) or {}
+    row = (page.get("mails") or [{}])[0]
+    check(set(row) >= {"id", "date", "from", "subject", "preview"}, "a list row has id, date, from, subject, preview", row)
+    check("to" not in row and "quoted" not in row.get("preview", ""), "a row stays short: no recipients, no quoted text", row)
+    check(len(page.get("mails", [])) == 2 and page.get("next") and "cursor=" in page.get("note", ""), "the page stops at the limit and gives a cursor", text[:200])
+    seen, cursor, pages = [], None, 0
+    while pages < 30:
+        args = dict(days=7, limit=3, folder="INBOX")
+        if cursor:
+            args["cursor"] = cursor
+        err, text = call("list_mails", **args)
+        data = jload(text) or {}
+        seen += [m["id"] for m in data.get("mails", [])]
+        cursor = data.get("next")
+        pages += 1
+        if not cursor:
+            break
+    total = count(imap_box(imaps, ctx, "ann@example.com"), "INBOX")
+    check(len(seen) == len(set(seen)) == total, "paging with the cursor reads every mail once", (len(seen), total))
+    err, text = call("list_mails", cursor="not-a-cursor")
+    check(err and "start again" in text, "a bad cursor is refused with what to do", text)
+    uid = next(m["id"] for m in (jload(call("search_mails", subject="e2e page 0", account="home")[1]) or {}).get("mails", []))
+    err, text = run("read_mail", uid=str(uid))
+    check("Body 0" in text and "an old quoted line" not in text, "read_mail drops the quoted history", text)
+    err, text = run("read_mail", uid=str(uid), full=True)
+    check("an old quoted line 0" in text, "read_mail full=true keeps it", text)
+
+    print("trash_mail on an id that does not exist")
+    err, text = call("trash_mail", uid="999999")
+    check(err and "not found" in text, "trash_mail: a clear error, not 'moved'", text)
+    err, text = call("mark_mail", uid="999999", read=True)
+    check(err and "not found" in text, "mark_mail on a missing id is an error too", text)
+
+    print("batches")
+    ids = []
+    for i in range(4):
+        put("ann", "INBOX", "bob@example.com", "ann@example.com", f"e2e batch {i}", "x")
+    for i in range(4):
+        ids.append(str(jload(call("search_mails", subject=f"e2e batch {i}", account="home")[1])["mails"][0]["id"]))
+    err, text = run("mark_mail", uids=ids, read=True, flagged=True)
+    res = jload(text) or {}
+    check(len(res.get("results", [])) == 4 and res.get("failed") == 0, "mark_mail: one result per id", text[:300])
+    flagged = count(imap_box(imaps, ctx, "ann@example.com"), "INBOX", 'FLAGGED SUBJECT "e2e batch"')
+    check(flagged == 4, "all four mails are flagged on the server", flagged)
+    run("create_folder", name="E2EB")
+    err, text = run("move_mail", uids=ids[:2] + ["999998"], to="E2EB")
+    res = jload(text) or {}
+    oks = [r["ok"] for r in res.get("results", [])]
+    check(oks == [True, True, False] and res.get("failed") == 1, "move_mail: two moved, the missing id reported on its own", text[:400])
+    check("not found" in res["results"][2]["error"], "the failed id says why", res)
+    check(count(imap_box(imaps, ctx, "ann@example.com"), "E2EB") == 2, "two mails are in the new folder on the server")
+    trash_before = count(imap_box(imaps, ctx, "ann@example.com"), "Trash")
+    err, text = run("trash_mail", uids=ids[2:])
+    check(count(imap_box(imaps, ctx, "ann@example.com"), "Trash") == trash_before + 2, "trash_mail: both mails reached the Trash")
+    err, text = run("tag_mail", uids=[str(jload(call("search_mails", subject="e2e page 1", account="home")[1])["mails"][0]["id"])], label="batch")
+    check(jload(text)["results"][0]["ok"], "tag_mail takes a list too", text)
+    run("archive_mail", uids=[str(i) for i in [jload(call("list_mails", folder="E2EB", account="home")[1])["mails"][0]["id"]]], folder="E2EB")
+
+    print("search across the mailboxes")
+    for who in ("ann", "bob"):
+        put(who, "INBOX", "carol@example.com", f"{who}@example.com", "e2e needle", f"for {who}")
+        time.sleep(1.1)
+    err, text = run("search_mails", subject="e2e needle")
+    data = jload(text) or {}
+    boxes = [m.get("mailbox") for m in data.get("mails", [])]
+    check(sorted(boxes) == ["home", "work"], "search_mails without account: both mailboxes, each marked", text[:300])
+    dates = [m["date"] for m in data.get("mails", [])]
+    check(dates == sorted(dates, reverse=True), "the merged list is sorted by date, newest first", dates)
+    err, text = run("search_mails", subject="e2e needle", account="work")
+    check([m.get("mailbox") for m in (jload(text) or {}).get("mails", [])] in (["work"], [None]), "with account: one mailbox only", text[:200])
+    got, cursor = [], None
+    for _ in range(6):
+        args = dict(subject="e2e needle", limit=1)
+        if cursor:
+            args["cursor"] = cursor
+        data = jload(call("search_mails", **args)[1]) or {}
+        got += [(m["mailbox"], m["id"]) for m in data.get("mails", [])]
+        cursor = data.get("next")
+        if not cursor:
+            break
+    check(len(got) == 2 and len(set(got)) == 2, "a merged search pages through with its cursor", got)
+
+    print("today")
+    put("ann", "INBOX", "bob@example.com", "ann@example.com", "e2e urgent direct", "Can you answer?")
+    put("ann", "INBOX", "news@example.org", "ann@example.com", "e2e newsletter", "Promo", headers={"List-Id": "<news.example.org>"})
+    put("ann", "INBOX", "bob@example.com", "ann@example.com", "e2e starred only", "fyi", flags="\\Flagged")
+    put("ann", "INBOX", "bob@example.com", "ann@example.com", "e2e waiting", "Please confirm", age_hours=72, flags="\\Seen")
+    mid = put("ann", "INBOX", "bob@example.com", "ann@example.com", "e2e answered", "Please confirm too", age_hours=72, flags="\\Seen")
+    put("ann", "Sent", "ann@example.com", "bob@example.com", "Re: e2e answered", "Confirmed", age_hours=48, flags="\\Seen")
+    put("ann", "INBOX", "bob@example.com", "ann@example.com", "e2e recent", "Just now", age_hours=2, flags="\\Seen")
+    day = time.strftime("%Y-%m-%d")
+    hour = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime("%H:%M")
+    run("create_event", title="e2e today event", start=f"{day}T00:30", end=f"{day}T23:30", account="home")
+    err, text = run("today")
+    data = jload(text) or {}
+    mailboxes = {m.get("mailbox"): m for m in data.get("mailboxes", [])}
+    home = mailboxes.get("home", {})
+    unread = " | ".join(m.get("subject", "") for m in home.get("important_unread", []))
+    check("e2e urgent direct" in unread and "e2e starred only" in unread, "today: direct and starred unread mails are important", unread)
+    check("e2e newsletter" not in unread, "today: a mailing-list mail is not", unread)
+    awaiting = " | ".join(m.get("subject", "") for m in home.get("awaiting_reply", []))
+    check("e2e waiting" in awaiting, "today: an unanswered mail older than a day is awaiting a reply", awaiting)
+    check("e2e answered" not in awaiting and "e2e recent" not in awaiting, "today: an answered thread and a recent mail are not", awaiting)
+    check(any("e2e today event" in e.get("title", "") for e in home.get("events", [])), "today: today's event is listed", home.get("events"))
+    check("work" in mailboxes, "today: the second mailbox is in the answer", list(mailboxes))
+    check(len(text) < 12000, "today stays compact", len(text))
+    err, text = run("today", account="home")
+    check((jload(text) or {}).get("mailbox") == "home", "today with account: that mailbox only", text[:200])
+
+    print("contact relations")
+    run("create_contact", last_name="Durand", first_name="Claire", email="claire@example.com",
+        relations=[{"type": "spouse", "name": "Paul Durand"}, {"type": "child", "name": "Lea"}], account="home")
+    contact = next(c for c in (jload(call("search_contacts", text="Durand", account="home")[1]) or []) if isinstance(c, dict) and "ref" in c)
+    check({"type": "spouse", "name": "Paul Durand"} in contact.get("relations", []), "search_contacts returns the spouse", contact.get("relations"))
+    s, card = dav.req("GET", contact["ref"])
+    check("RELATED;TYPE=spouse;VALUE=text:Paul Durand" in card and "TYPE=child" in card, "the card on the CardDAV server holds RELATED lines", card[:400])
+    run("update_contact", ref=contact["ref"], add_relations=[{"type": "sibling", "uid": "11111111-2222-3333-4444-555555555555"}], account="home")
+    err, text = run("get_contact", ref=contact["ref"], account="home")
+    rel = (jload(text) or [{}, {}])[1].get("relations", [])
+    check(len(rel) == 3 and {"type": "sibling", "uid": "11111111-2222-3333-4444-555555555555"} in rel, "get_contact: relations added, others kept", rel)
+    run("update_contact", ref=contact["ref"], relations=[{"type": "parent", "name": "Jean Durand"}], account="home")
+    rel = (jload(call("get_contact", ref=contact["ref"], account="home")[1]) or [{}, {}])[1].get("relations", [])
+    check(rel == [{"type": "parent", "name": "Jean Durand"}], "relations replaces the whole list", rel)
+    err, text = call("update_contact", ref=contact["ref"], relations=[{"type": "cousin", "name": "x"}], account="home")
+    check(err and "not known" in text, "an unknown relation type is refused", text)
+    run("delete_contact", ref=contact["ref"], account="home")
+
+    print("a server that never answers")
+    t0 = time.time()
+    err, text = call("list_mails", account="dead")
+    took = time.time() - t0
+    check(err and "Réessayez dans une minute" in text, "list_mails on a dead server: an error with what to do", text[:300])
+    check("after 3 attempts" in text, "the connection was tried three times", text[:300])
+    check(took < 60, "and it gave up in a bounded time", took)
+    t0 = time.time()
+    err, text = call("search_mails", subject="e2e needle")
+    data = jload(text) or {}
+    check(not err and len(data.get("mails", [])) == 2 and any(e.get("mailbox") == "dead" for e in data.get("errors", [])),
+          "a search across mailboxes returns the others and names the one that failed", text[:400])
+    check(time.time() - t0 < 60, "the dead mailbox does not hold the answer for long", time.time() - t0)
+    before = count(imap_box(imaps, ctx, "bob@example.com"), "INBOX")
+    err, text = call("send_mail", account="dead", to="bob@example.com", subject="e2e never", body="x", idempotency_key=str(uuid.uuid4()))
+    check(err and ("may not have left" in text or "Nothing was sent" in text or "timed out" in text), "send on a dead server: an error that says what to check", text[:300])
+    time.sleep(1)
+    check(count(imap_box(imaps, ctx, "bob@example.com"), "INBOX") == before, "nothing reached bob")
+    err, text = call("send_mail", account="dead", to="bob@example.com", subject="e2e never", body="x", idempotency_key="again-" + str(uuid.uuid4()))
+    check(err, "a failed send is an error, not a success", text[:200])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "mailcp"))
@@ -331,6 +518,12 @@ def main():
     ctx = ssl.create_default_context(cafile=os.path.join(certs, "ca.pem"))
     imaps, smtps, api, davp = free_port(), free_port(), free_port(), free_port()
     public, consent, ingress = free_port(), free_port(), free_port()
+    # A server that accepts the connection and never says a word.
+    import socket
+    hole = socket.socket()
+    hole.bind(("127.0.0.1", 0))
+    hole.listen(50)
+    dead_port = hole.getsockname()[1]
     server = None
     try:
         remove_containers()
@@ -385,11 +578,17 @@ def main():
             "ingress_trust": "127.0.0.1", "data_dir": os.path.join(work, "data"), "timezone": "Europe/Paris",
             "accounts": [{"person": "ann", "name": "Home", "user": "ann@example.com", "password": PW,
                           "imap_host": "127.0.0.1", "imap_port": imaps, "smtp_host": "127.0.0.1", "smtp_port": smtps,
-                          "dav_url": f"https://127.0.0.1:{davp}"}],
+                          "dav_url": f"https://127.0.0.1:{davp}"},
+                         {"person": "ann", "name": "Work", "user": "bob@example.com", "password": PW,
+                          "imap_host": "127.0.0.1", "imap_port": imaps, "smtp_host": "127.0.0.1", "smtp_port": smtps,
+                          "dav_url": f"https://127.0.0.1:{davp}"},
+                         {"person": "ann", "name": "Dead", "user": "dead@example.com", "password": PW,
+                          "imap_host": "127.0.0.1", "imap_port": dead_port, "smtp_host": "127.0.0.1", "smtp_port": dead_port,
+                          "dav_url": f"https://127.0.0.1:{dead_port}"}],
         }
         with open(os.path.join(work, "options.json"), "w") as f:
             json.dump(opts, f)
-        env = {**os.environ, "MAILCP_EXTRA_CA": os.path.join(certs, "ca.pem")}
+        env = {**os.environ, "MAILCP_EXTRA_CA": os.path.join(certs, "ca.pem"), "MAILCP_NET_TIMEOUT": "5"}
         logf = open(os.path.join(work, "mailcp.log"), "w")
         server = subprocess.Popen([args.bin, "--options", os.path.join(work, "options.json")], env=env, stdout=logf, stderr=subprocess.STDOUT)
         ing = f"http://127.0.0.1:{ingress}"
@@ -412,13 +611,19 @@ def main():
         bob = imap_box(imaps, ctx, "bob@example.com")
         called = set()
 
+        several = ("search_mails", "today", "list_accounts")
+
         def call(_tool, **a):
             called.add(_tool)
+            # Three mailboxes: the tools that do not search them all say which one they mean.
+            if _tool not in several and "account" not in a:
+                a["account"] = "home"
             return mcp.call(_tool, **a)
 
         for folder in ("Sent", "Drafts", "Trash"):
             ann.create(folder)
         scenario(call, check, ann, bob, ann_dav, imaps, smtps, ctx)
+        extra(call, check, ann, bob, ann_dav, imaps, smtps, ctx, dead_port)
         missing = [n for n in names if n not in called]
         check(not missing, "every tool offered was called once", missing)
     finally:
@@ -429,6 +634,10 @@ def main():
             except subprocess.TimeoutExpired:
                 server.kill()
         remove_containers()
+        try:
+            hole.close()
+        except Exception:
+            pass
         log = ""
         try:
             log = open(os.path.join(work, "mailcp.log")).read()
