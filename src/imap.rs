@@ -176,9 +176,11 @@ impl Imap {
             crate::auth::xoauth2_initial_response(user, token)
         );
         self.write(line.as_bytes())?;
+        let mut turns = 0u8;
         loop {
             let l = self.read_line()?;
             if l.text.starts_with('+') {
+                count_turn(&mut turns)?;
                 self.write(b"\r\n")?;
                 continue;
             }
@@ -558,6 +560,18 @@ impl Imap {
     }
 }
 
+/// A server that keeps asking for more during XOAUTH2 is not followed for ever: the error challenge is answered at most
+/// `MAX_AUTH_TURNS` times.
+const MAX_AUTH_TURNS: u8 = 3;
+
+fn count_turn(turns: &mut u8) -> Res<()> {
+    *turns += 1;
+    if *turns > MAX_AUTH_TURNS {
+        return Err("the server kept asking for more during the sign-in".into());
+    }
+    Ok(())
+}
+
 fn number_after(s: &str, key: &str) -> Option<u32> {
     let i = s.find(key)? + key.len();
     let digits: String = s[i..].chars().take_while(char::is_ascii_digit).collect();
@@ -798,6 +812,15 @@ mod tests {
         let mut other = l("token-1");
         other.user = "b@example.org".into();
         assert_ne!(other.key(), l("token-1").key());
+    }
+
+    #[test]
+    fn the_xoauth2_dialogue_is_capped_at_three_turns() {
+        let mut n = 0;
+        for _ in 0..3 {
+            assert!(count_turn(&mut n).is_ok());
+        }
+        assert!(count_turn(&mut n).is_err());
     }
 
     #[test]
