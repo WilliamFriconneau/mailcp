@@ -9,6 +9,8 @@ pub struct Node {
     /// Local name, without prefix.
     pub name: String,
     pub text: String,
+    /// Attributes, local names.
+    pub attrs: Vec<(String, String)>,
     pub children: Vec<Node>,
 }
 
@@ -20,11 +22,13 @@ impl Node {
             match reader.read_event().map_err(|e| format!("invalid XML: {e}"))? {
                 Event::Start(e) => stack.push(Node {
                     name: local(e.local_name().as_ref()),
+                    attrs: attributes(&e),
                     ..Node::default()
                 }),
                 Event::Empty(e) => {
                     let n = Node {
                         name: local(e.local_name().as_ref()),
+                        attrs: attributes(&e),
                         ..Node::default()
                     };
                     if let Some(top) = stack.last_mut() {
@@ -78,6 +82,11 @@ impl Node {
         }
     }
 
+    /// The value of an attribute (by local name).
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
     pub fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }
@@ -107,6 +116,16 @@ impl Node {
             c.iter_named(name, out);
         }
     }
+}
+
+fn attributes(e: &quick_xml::events::BytesStart) -> Vec<(String, String)> {
+    e.attributes()
+        .flatten()
+        .filter_map(|a| {
+            let v = a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?;
+            Some((local(a.key.local_name().as_ref()), v.into_owned()))
+        })
+        .collect()
 }
 
 fn local(b: &str) -> String {

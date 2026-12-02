@@ -103,11 +103,46 @@ pub struct Imap {
     pub broken: bool,
 }
 
+/// Certificates of an authority to trust besides the public ones, from the PEM file named by `MAILCP_EXTRA_CA`: for a
+/// mail or calendar server of your own with a certificate you made, and for tests. Unset, nothing changes. A file that
+/// cannot be read is a start-up problem worth seeing: it is reported once and ignored.
+pub fn extra_roots() -> Vec<Vec<u8>> {
+    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let Some(path) = std::env::var("MAILCP_EXTRA_CA").ok().filter(|p| !p.is_empty()) else {
+                return Vec::new();
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("MAILCP_EXTRA_CA: cannot read {path}: {e}");
+                    return Vec::new();
+                }
+            };
+            use base64::Engine;
+            let mut out = Vec::new();
+            for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
+                let body = block.split("-----END CERTIFICATE-----").next().unwrap_or("");
+                let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+                match base64::engine::general_purpose::STANDARD.decode(clean) {
+                    Ok(der) => out.push(der),
+                    Err(e) => eprintln!("MAILCP_EXTRA_CA: a certificate in {path} is not valid: {e}"),
+                }
+            }
+            out
+        })
+        .clone()
+}
+
 pub fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            for der in extra_roots() {
+                let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+            }
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let cfg = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
@@ -407,10 +442,6 @@ impl Imap {
         self.run(vec![Seg::T(format!("STORE 1:* {op} ({flags})"))]).map(|_| ())
     }
 
-    pub fn expunge(&mut self) -> Res<()> {
-        self.run(vec![t("EXPUNGE")]).map(|_| ())
-    }
-
     /// Moves a message of the selected folder. Nothing is lost on a refusal: the copy comes first.
     pub fn move_uid(&mut self, uid: u32, to: &str) -> Res<()> {
         if self.has("MOVE") {
@@ -419,14 +450,19 @@ impl Imap {
                 .map(|_| ())
                 .map_err(|e| format!("move to {to} refused: {e}"));
         }
-        self.run(vec![Seg::T(format!("UID COPY {uid} ")), folder(to)])
-            .map_err(|e| format!("copy to {to} refused: {e}"))?;
-        self.store(uid, "+FLAGS", "\\Deleted")?;
-        if self.has("UIDPLUS") {
-            self.run(vec![Seg::T(format!("UID EXPUNGE {uid}"))]).map(|_| ())
-        } else {
-            self.expunge()
-        }
+        let caps = self.caps.clone();
+        let this = std::cell::RefCell::new(self);
+        move_by_copy(
+            &caps,
+            uid,
+            to,
+            &mut || {
+                this.borrow_mut()
+                    .run(vec![Seg::T(format!("UID COPY {uid} ")), folder(to)])
+                    .map(|_| ())
+            },
+            &mut |c| this.borrow_mut().run(vec![Seg::T(c.to_string())]).map(|_| ()),
+        )
     }
 
     /// Copies a message of the selected folder to another folder (on Gmail, a folder is a label: this adds it).
@@ -438,12 +474,8 @@ impl Imap {
 
     /// Removes a message from the selected folder (on Gmail, from a label folder this removes the label only).
     pub fn remove_uid(&mut self, uid: u32) -> Res<()> {
-        self.store(uid, "+FLAGS", "\\Deleted")?;
-        if self.has("UIDPLUS") {
-            self.run(vec![Seg::T(format!("UID EXPUNGE {uid}"))]).map(|_| ())
-        } else {
-            self.expunge()
-        }
+        let caps = self.caps.clone();
+        delete_one(&caps, uid, &mut |c| self.run(vec![Seg::T(c.to_string())]).map(|_| ()))
     }
 
     pub fn list(&mut self) -> Res<Vec<FolderInfo>> {
@@ -786,9 +818,138 @@ impl Pool {
     }
 }
 
+/// The command that removes one message flagged \\Deleted. Without UIDPLUS the only choice is the global EXPUNGE, which
+/// would also purge the messages the person flagged \\Deleted: refused instead.
+fn uid_expunge(caps: &[String], uid: u32) -> Res<String> {
+    if caps.iter().any(|c| c == "UIDPLUS") {
+        Ok(format!("UID EXPUNGE {uid}"))
+    } else {
+        Err("this server does not support UIDPLUS: deletion refused so as not to purge other messages".into())
+    }
+}
+
+/// Flags one message \\Deleted and expunges that message only. `exec` runs one command. If the expunge fails, the flag
+/// is taken off again, so that the message is not left to be purged by a later, global expunge; the error says what the
+/// state is.
+fn delete_one(caps: &[String], uid: u32, exec: &mut dyn FnMut(&str) -> Res<()>) -> Res<()> {
+    // Checked before anything is changed, so that a refusal leaves nothing behind.
+    let expunge = uid_expunge(caps, uid)?;
+    exec(&format!("UID STORE {uid} +FLAGS (\\Deleted)"))?;
+    if let Err(e) = exec(&expunge) {
+        let undone = exec(&format!("UID STORE {uid} -FLAGS (\\Deleted)")).is_ok();
+        return Err(format!(
+            "the message could not be removed ({e}); {}",
+            if undone {
+                "the \\Deleted flag was taken off again, it is still in place"
+            } else {
+                "it is still in place and may still carry the \\Deleted flag"
+            }
+        ));
+    }
+    Ok(())
+}
+
+/// Moves by copy, flag and expunge (a server without MOVE). The copy is made only once the removal is known to be
+/// possible; if the removal then fails, the message exists in both folders, and the error says so.
+fn move_by_copy(
+    caps: &[String],
+    uid: u32,
+    to: &str,
+    copy: &mut dyn FnMut() -> Res<()>,
+    exec: &mut dyn FnMut(&str) -> Res<()>,
+) -> Res<()> {
+    uid_expunge(caps, uid)?;
+    copy().map_err(|e| format!("copy to {to} refused: {e}"))?;
+    delete_one(caps, uid, exec).map_err(|e| format!("copied to {to}, but not removed from this folder: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn without_uidplus_no_global_expunge_is_ever_issued() {
+        let with = vec!["IMAP4REV1".to_string(), "UIDPLUS".to_string()];
+        assert_eq!(uid_expunge(&with, 42).expect("ok"), "UID EXPUNGE 42");
+        let without = vec!["IMAP4REV1".to_string(), "IDLE".to_string()];
+        let e = uid_expunge(&without, 42).expect_err("refused");
+        assert!(
+            e.contains("does not support UIDPLUS") && e.contains("not to purge other messages"),
+            "{e}"
+        );
+    }
+
+    fn run_delete(caps: &[&str], fail_on: Option<&str>) -> (Res<()>, Vec<String>) {
+        let caps: Vec<String> = caps.iter().map(ToString::to_string).collect();
+        let mut seen = Vec::new();
+        let r = delete_one(&caps, 7, &mut |c| {
+            seen.push(c.to_string());
+            if fail_on.is_some_and(|f| c.starts_with(f)) {
+                Err("NO".into())
+            } else {
+                Ok(())
+            }
+        });
+        (r, seen)
+    }
+
+    #[test]
+    fn a_failed_expunge_takes_the_deleted_flag_off_again() {
+        let (r, seen) = run_delete(&["UIDPLUS"], Some("UID EXPUNGE"));
+        let e = r.expect_err("failed");
+        assert_eq!(
+            seen,
+            [
+                "UID STORE 7 +FLAGS (\\Deleted)",
+                "UID EXPUNGE 7",
+                "UID STORE 7 -FLAGS (\\Deleted)"
+            ]
+        );
+        assert!(e.contains("taken off again") && e.contains("still in place"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_expunge_says_so_when_the_flag_cannot_be_taken_off() {
+        let (r, _) = run_delete(&["UIDPLUS"], Some("UID "));
+        // The first command already fails: nothing was changed and the error is the server's.
+        assert!(r.is_err());
+        let caps = vec!["UIDPLUS".to_string()];
+        let mut n = 0;
+        let e = delete_one(&caps, 7, &mut |_| {
+            n += 1;
+            if n == 1 { Ok(()) } else { Err("NO".into()) }
+        })
+        .expect_err("failed");
+        assert!(e.contains("may still carry"), "{e}");
+    }
+
+    #[test]
+    fn no_global_expunge_is_ever_issued_by_remove_or_move() {
+        for caps in [&["IMAP4REV1"][..], &["UIDPLUS"], &["MOVE"], &["MOVE", "UIDPLUS"]] {
+            let (r, seen) = run_delete(caps, None);
+            assert_eq!(r.is_ok(), caps.contains(&"UIDPLUS"));
+            assert!(seen.iter().all(|c| c.starts_with("UID ")), "{caps:?}: {seen:?}");
+            let caps: Vec<String> = caps.iter().map(ToString::to_string).collect();
+            let mut cmds = Vec::new();
+            let mut copied = false;
+            let r = move_by_copy(
+                &caps,
+                7,
+                "Archive",
+                &mut || {
+                    copied = true;
+                    Ok(())
+                },
+                &mut |c| {
+                    cmds.push(c.to_string());
+                    Ok(())
+                },
+            );
+            assert!(cmds.iter().all(|c| c.starts_with("UID ")), "{caps:?}: {cmds:?}");
+            // Without UIDPLUS: refused, and not even the copy was made.
+            assert_eq!((r.is_ok(), copied), (caps.contains(&"UIDPLUS".to_string()), r.is_ok()));
+        }
+    }
 
     #[test]
     fn utf7_round_trip() {

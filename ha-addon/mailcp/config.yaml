@@ -1,5 +1,5 @@
 name: Mail MCP
-version: "20261202.1"
+version: "20261202.2"
 slug: mailcp
 description: Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for Claude on the web
 url: https://github.com/WilliamFriconneau/mailcp
@@ -15,6 +15,9 @@ panel_icon: mdi:email-fast
 panel_title: Mail
 # Every Home Assistant user may open the page; each sees their own mailboxes and connections.
 panel_admin: false
+# The supervisor asks /health on the port of the page (it answers on every door, with counts only) and restarts the
+# add-on when it does not answer. The program also exits with an error if a listener stops, so it is started again.
+watchdog: http://[HOST]:[PORT:8099]/health
 # Off by default: with the add-on's own Tailscale node nothing needs to be published. Turn them on to use your own proxy.
 ports:
   8795/tcp: null

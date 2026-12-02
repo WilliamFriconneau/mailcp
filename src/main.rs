@@ -7,9 +7,12 @@ mod dav;
 mod graph;
 mod http;
 mod httpc;
+mod i18n;
+mod ics;
 mod imap;
 mod mcp;
 mod oauth;
+mod provider;
 mod seal;
 mod state;
 #[cfg(test)]
@@ -76,6 +79,7 @@ fn run() -> Result<(), String> {
             timezone: s.timezone.clone(),
             from_options: true,
             oauth: None,
+            kind: String::new(),
         })
         .collect();
     store.sync_seeds(&seeds)?;
@@ -112,19 +116,39 @@ fn run() -> Result<(), String> {
         ),
     ];
     let app = Arc::new(App::new(cfg, store));
-    let mut threads = Vec::new();
+    // A listener that stops, by an error or a panic, stops the program with an error: the supervisor then starts it again.
+    let (done, stopped) = std::sync::mpsc::channel::<Result<(), String>>();
     for (listen, door) in doors {
-        let app = app.clone();
+        let (app, done) = (app.clone(), done.clone());
         let handler: Handler = Arc::new(move |req| app::route(&app, req));
-        threads.push(std::thread::spawn(move || http::serve(&listen, door, handler)));
+        std::thread::Builder::new()
+            .name(LISTENER.into())
+            .spawn(move || {
+                let _ = done.send(http::serve(&listen, door, handler));
+            })
+            .map_err(|e| format!("cannot start a listener: {e}"))?;
     }
-    for t in threads {
-        t.join().map_err(|_| "a listener stopped".to_string())??;
+    match stopped.recv() {
+        Ok(Ok(())) => Err("a listener stopped".to_string()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err("the listeners are gone".to_string()),
     }
-    Ok(())
 }
 
+/// The name of the threads that accept connections.
+const LISTENER: &str = "mailcp-listener";
+
 fn main() {
+    // A panic in the code that accepts connections must not leave a program that answers nothing: it exits with an error.
+    // (A panic while answering one request is caught there and gives a 500; the program goes on.)
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        if std::thread::current().name() == Some(LISTENER) {
+            eprintln!("mailcp: a listener panicked, exiting");
+            std::process::exit(101);
+        }
+    }));
     if let Err(e) = run() {
         eprintln!("mailcp: {e}");
         std::process::exit(1);

@@ -6,12 +6,14 @@
 //! - Registration (RFC 7591): only redirect addresses of known clients.
 //! - Authorization: on the public address an invitation code, made on the page, opens the consent page; behind
 //!   Tailscale serve the tailnet login opens it directly. The person chooses what the connection may do: which
-//!   areas, read-only or not, which mailboxes. Nothing is ticked for sending.
+//!   areas, read-only or not, which mailboxes. Everything is allowed by default (the assistant allows or refuses each
+//!   tool on its side); restricting is possible in the advanced settings of the page.
 //! - Token: authorization code with PKCE S256, then refresh tokens that rotate.
 
 use crate::app::{App, Consent};
 use crate::http::{Origin, Req, Resp};
-use crate::state::{ACCESS_TTL, CODE_TTL, Code, Rights, now};
+use crate::i18n::Lang;
+use crate::state::{ACCESS_TTL, AuditEntry, CODE_TTL, Code, now};
 use crate::util::{self, html_escape, percent_encode, sha256_hex};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -109,10 +111,8 @@ pub fn register(app: &App, req: &Req) -> Resp {
             &format!("this redirect address is not accepted: {bad}"),
         );
     }
-    let name = body["client_name"]
-        .as_str()
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or("MCP client");
+    let clean = util::clean_name(body["client_name"].as_str().unwrap_or(""), 80);
+    let name = if clean.is_empty() { "MCP client" } else { clean.as_str() };
     match app.store.register_client(name, uris.clone()) {
         Ok(id) => Resp::json(
             201,
@@ -126,30 +126,53 @@ pub fn register(app: &App, req: &Req) -> Resp {
 
 // ---- the consent page ----
 
-fn page(title: &str, body: &str) -> Resp {
-    Resp::html(200, crate::web::shell(title, body))
+fn page(l: Lang, title: &str, body: &str) -> Resp {
+    Resp::html(200, crate::web::shell(l, title, body)).with("Vary", "Accept-Language")
 }
 
 /// The consent page: its form may go to this server and, through the redirect that follows, to the return
 /// address of the client (a loopback address included).
-fn consent_resp_for(redirect: &str, title: &str, body: &str) -> Resp {
+fn consent_resp_for(l: Lang, redirect: &str, title: &str, body: &str) -> Resp {
     let sources = match origin_of(redirect) {
         Some(o) => format!("'self' {o}"),
         None => "'self'".to_string(),
     };
-    page(title, body).with_form_action(&sources)
+    page(l, title, body).with_form_action(&sources)
 }
 
-fn error_page(status: u16, message: &str) -> Resp {
+fn error_page(l: Lang, status: u16, message: &str) -> Resp {
+    let title = l.t("Connexion impossible", "Cannot connect");
     let mut r = Resp::html(
         status,
-        crate::web::shell(
-            "Cannot connect",
-            &format!("<h1>Cannot connect</h1><p>{}</p>", html_escape(message)),
-        ),
-    );
+        crate::web::shell(l, title, &format!("<h1>{title}</h1><p>{}</p>", html_escape(message))),
+    )
+    .with("Vary", "Accept-Language");
     r.status = status;
     r
+}
+
+/// The approval page is too old, or the server restarted since it was shown: nothing is lost, the assistant asks again.
+fn expired_page(l: Lang) -> Resp {
+    let title = l.t("Demande expirée", "Request expired");
+    Resp::html(
+        400,
+        crate::web::shell(
+            l,
+            title,
+            &format!(
+                "<h1>{title}</h1><div class=who><p>{}</p><p class=hint>{}</p></div>",
+                l.t(
+                    "La demande a expiré, relancez la connexion depuis votre assistant.",
+                    "The request has expired: start the connection again from your assistant.",
+                ),
+                l.t(
+                    "Cela arrive quand la page est restée ouverte longtemps ou que le serveur a redémarré. Rien n'a été autorisé.",
+                    "This happens when the page stayed open for a long time or the server restarted. Nothing was allowed.",
+                ),
+            ),
+        ),
+    )
+    .with("Vary", "Accept-Language")
 }
 
 /// The fields of the authorization request that travel with the page.
@@ -195,16 +218,28 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         req.query.clone()
     };
     let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    let l = Lang::of(req);
     // An address that cannot be trusted is never redirected to: an error page instead.
     let Some(client) = app.store.client(get("client_id")) else {
         return error_page(
+            l,
             400,
-            "This connection request is not valid: unknown client. Start again from your assistant.",
+            l.t(
+                "Cette demande de connexion n'est pas valide : client inconnu. Recommencez depuis votre assistant.",
+                "This connection request is not valid: unknown client. Start again from your assistant.",
+            ),
         );
     };
     let redirect = get("redirect_uri");
     if !client.redirect_uris.iter().any(|u| u == redirect) {
-        return error_page(400, "This connection request is not valid: unknown return address.");
+        return error_page(
+            l,
+            400,
+            l.t(
+                "Cette demande de connexion n'est pas valide : adresse de retour inconnue.",
+                "This connection request is not valid: unknown return address.",
+            ),
+        );
     }
     let back = |extra: &str| {
         let sep = if redirect.contains('?') { '&' } else { '?' };
@@ -225,19 +260,58 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
     let tailnet_person = match &req.origin {
         Origin::Tailnet(Some(_)) => match app.person_of(req) {
             Some(p) => Some(p),
-            None => return error_page(403, "This Tailscale login is not allowed to connect an assistant."),
+            None => {
+                return error_page(
+                    l,
+                    403,
+                    l.t(
+                        "Cet identifiant Tailscale n'est pas autorisé à connecter un assistant.",
+                        "This Tailscale login is not allowed to connect an assistant.",
+                    ),
+                );
+            }
         },
-        Origin::Tailnet(None) => return error_page(403, "The identity of this visitor is not known."),
+        Origin::Tailnet(None) => {
+            return error_page(
+                l,
+                403,
+                l.t(
+                    "L'identité de ce visiteur n'est pas connue.",
+                    "The identity of this visitor is not known.",
+                ),
+            );
+        }
         _ => None,
     };
 
     // The second step: the consent page was submitted.
     if let Some(nonce) = q.get("nonce") {
         if !same_origin(req) {
-            return error_page(403, "This approval did not come from the consent page.");
+            return error_page(
+                l,
+                403,
+                l.t(
+                    "Cette autorisation ne vient pas de la page de consentement.",
+                    "This approval did not come from the consent page.",
+                ),
+            );
         }
         let person = {
             let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
+            // A page shown before a restart: its record was kept, and is read again.
+            if !m.contains_key(nonce.as_str())
+                && let Some(kept) = app.store.consent(nonce)
+            {
+                m.insert(
+                    nonce.clone(),
+                    Consent {
+                        person: kept.person,
+                        expires: kept.expires,
+                        digest: kept.digest,
+                        approved: None,
+                    },
+                );
+            }
             match m.get(nonce.as_str()) {
                 Some(c) if c.expires > now_t && c.digest == bind => {
                     if let Some(location) = &c.approved {
@@ -248,28 +322,35 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 }
                 Some(_) => {
                     m.remove(nonce.as_str());
-                    return error_page(400, "This page has expired. Start again from your assistant.");
+                    app.store.drop_consent(nonce);
+                    return expired_page(l);
                 }
-                None => return error_page(403, "This approval is no longer available."),
+                // Unknown: the page is too old (more than ten minutes) or never existed.
+                None => return expired_page(l),
             }
         };
         if get("decision") != "allow" {
+            app.store.drop_consent(nonce);
             app.consents
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(nonce.as_str());
             return back("error=access_denied");
         }
-        let rights = match crate::web::rights_from_form(&q, &app.store.accounts_of(&person)) {
+        let rights = match crate::web::rights_from_form(l, &q, &app.store.accounts_of(&person)) {
             Ok(r) => r,
             Err(e) => {
                 return consent_page(
                     app,
+                    l,
                     &person,
                     &client.name,
                     &q,
                     nonce,
-                    &format!("<p class=bad><b>{}</b></p>", html_escape(&e)),
+                    Some((
+                        format!("<div class=\"note err\" role=alert>{}</div>", html_escape(&e)),
+                        crate::web::Choice::from_form(&q, &app.store.accounts_of(&person)),
+                    )),
                 );
             }
         };
@@ -286,7 +367,14 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             },
         );
         if stored.is_err() {
-            return error_page(500, "The approval could not be saved.");
+            return error_page(
+                l,
+                500,
+                l.t(
+                    "L'autorisation n'a pas pu être enregistrée.",
+                    "The approval could not be saved.",
+                ),
+            );
         }
         let sent = back(&format!("code={code}"));
         if let Some(c) = app
@@ -301,7 +389,12 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 .find(|(k, _)| k.eq_ignore_ascii_case("location"))
                 .map(|(_, v)| v.clone());
         }
-        eprintln!("approved: {} for {person} ({})", client.name, rights.summary());
+        app.store.drop_consent(nonce);
+        eprintln!(
+            "approved: {} for {person} ({})",
+            util::clean_name(&client.name, 80),
+            rights.summary()
+        );
         return sent;
     }
 
@@ -312,8 +405,11 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
     let wrong_person = |p: &str| {
         wanted.as_ref().is_some_and(|w| w != p).then(|| {
             error_page(
+                l,
                 403,
-                &format!(
+                &crate::tr!(
+                    l,
+                    "Ce connecteur est pour {}, et cette autorisation est pour {p}. Ajoutez le connecteur avec votre propre adresse.",
                     "This connector is for {}, and this approval is for {p}. Add the connector with your own address.",
                     wanted.clone().unwrap_or_default()
                 ),
@@ -327,7 +423,14 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         p
     } else if req.method == "POST" && q.contains_key("invite") {
         if app.limits.blocked(&ip_key, 10, 900) {
-            return error_page(429, "Too many wrong codes. Try again in a quarter of an hour.");
+            return error_page(
+                l,
+                429,
+                l.t(
+                    "Trop de codes erronés. Réessayez dans un quart d'heure.",
+                    "Too many wrong codes. Try again in a quarter of an hour.",
+                ),
+            );
         }
         // Looked at before it is used up: a code for someone else stays good.
         if let Some(r) = app.store.invite_person(get("invite")).as_deref().and_then(wrong_person) {
@@ -338,22 +441,45 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             _ => {
                 app.limits.hit(&ip_key, 10, 900);
                 return invite_form(
+                    l,
                     &client.name,
                     &q,
-                    "<p class=bad>This code is not valid, or it was already used.</p>",
+                    &format!(
+                        "<div class=\"note err\">{}</div>",
+                        l.t(
+                            "Ce code n'est pas valide, ou il a déjà servi.",
+                            "This code is not valid, or it was already used."
+                        )
+                    ),
                 );
             }
         }
     } else {
-        return invite_form(&client.name, &q, "");
+        return invite_form(l, &client.name, &q, "");
     };
     let nonce = util::token();
     {
         let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
         m.retain(|_, c| c.expires > now_t);
         if m.len() >= 500 {
-            return error_page(429, "Too many pending approvals, try again later.");
+            return error_page(
+                l,
+                429,
+                l.t(
+                    "Trop d'autorisations en attente, réessayez plus tard.",
+                    "Too many pending approvals, try again later.",
+                ),
+            );
         }
+        // Kept in the state too, so that a restart while the page is open does not lose it.
+        let _ = app.store.put_consent(
+            &nonce,
+            crate::state::StoredConsent {
+                person: person.clone(),
+                expires: now_t + CONSENT_TTL,
+                digest: bind.clone(),
+            },
+        );
         m.insert(
             nonce.clone(),
             Consent {
@@ -364,7 +490,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             },
         );
     }
-    consent_page(app, &person, &client.name, &q, &nonce, "")
+    consent_page(app, l, &person, &client.name, &q, &nonce, None)
 }
 
 fn hidden(q: &std::collections::HashMap<String, String>) -> String {
@@ -379,14 +505,22 @@ fn hidden(q: &std::collections::HashMap<String, String>) -> String {
         .collect()
 }
 
-fn invite_form(client: &str, q: &std::collections::HashMap<String, String>, note: &str) -> Resp {
+fn invite_form(l: Lang, client: &str, q: &std::collections::HashMap<String, String>, note: &str) -> Resp {
     page(
-        "Connect",
+        l,
+        l.t("Connexion", "Connect"),
         &format!(
-            "<h1>Connect {}</h1><p>Type the invitation code made on the page of this server (it is good for an hour and once).</p>{note}\
-             <form method=post>{}<p><input name=invite autocomplete=off autofocus placeholder=\"XXXXX-XXXXX\" size=14></p><button>Continue</button></form>",
-            html_escape(client),
-            hidden(q)
+            "<h1>{}</h1><p>{}</p>{note}\
+             <form method=post>{}<label for=invite>{}</label><input id=invite name=invite type=text autocomplete=off autofocus placeholder=\"XXXXX-XXXXX\">\
+             <div class=actions><button>{}</button></div></form>",
+            crate::tr!(l, "Connecter {}", "Connect {}", html_escape(client)),
+            l.t(
+                "Saisissez le code d'invitation créé sur la page de ce serveur (valable une heure, une seule fois).",
+                "Type the invitation code made on the page of this server (it is good for an hour and once).",
+            ),
+            hidden(q),
+            l.t("Code d'invitation", "Invitation code"),
+            l.t("Continuer", "Continue"),
         ),
     )
 }
@@ -406,33 +540,49 @@ fn origin_of(uri: &str) -> Option<String> {
     ok.then(|| format!("{scheme}://{host}"))
 }
 
+/// The consent page: who asks, what they would be allowed to do (every tool, every area by default, mailboxes to
+/// choose), and two buttons. The level, the zones and the mailboxes are the same form as on the page of the owner.
 fn consent_page(
     app: &App,
+    l: Lang,
     person: &str,
     client: &str,
     q: &std::collections::HashMap<String, String>,
     nonce: &str,
-    note: &str,
+    retry: Option<(String, crate::web::Choice)>,
 ) -> Resp {
     let mine = app.store.accounts_of(person);
-    let defaults = Rights {
-        areas: vec!["mail".into(), "calendar".into(), "contacts".into()],
-        read_only: false,
-        accounts: vec![],
-    };
-    let fields = crate::web::rights_fields(&defaults, &mine);
+    // After a refused form: what was wrong, and the choices as they were ticked.
+    let (note, choice) = retry.unwrap_or_else(|| (String::new(), crate::web::Choice::fresh()));
+    let fields = crate::web::rights_fields(l, &choice, &mine);
     consent_resp_for(
+        l,
         q.get("redirect_uri").map(String::as_str).unwrap_or(""),
-        "Connect",
+        l.t("Autoriser une connexion", "Allow a connection"),
         &format!(
-            "<h1>Connect {c}</h1><p><b>{c}</b> asks to use the mail, calendars and contacts of <b>{p}</b>. Tick what it may do:</p>{note}\
+            "<h1>{title}</h1>\
+             <div class=who><div class=hint>{app_label}</div><div class=cname>{c}</div>\
+             <p>{ask}</p></div>{note}\
              <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{fields}\
-             <p><button name=decision value=allow>Allow</button> <button class=plain name=decision value=deny>Refuse</button></p></form>\
-             <p class=mute>You can revoke this connection at any time from the page of this server.</p>",
+             <div class=actions><button name=decision value=allow>{allow}</button><button class=plain name=decision value=deny>{refuse}</button></div></form>\
+             <p class=hint>{revoke}</p>",
+            title = l.t("Autoriser une connexion", "Allow a connection"),
+            app_label = l.t("Application qui demande l'accès", "Application asking for access"),
             c = html_escape(client),
-            p = html_escape(person),
+            ask = crate::tr!(
+                l,
+                "Elle veut utiliser les mails, agendas, tâches et contacts de <b>{p}</b>. Choisissez ce qu'elle peut faire, puis autorisez ou refusez.",
+                "It wants to use the mail, calendars, tasks and contacts of <b>{p}</b>. Choose what it may do, then allow or refuse.",
+                p = html_escape(person)
+            ),
             hidden = hidden(q),
             nonce = html_escape(nonce),
+            allow = l.t("Autoriser", "Allow"),
+            refuse = l.t("Refuser", "Refuse"),
+            revoke = l.t(
+                "Vous pourrez modifier ou révoquer cette connexion à tout moment depuis la page de ce serveur.",
+                "You can change or revoke this connection at any time from the page of this server."
+            ),
         ),
     )
 }
@@ -468,12 +618,22 @@ fn exchange(app: &App, req: &Req) -> Resp {
     } else {
         get("client_id").to_string()
     };
-    if app.store.client(&client_id).is_none() {
+    let Some(client) = app.store.client(&client_id) else {
+        note_exchange(app, "", "", "?", "", false, "invalid_client");
         return oauth_error(401, "invalid_client", "unknown client");
-    }
-    let tokens = match get("grant_type") {
+    };
+    // What the journal gets: the client, the kind of exchange and the outcome. Never a code, a token or a verifier.
+    let name = util::clean_name(&client.name, 80);
+    let (grant, fail) = match get("grant_type") {
+        "authorization_code" => ("code", "invalid_grant"),
+        "refresh_token" => ("refresh", "invalid_grant"),
+        _ => ("?", "unsupported_grant_type"),
+    };
+    let failed = |why: &str| note_exchange(app, "", &client_id, grant, &name, false, why);
+    let (tokens, conn) = match get("grant_type") {
         "authorization_code" => {
             let Ok(Some(code)) = app.store.take_code(get("code")) else {
+                failed("unknown-or-used-code");
                 return oauth_error(400, "invalid_grant", "unknown or used code");
             };
             let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(get("code_verifier").as_bytes()));
@@ -482,29 +642,63 @@ fn exchange(app: &App, req: &Req) -> Resp {
                 || code.expires < now()
                 || computed != code.challenge
             {
+                failed("code-expired-or-mismatch");
                 return oauth_error(400, "invalid_grant", "code expired or not for this client");
             }
-            app.store.issue(&code.person, &client_id, code.rights)
+            let conn = format!(
+                "{}-{}",
+                crate::state::slug(&code.person),
+                crate::state::slug(&client_id)
+            );
+            (app.store.issue(&code.person, &client_id, code.rights), conn)
         }
         "refresh_token" => match app.store.refresh(get("refresh_token"), &client_id) {
-            Ok(Some(t)) => Ok(t),
-            _ => return oauth_error(400, "invalid_grant", "unknown, used or revoked refresh token"),
+            Ok(Some(t)) => (Ok(t), String::new()),
+            _ => {
+                failed("unknown-used-or-revoked-refresh");
+                return oauth_error(400, "invalid_grant", "unknown, used or revoked refresh token");
+            }
         },
-        _ => return oauth_error(400, "unsupported_grant_type", "authorization_code or refresh_token"),
+        _ => {
+            failed(fail);
+            return oauth_error(400, "unsupported_grant_type", "authorization_code or refresh_token");
+        }
     };
     match tokens {
-        Ok((access, refresh)) => Resp::json(
-            200,
-            &json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "mail"}),
-        ),
-        Err(_) => oauth_error(500, "server_error", "storage failed"),
+        Ok((access, refresh)) => {
+            note_exchange(app, &conn, &client_id, grant, &name, true, "");
+            Resp::json(
+                200,
+                &json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "mail"}),
+            )
+        }
+        Err(_) => {
+            failed("storage");
+            oauth_error(500, "server_error", "storage failed")
+        }
     }
+}
+
+/// One line in the journal for an exchange of tokens.
+fn note_exchange(app: &App, conn: &str, client_id: &str, grant: &str, client: &str, ok: bool, detail: &str) {
+    app.store.record_oauth(AuditEntry {
+        ts: now(),
+        conn: conn.to_string(),
+        client: client.to_string(),
+        client_id: client_id.to_string(),
+        tool: format!("oauth:{grant}"),
+        account: String::new(),
+        ok,
+        detail: detail.to_string(),
+        key: String::new(),
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::state::Rights;
     use crate::state::Store;
     use std::collections::HashMap;
 
@@ -519,7 +713,11 @@ mod tests {
             method: "POST".into(),
             path: path.into(),
             query: HashMap::new(),
-            headers: [("sec-fetch-site".to_string(), "same-origin".to_string())].into(),
+            headers: [
+                ("sec-fetch-site".to_string(), "same-origin".to_string()),
+                ("accept-language".to_string(), "en".to_string()),
+            ]
+            .into(),
             body: body.as_bytes().to_vec(),
             ip: "203.0.113.9".into(),
             origin,
@@ -628,11 +826,24 @@ mod tests {
         assert_eq!(
             conn.rights,
             Rights {
-                areas: vec!["mail".into(), "calendar".into()],
+                areas: vec!["mail".into(), "calendar".into(), "contacts".into()],
                 read_only: true,
                 accounts: vec!["home".into()]
             }
         );
+        // The exchange is in the journal of the connection; a failed one (wrong code) is too, and neither holds a secret.
+        let j = a.store.journal_of(&conn.id, &conn.client_id);
+        assert_eq!((j[0].tool.as_str(), j[0].ok), ("oauth:code", true));
+        let bad = format!(
+            "grant_type=authorization_code&client_id={}&code=nope&code_verifier=nope",
+            conn.client_id
+        );
+        assert_eq!(token(&a, &post("/oauth/token", &bad, Origin::Public)).status, 400);
+        let j = a.store.journal_of(&conn.id, &conn.client_id);
+        assert_eq!((j[0].tool.as_str(), j[0].ok), ("oauth:code", false));
+        let text = format!("{j:?}");
+        assert!(!text.contains("nope") && !text.contains(t["access_token"].as_str().expect("access")));
+        assert_eq!(a.store.health().1, 1, "one failed exchange in the last 24 hours");
         assert_eq!(
             token(&a, &post("/oauth/token", &body, Origin::Public)).status,
             400,
@@ -659,6 +870,217 @@ mod tests {
                 .rights,
             conn.rights
         );
+    }
+
+    #[test]
+    fn an_assistant_connection_has_every_tool_by_default_and_must_name_a_mailbox() {
+        let a = app();
+        a.store
+            .put_account(crate::state::Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.org".into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("account");
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let (_, challenge) = pkce();
+        let auth = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s1&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encode("https://claude.ai/api/mcp/auth_callback")
+        );
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        // French by default: no Accept-Language here.
+        let mut req = post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public);
+        req.headers.remove("accept-language");
+        let html = String::from_utf8_lossy(&authorize(&a, &req).body).into_owned();
+        assert!(html.contains("<html lang=fr>") && html.contains("Autoriser") && html.contains("Refuser"));
+        // Every tool by default: the full level and every area ticked, and no mailbox chosen yet.
+        for want in [
+            "name=level value=full checked",
+            "name=area_mail value=1 checked",
+            "name=area_calendar value=1 checked",
+            "name=area_contacts value=1 checked",
+        ] {
+            assert!(html.contains(want), "{want}");
+        }
+        assert!(html.contains("name=level value=drafts>") && html.contains("name=level value=readonly>"));
+        assert!(
+            !html.contains("name=all value=1 checked"),
+            "all mailboxes is not ticked by default"
+        );
+        assert!(
+            !html.contains("name=acct_home value=1 checked"),
+            "no mailbox is ticked by default"
+        );
+        assert!(
+            html.contains("Lecture seule") && html.contains("Brouillons sans envoi") && html.contains("Tout (lecture")
+        );
+        let nonce = html
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("nonce")
+            .to_string();
+        // Allowing with no mailbox ticked is refused, with a clear message, and the page is shown again with the choices.
+        let none = format!("{auth}&nonce={nonce}&decision=allow&level=drafts&area_mail=1");
+        let r = authorize(&a, &post("/oauth/authorize", &none, Origin::Public));
+        assert_eq!(r.status, 200);
+        let again = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(again.contains("Tick at least one mailbox"), "{again}");
+        assert!(
+            again.contains("name=level value=drafts checked") && !again.contains("name=area_calendar value=1 checked")
+        );
+        // Allow with one mailbox ticked (the nonce is still good): full access to that mailbox.
+        let approve = format!(
+            "{auth}&nonce={nonce}&decision=allow&level=full&area_mail=1&area_calendar=1&area_contacts=1&acct_home=1"
+        );
+        let r = authorize(&a, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(r.status, 302);
+        let loc = r
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Location")
+            .map(|(_, v)| v.clone())
+            .expect("location");
+        let code = loc
+            .split("code=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .expect("code");
+        let stored = a.store.take_code(code).expect("store").expect("code");
+        assert_eq!(stored.rights.level(), crate::state::Level::Full);
+        assert_eq!(stored.rights.accounts, vec!["home"], "{:?}", stored.rights);
+    }
+
+    #[test]
+    fn an_unknown_approval_after_a_restart_is_a_clear_page_not_an_error() {
+        let a = app();
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        let form = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s&code_challenge={}&code_challenge_method=S256&nonce=unknown&decision=allow&level=full&area_mail=1&all=1",
+            percent_encode("https://claude.ai/api/mcp/auth_callback"),
+            "a".repeat(43)
+        );
+        let mut req = post("/oauth/authorize", &form, Origin::Public);
+        req.headers.remove("accept-language");
+        let r = authorize(&a, &req);
+        let html = String::from_utf8_lossy(&r.body).into_owned();
+        assert_eq!(r.status, 400);
+        assert!(
+            html.contains("La demande a expiré, relancez la connexion depuis votre assistant"),
+            "{html}"
+        );
+        assert!(!html.contains("Connexion impossible"));
+    }
+
+    #[test]
+    fn a_consent_page_survives_a_restart_and_an_old_one_is_expired() {
+        let dir = std::env::temp_dir().join(format!("mailcp-consent-{}", util::token()));
+        let make = |dir: &std::path::Path| {
+            let mut cfg = Config::load(None).expect("config");
+            cfg.public_url = "https://mail.example.org".into();
+            App::new(cfg, Store::open(Some(dir.to_path_buf())).expect("store"))
+        };
+        let a = make(&dir);
+        let r = register(
+            &a,
+            &post(
+                "/oauth/register",
+                r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}"#,
+                Origin::Public,
+            ),
+        );
+        let cid = serde_json::from_slice::<Value>(&r.body).expect("json")["client_id"]
+            .as_str()
+            .expect("id")
+            .to_string();
+        a.store
+            .put_account(crate::state::Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.com".into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("account");
+        let (_, challenge) = pkce();
+        let auth = format!(
+            "response_type=code&client_id={cid}&redirect_uri={}&state=s1&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encode("https://claude.ai/api/mcp/auth_callback")
+        );
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        let html = String::from_utf8_lossy(
+            &authorize(
+                &a,
+                &post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public),
+            )
+            .body,
+        )
+        .into_owned();
+        let nonce = html
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .expect("nonce")
+            .to_string();
+        let approve = format!(
+            "{auth}&nonce={nonce}&decision=allow&level=full&area_mail=1&area_calendar=1&area_contacts=1&acct_home=1"
+        );
+        drop(a);
+        // The server restarts: a new App on the same state, with no memory of the page.
+        let b = make(&dir);
+        assert!(b.consents.lock().expect("lock").is_empty());
+        let r = authorize(&b, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(r.status, 302, "{}", String::from_utf8_lossy(&r.body));
+        assert!(r.headers.iter().any(|(k, v)| k == "Location" && v.contains("code=")));
+        // An approved page is not valid again after another restart (no second code).
+        drop(b);
+        let c = make(&dir);
+        let r = authorize(&c, &post("/oauth/authorize", &approve, Origin::Public));
+        assert_eq!(r.status, 400);
+        assert!(String::from_utf8_lossy(&r.body).contains("expired"));
+        // A page past its time is expired for real.
+        c.store
+            .put_consent(
+                "old-nonce",
+                crate::state::StoredConsent {
+                    person: "ann".into(),
+                    expires: now() - 1,
+                    digest: "x".into(),
+                },
+            )
+            .expect("put");
+        assert!(c.store.consent("old-nonce").is_none());
+        let late = format!("{auth}&nonce=old-nonce&decision=allow&level=full&area_mail=1&all=1");
+        assert_eq!(
+            authorize(&c, &post("/oauth/authorize", &late, Origin::Public)).status,
+            400
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

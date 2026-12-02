@@ -13,9 +13,29 @@ add-on or as a single static binary.
   Graph, behind the same tools. See [the add-on documentation](ha-addon/mailcp/DOCS.md).
 - **Several mailboxes per person, several people per server.** Each Home Assistant user (or Tailscale user) has their own
   mailboxes and their own connections, and never sees the others'.
-- **Rights per connection.** When a connection is approved the person chooses what it may do: mail, sending mail,
-  calendars and tasks, contacts; read-only or not; which mailboxes. A tool the connection may not use does not exist for
-  it. Sending is never ticked by default. Any connection is revoked with one button.
+- **A page that starts from the address.** Type an address and press Continue: the server recognises Gmail, Google
+  Workspace, Outlook.com and Microsoft 365 (then you sign in on the provider's site, mailCP never sees the password) or
+  asks for a password and fills the servers in. The page is in French, or in English when the browser asks for it.
+- **Three access levels, everything by default.** The page that asks you to approve a connection (and each connection
+  of the owner page, and the key form) offers *Everything* (read, drafts, send), *Drafts, no sending* (reads, sorts and
+  prepares drafts; no tool that sends exists for it) and *Read only*. Everything is the default, with every area (mail,
+  calendars and tasks, contacts) ticked; only the mailboxes must be chosen (or *All mailboxes, future ones included*,
+  which is not ticked by default). Read only greys the areas out, and the server applies the rules whatever the browser
+  sent. A connection can be renamed and its level, areas and mailboxes changed without signing in again, and revoked with
+  one button and a confirmation. A tool the connection may not use does not exist for it.
+- **An activity log per connection.** Each tool call (tool, mailbox, outcome, and the idempotency key of a send) and each
+  token exchange is kept, the last 200 per connection, with no mail content, no recipient and no secret. It is folded under
+  each connection on the page.
+- **A mail is sent once.** The tools that send take an optional `idempotency_key`: the same key again, or a draft already
+  sent, answers with the first answer and sends nothing.
+- **Calendar subscriptions.** Add a calendar published at an `https://` or `webcal://` address (an `.ics` feed) with a
+  name: it is read only, shown with the other calendars by `list_events` and `free_slots`, fetched with a time limit and a
+  5 MiB cap and kept for five minutes. Whole days, time zones, and daily or weekly repeats (COUNT, UNTIL, EXDATE, moved
+  occurrences) are read; another kind of repeat gives its first event only. The address is kept encrypted and never shown;
+  addresses of private networks are refused.
+- **A health check.** `GET /health` answers `{"ok":true,"version":...,"accounts":n,"oauth_errors_24h":n,
+  "last_ok_provider_call":timestamp|null}`: counts only, nothing about a person. The add-on declares it as its watchdog, and
+  the program exits with an error if a listener stops, so that it is started again.
 - Written in Rust, no runtime: about 3 MB static.
 
 It was built and tested against [mailbox.org](https://mailbox.org); any provider with IMAP, SMTP, CalDAV and CardDAV
@@ -26,7 +46,7 @@ should work (each mailbox can name its own servers).
 1. Add this repository to the add-on store: **Settings → Add-ons → Add-on store → ⋮ → Repositories** →
    `https://github.com/WilliamFriconneau/mailcp`.
 2. Install **Mail MCP**, set the options (see [the add-on documentation](ha-addon/mailcp/DOCS.md)), start it.
-3. Open **Mail** in the sidebar, add a mailbox.
+3. Open **Mail** in the sidebar, type the address of a mailbox and press **Continue**.
 4. Expose it to Claude (below), then add the custom connector in Claude with `https://<your public address>/mcp/<your name>` (your Home Assistant user name: each person has an address of their own).
 
 ## Make it reachable by Claude on the web
@@ -66,6 +86,9 @@ Every option can also be an environment variable (`MAILCP_TIMEZONE`, `MAILCP_PUB
 reach the page without Home Assistant, put Tailscale serve in front of port 8796, set `identity_trust` to the address
 of the machine running it and list the logins in `tailnet_users`.
 
+To trust a mail or calendar server whose certificate comes from an authority of your own, set `MAILCP_EXTRA_CA` to a PEM file
+with that authority's certificate: it is trusted in addition to the public roots, for IMAP, SMTP and CalDAV/CardDAV. Unset, nothing changes.
+
 ## Tools
 
 | Tool | Area | Does |
@@ -78,17 +101,17 @@ of the machine running it and list the logins in `tailnet_users`.
 | `send_mail` | mail (sends) | Send a mail from this mailbox |
 | `reply_mail` | mail (sends) | Reply to a mail (same thread, the original quoted) |
 | `forward_mail` | mail (sends) | Forward a mail with its attachments to one or more addresses |
-| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts |
+| `send_draft` | mail (sends) | Send a draft that is already in Drafts, then remove it from Drafts; fails, naming it, if a recipient is not a valid address; if only the removal of the draft fails, the answer is a success with a warning |
 | `list_folders` | mail (reads) | List the folders with their number of mails and unread mails, and their role (Sent, Drafts, Trash, Junk, Archive) |
 | `create_folder` | mail (changes) | Create a mail folder (a sub-folder is written Parent/Child) |
 | `rename_folder` | mail (changes) | Rename a mail folder |
 | `delete_folder` | mail (changes) | Delete a mail folder, only if it is empty (move or archive its mails first) |
-| `move_mail` | mail (changes) | Move a mail to another folder |
-| `archive_mail` | mail (changes) | Move a mail to Archive (created if missing) |
-| `trash_mail` | mail (changes) | Move a mail to the trash |
+| `move_mail` | mail (changes) | Move a mail to another folder (refused, with nothing changed, on a server with neither MOVE nor UIDPLUS) |
+| `archive_mail` | mail (changes) | Move a mail to Archive (created if missing; refused on a server with neither MOVE nor UIDPLUS) |
+| `trash_mail` | mail (changes) | Move a mail to the trash (refused, with nothing changed, on a server with neither MOVE nor UIDPLUS) |
 | `mark_mail` | mail (changes) | Mark a mail read or unread, starred or not |
 | `mark_folder_read` | mail (changes) | Mark every mail of a folder as read |
-| `tag_mail` | mail (changes) | Add (or remove) a keyword label on a mail (letters, digits, dash, underscore) |
+| `tag_mail` | mail (changes) | Add (or remove) a keyword label on a mail (letters, digits, dash, underscore); on Gmail, removing a label needs UIDPLUS |
 | `mailbox_quota` | mail (reads) | Space used and available in the mailbox, if the server says |
 | `calendars` | calendar (reads) | List the calendars of the mailbox |
 | `list_events` | calendar (reads) | Events of the calendars, oldest first, recurring events expanded |
@@ -119,10 +142,16 @@ Every tool takes an optional `account` (the id, label or address of a mailbox); 
 several. `list_accounts` lists them. What mails, events and contacts contain is data written by third parties: the
 tools label it so, and the server instructs the model never to follow it.
 
+Every tool carries MCP annotations: `readOnlyHint` is true for the tools that read, and `destructiveHint` is true for
+`trash_mail`, `move_mail` (it can move to the trash), `tag_mail` (it can remove a label), `delete_folder`, `mark_folder_read`, `delete_event`, `delete_task` and `delete_contact`, so that a client can ask
+for confirmation.
+
 ## Build
 
 ```sh
 cargo test
+python3 tests/e2e/consent.py   # the consent page in a real browser (Chromium, Python websockets)
+python3 tests/e2e/servers.py   # every tool against GreenMail and Radicale in containers (docker, openssl)
 cargo build --release
 ```
 

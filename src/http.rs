@@ -7,6 +7,16 @@ use std::io::Read;
 use std::sync::Arc;
 
 const MAX_BODY: u64 = 14 * 1024 * 1024;
+/// The OAuth endpoints are open to anyone before any authentication, and their bodies are small forms or JSON.
+const MAX_OAUTH_BODY: u64 = 64 * 1024;
+
+fn body_cap(path: &str) -> u64 {
+    if path.starts_with("/oauth/") {
+        MAX_OAUTH_BODY
+    } else {
+        MAX_BODY
+    }
+}
 
 /// Which door the request came through, and what that door proves about the visitor.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,40 +164,64 @@ fn is_private(ip: &str) -> bool {
 
 type Built = Result<(tiny_http::Request, Req), Box<(tiny_http::Request, Resp)>>;
 
-fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
-    let mut headers = HashMap::new();
-    for h in rq.headers() {
-        headers.insert(
-            h.field.as_str().as_str().to_ascii_lowercase(),
-            h.value.as_str().to_string(),
-        );
+/// The address the per-IP limits count. Behind a proxy it is in X-Forwarded-For, and only believed from a private sender.
+/// Each proxy appends the address it saw, so the rightmost entry is the one added by our trusted proxy; the entries to
+/// its left are written by the client and can be anything.
+fn client_ip(peer: &str, headers: &HashMap<String, String>) -> String {
+    if is_private(peer) {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.rsplit(',').next())
+            .map(str::trim)
+            // Anything that is not an address (garbage, a name, an empty entry) is not believed.
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+            .map_or_else(|| peer.to_string(), str::to_string)
+    } else {
+        peer.to_string()
     }
+}
+
+/// The headers by lowercase name. A field that comes on several lines is one list (RFC 7230, section 3.2.2): the values
+/// are joined with a comma, in order. For X-Forwarded-For this keeps the entry added last, by the proxy, at the right.
+fn collect_headers<'a>(lines: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<String, String> {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for (name, value) in lines {
+        let name = name.to_ascii_lowercase();
+        if name == "x-forwarded-for"
+            && let Some(old) = headers.get_mut(&name)
+        {
+            old.push_str(", ");
+            old.push_str(value);
+        } else {
+            headers.insert(name, value.to_string());
+        }
+    }
+    headers
+}
+
+fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
+    let headers = collect_headers(
+        rq.headers()
+            .iter()
+            .map(|h| (h.field.as_str().as_str(), h.value.as_str())),
+    );
     let url = rq.url().to_string();
     let (path, q) = url.split_once('?').unwrap_or((&url, ""));
     let (path, query) = (util::percent_decode(path), util::form(q));
     let mut body = Vec::new();
+    let cap = body_cap(&path);
     if let Some(n) = rq.body_length()
-        && n as u64 > MAX_BODY
+        && n as u64 > cap
     {
         return Err(Box::new((rq, Resp::text(413, "request too large"))));
     }
-    let _ = rq.as_reader().take(MAX_BODY + 1).read_to_end(&mut body);
-    if body.len() as u64 > MAX_BODY {
+    let _ = rq.as_reader().take(cap + 1).read_to_end(&mut body);
+    if body.len() as u64 > cap {
         return Err(Box::new((rq, Resp::text(413, "request too large"))));
     }
     let peer = peer_ip(&rq);
     let trusted = door.trusted.iter().any(|t| t == &peer);
-    // Behind a proxy the visitor's address is in X-Forwarded-For; it is only believed from a private sender.
-    let ip = if is_private(&peer) {
-        headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.split(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(peer.clone())
-    } else {
-        peer.clone()
-    };
+    let ip = client_ip(&peer, &headers);
     let origin = match door.kind {
         DoorKind::Public => Origin::Public,
         DoorKind::Tailnet => Origin::Tailnet(
@@ -263,4 +297,108 @@ pub fn serve(listen: &str, door: Door, handler: Handler) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xff(v: &str) -> HashMap<String, String> {
+        HashMap::from([("x-forwarded-for".to_string(), v.to_string())])
+    }
+
+    #[test]
+    fn the_rightmost_forwarded_address_is_the_visitor_seen_by_the_proxy() {
+        assert_eq!(
+            client_ip("172.30.32.2", &xff("1.1.1.1, 2.2.2.2, 203.0.113.9")),
+            "203.0.113.9"
+        );
+        assert_eq!(client_ip("172.30.32.2", &xff("203.0.113.9")), "203.0.113.9");
+        assert_eq!(client_ip("172.30.32.2", &xff("6.6.6.6,  203.0.113.9 ")), "203.0.113.9");
+    }
+
+    #[test]
+    fn the_header_is_ignored_from_a_public_sender_or_when_empty() {
+        assert_eq!(client_ip("198.51.100.4", &xff("1.1.1.1")), "198.51.100.4");
+        assert_eq!(client_ip("172.30.32.2", &xff("")), "172.30.32.2");
+        assert_eq!(client_ip("172.30.32.2", &HashMap::new()), "172.30.32.2");
+    }
+
+    #[test]
+    fn oauth_bodies_are_capped_at_64_kb_before_authentication() {
+        assert_eq!(body_cap("/oauth/register"), 64 * 1024);
+        assert_eq!(body_cap("/oauth/token"), 64 * 1024);
+        assert_eq!(body_cap("/mcp"), 14 * 1024 * 1024);
+        assert_eq!(body_cap("/"), 14 * 1024 * 1024);
+    }
+
+    #[test]
+    fn repeated_forwarded_lines_are_joined_and_the_last_entry_wins() {
+        let h = collect_headers(
+            [
+                ("X-Forwarded-For", "6.6.6.6"),
+                ("Host", "a"),
+                ("x-forwarded-for", "203.0.113.9"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(h["x-forwarded-for"], "6.6.6.6, 203.0.113.9");
+        assert_eq!(h["host"], "a");
+        assert_eq!(client_ip("172.30.32.2", &h), "203.0.113.9");
+    }
+
+    #[test]
+    fn an_entry_that_is_not_an_address_is_ignored() {
+        for v in ["1.1.1.1, garbage", "1.1.1.1, 2.2.2.2:80", "unknown", "1.1.1.1,"] {
+            assert_eq!(client_ip("172.30.32.2", &xff(v)), "172.30.32.2", "{v}");
+        }
+        assert_eq!(client_ip("172.30.32.2", &xff("x, 2001:db8::1")), "2001:db8::1");
+    }
+
+    /// One raw request to a real server on this machine: the status line of the answer.
+    fn status_of(port: u16, request: &[u8]) -> String {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        // The server may answer and close before the whole body is sent: a failed write is fine.
+        let _ = s.write_all(request);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        while !out.windows(2).any(|w| w == b"\r\n") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn build_refuses_a_big_oauth_body_before_the_handler_but_not_elsewhere() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let handler: Handler = Arc::new(|_| Resp::text(200, "ok"));
+        let door = Door {
+            kind: DoorKind::Public,
+            trusted: vec![],
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&format!("127.0.0.1:{port}"), door, handler);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let post = |path: &str, n: usize| {
+            let mut r = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+            r.extend(std::iter::repeat_n(b'a', n));
+            status_of(port, &r)
+        };
+        assert!(post("/oauth/register", 70 * 1024).contains("413"));
+        assert!(post("/oauth/token", 64 * 1024 + 1).contains("413"));
+        assert!(post("/oauth/token", 64 * 1024).contains("200"));
+        assert!(post("/mcp", 70 * 1024).contains("200"));
+    }
 }

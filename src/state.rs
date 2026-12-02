@@ -48,6 +48,24 @@ pub struct Account {
     /// Signed in with Google or Microsoft instead of a password (then `password` is empty).
     #[serde(default)]
     pub oauth: Option<OAuthLink>,
+    /// `ics` for a calendar published at an address (read only, no mail, no login); empty for a mailbox. The address of
+    /// the calendar is kept in `password`, so that it is sealed in the file like one: it often carries a secret.
+    #[serde(default)]
+    pub kind: String,
+}
+
+/// The `kind` of a calendar subscription.
+pub const KIND_ICS: &str = "ics";
+
+impl Account {
+    pub fn is_ics(&self) -> bool {
+        self.kind == KIND_ICS
+    }
+
+    /// The address of a calendar subscription (empty for a mailbox).
+    pub fn ics_url(&self) -> &str {
+        if self.is_ics() { &self.password } else { "" }
+    }
 }
 
 /// The sign-in of a mailbox at Google or Microsoft. The refresh token is kept in the state file like a password
@@ -74,7 +92,7 @@ impl std::fmt::Debug for OAuthLink {
 
 /// What a connection may do. `areas` is a subset of mail, send, calendar, contacts; a read-only connection
 /// can read what its areas cover and change nothing, and can never send.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Rights {
     pub areas: Vec<String>,
     pub read_only: bool,
@@ -85,14 +103,99 @@ pub struct Rights {
 
 pub const AREAS: [&str; 4] = ["mail", "send", "calendar", "contacts"];
 
-#[cfg(test)]
+/// The zones a person ticks: the areas without the right to send, which the level decides.
+pub const ZONES: [&str; 3] = ["mail", "calendar", "contacts"];
+
+/// How far a connection may act. Stored as before (`read_only` and the `send` area), so rights saved by an earlier
+/// version keep their meaning: a connection that is not read only and has no `send` area is `Drafts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// Looks, changes and sends nothing.
+    ReadOnly,
+    /// Reads, sorts and writes drafts; no tool that sends (send, reply, forward, send a draft, invite).
+    Drafts,
+    /// Everything, sending included.
+    Full,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::ReadOnly => "readonly",
+            Level::Drafts => "drafts",
+            Level::Full => "full",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Level> {
+        match s {
+            "readonly" => Some(Level::ReadOnly),
+            "drafts" => Some(Level::Drafts),
+            "full" => Some(Level::Full),
+            _ => None,
+        }
+    }
+}
+
 impl Rights {
+    /// Full access: every area, not read only, every mailbox of the person (those added later included). This is what a
+    /// new connection or key has unless its owner restricts it in the advanced settings; the assistant then allows or
+    /// refuses each tool on its side. A stored connection keeps the rights it was given.
     pub fn all() -> Rights {
         Rights {
             areas: AREAS.iter().map(|a| a.to_string()).collect(),
             read_only: false,
             accounts: vec![],
         }
+    }
+
+    /// The level these rights amount to.
+    pub fn level(&self) -> Level {
+        if self.read_only {
+            Level::ReadOnly
+        } else if self.areas.iter().any(|a| a == "send") {
+            Level::Full
+        } else {
+            Level::Drafts
+        }
+    }
+
+    /// The zones (mail, calendar, contacts) these rights reach.
+    pub fn zones(&self) -> Vec<&'static str> {
+        ZONES
+            .iter()
+            .copied()
+            .filter(|z| self.areas.iter().any(|a| a == z))
+            .collect()
+    }
+
+    /// Rights from a level, zones and mailboxes. Only `Full` carries the `send` area, and a read-only connection
+    /// reaches every zone it is given: its zones are not a choice of tools.
+    pub fn build(level: Level, zones: &[&str], accounts: Vec<String>) -> Rights {
+        let areas = AREAS
+            .iter()
+            .filter(|a| match **a {
+                "send" => level == Level::Full,
+                z => zones.contains(&z),
+            })
+            .map(|a| a.to_string())
+            .collect();
+        Rights {
+            areas,
+            read_only: level == Level::ReadOnly,
+            accounts,
+        }
+    }
+
+    /// True for exactly the rights of `all()`.
+    pub fn is_full(&self) -> bool {
+        *self == Rights::all()
+    }
+}
+
+impl Default for Rights {
+    fn default() -> Rights {
+        Rights::all()
     }
 }
 
@@ -140,7 +243,73 @@ pub struct Connection {
     pub created: i64,
     #[serde(default)]
     pub last_used: i64,
+    /// When the owner last approved it (a new approval renews it); `created` for a connection saved before this existed.
+    #[serde(default)]
+    pub approved: i64,
+    /// A name the owner gave it; the name of the client when empty.
+    #[serde(default)]
+    pub label: String,
 }
+
+/// One line of the journal of a connection: a tool call or an exchange of tokens. Never a mail, an argument or a secret:
+/// what was done, on which mailbox, and whether it worked (`detail` is a short fixed word on failure).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub ts: i64,
+    /// The connection (empty when the request did not reach one).
+    pub conn: String,
+    /// The client, by name.
+    pub client: String,
+    #[serde(default)]
+    pub client_id: String,
+    /// A tool name, or `oauth:code` / `oauth:refresh` for an exchange of tokens.
+    pub tool: String,
+    /// The mailbox it aimed at, by id.
+    pub account: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+    /// The idempotency key of a send, if one was given (never recipients or content).
+    #[serde(default)]
+    pub key: String,
+}
+
+/// A consent page that was shown and not yet answered, kept so that a restart does not lose it. The nonce itself is
+/// not kept, only its hash, and the digest binds the client, the return address and the PKCE challenge it was shown for.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StoredConsent {
+    pub person: String,
+    pub expires: i64,
+    pub digest: String,
+}
+
+/// What became of a send with a given key.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct SendRecord {
+    ts: i64,
+    /// Empty while the send is running.
+    result: String,
+}
+
+/// The answer to "may this send start?".
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendStart {
+    /// Nothing was sent with this key: go on.
+    New,
+    /// It was sent already; the answer given then.
+    Done(String),
+    /// Another call with this key is running right now.
+    Running,
+}
+
+const SEND_KEEP: i64 = 7 * 86_400;
+/// A send that did not finish in this time is taken as lost (the program stopped): a new try is allowed.
+const SEND_RUNNING: i64 = 180;
+const MAX_SENDS: usize = 1000;
+const MAX_CONSENTS: usize = 500;
+
+/// How many lines are kept: per connection for tool calls, in all for exchanges of tokens.
+pub const AUDIT_MAX: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Token {
@@ -164,6 +333,18 @@ struct Data {
     refresh: HashMap<String, Token>,
     /// Hash of an invitation code -> (person, expires).
     invites: HashMap<String, (String, i64)>,
+    /// Connection id -> its last tool calls, oldest first.
+    #[serde(default)]
+    audit: HashMap<String, Vec<AuditEntry>>,
+    /// The last exchanges of tokens (and their failures), oldest first.
+    #[serde(default)]
+    oauth_log: Vec<AuditEntry>,
+    /// Pending consent pages: hash of the nonce -> what was shown.
+    #[serde(default)]
+    consents: HashMap<String, StoredConsent>,
+    /// Sends by key (hash of person, mailbox and key): what stops a send from going out twice.
+    #[serde(default)]
+    sends: HashMap<String, SendRecord>,
 }
 
 pub struct Store {
@@ -391,7 +572,7 @@ impl Store {
             d.clients.insert(
                 id.clone(),
                 Client {
-                    name: util::truncate(name.trim(), 80),
+                    name: util::clean_name(name, 80),
                     redirect_uris,
                     created: now(),
                 },
@@ -474,7 +655,7 @@ impl Store {
             let t = now();
             let name = d.clients.get(client_id).map(|c| c.name.clone()).unwrap_or_default();
             let conn_id = format!("{}-{}", slug(person), slug(client_id));
-            let existing = d.connections.get(&conn_id).map(|c| c.created);
+            let existing = d.connections.get(&conn_id).map(|c| (c.created, c.label.clone()));
             d.connections.insert(
                 conn_id.clone(),
                 Connection {
@@ -483,8 +664,10 @@ impl Store {
                     client_id: client_id.to_string(),
                     client_name: name,
                     rights,
-                    created: existing.unwrap_or(t),
+                    created: existing.as_ref().map_or(t, |e| e.0),
                     last_used: t,
+                    approved: t,
+                    label: existing.map(|e| e.1).unwrap_or_default(),
                 },
             );
             // A new approval replaces the tokens of the same connection.
@@ -510,10 +693,12 @@ impl Store {
                     id: id.clone(),
                     person: person.to_string(),
                     client_id: "key".into(),
-                    client_name: format!("Key: {}", util::truncate(name.trim(), 60)),
+                    client_name: format!("Key: {}", util::clean_name(name, 60)),
                     rights,
                     created: t,
                     last_used: 0,
+                    approved: t,
+                    label: String::new(),
                 },
             );
             let k = util::token();
@@ -592,14 +777,172 @@ impl Store {
     }
 
     /// Changes what a connection may do. It applies at once: rights are read at every call.
-    pub fn update_rights(&self, conn_id: &str, rights: Rights) -> Res<bool> {
+    /// Changes the rights of a connection, and renames it when a name is given (an empty one goes back to the name of
+    /// the client).
+    pub fn update_connection(&self, conn_id: &str, label: Option<&str>, rights: Rights) -> Res<bool> {
         self.write(|d| match d.connections.get_mut(conn_id) {
             Some(c) => {
                 c.rights = rights;
+                if let Some(l) = label {
+                    c.label = util::clean_name(l, 60);
+                }
                 true
             }
             None => false,
         })
+    }
+
+    // ---- consent pages that survive a restart ----
+
+    pub fn put_consent(&self, nonce: &str, c: StoredConsent) -> Res<()> {
+        self.write(|d| {
+            let t = now();
+            d.consents.retain(|_, c| c.expires > t);
+            if d.consents.len() < MAX_CONSENTS {
+                d.consents.insert(sha256_hex(nonce), c);
+            }
+        })
+    }
+
+    /// A consent page still good (not expired), as kept.
+    pub fn consent(&self, nonce: &str) -> Option<StoredConsent> {
+        self.lock()
+            .consents
+            .get(&sha256_hex(nonce))
+            .filter(|c| c.expires > now())
+            .cloned()
+    }
+
+    pub fn drop_consent(&self, nonce: &str) {
+        let _ = self.write(|d| d.consents.remove(&sha256_hex(nonce)));
+    }
+
+    // ---- sends that must not go out twice ----
+
+    fn send_id(person: &str, account: &str, key: &str) -> String {
+        sha256_hex(&format!("{person}\n{account}\n{key}"))
+    }
+
+    /// Reserves the keys of a send. If one of them was sent already, says so (with the answer given then).
+    pub fn send_begin(&self, person: &str, account: &str, keys: &[String]) -> Res<SendStart> {
+        self.write(|d| {
+            let t = now();
+            d.sends.retain(|_, r| r.ts > t - SEND_KEEP);
+            let ids: Vec<String> = keys.iter().map(|k| Self::send_id(person, account, k)).collect();
+            for id in &ids {
+                if let Some(r) = d.sends.get(id) {
+                    if !r.result.is_empty() {
+                        return SendStart::Done(r.result.clone());
+                    }
+                    if r.ts > t - SEND_RUNNING {
+                        return SendStart::Running;
+                    }
+                }
+            }
+            if d.sends.len() + ids.len() > MAX_SENDS
+                && let Some(oldest) = d.sends.iter().min_by_key(|(_, r)| r.ts).map(|(k, _)| k.clone())
+            {
+                d.sends.remove(&oldest);
+            }
+            for id in ids {
+                d.sends.insert(
+                    id,
+                    SendRecord {
+                        ts: t,
+                        result: String::new(),
+                    },
+                );
+            }
+            SendStart::New
+        })
+    }
+
+    /// The send went out: its keys now answer with `result`.
+    pub fn send_done(&self, person: &str, account: &str, keys: &[String], result: &str) {
+        let _ = self.write(|d| {
+            for k in keys {
+                d.sends.insert(
+                    Self::send_id(person, account, k),
+                    SendRecord {
+                        ts: now(),
+                        result: if result.is_empty() {
+                            "sent".into()
+                        } else {
+                            result.to_string()
+                        },
+                    },
+                );
+            }
+        });
+    }
+
+    /// The send failed before anything went out: the keys can be used again.
+    pub fn send_abort(&self, person: &str, account: &str, keys: &[String]) {
+        let _ = self.write(|d| {
+            for k in keys {
+                let id = Self::send_id(person, account, k);
+                if d.sends.get(&id).is_some_and(|r| r.result.is_empty()) {
+                    d.sends.remove(&id);
+                }
+            }
+        });
+    }
+
+    /// Adds a line to the journal of a connection. A journal that cannot be written never stops a call.
+    pub fn record_call(&self, e: AuditEntry) {
+        let _ = self.write(|d| {
+            let v = d.audit.entry(e.conn.clone()).or_default();
+            v.push(e);
+            if v.len() > AUDIT_MAX {
+                v.drain(..v.len() - AUDIT_MAX);
+            }
+        });
+    }
+
+    /// Adds an exchange of tokens (a failure included) to the journal.
+    pub fn record_oauth(&self, e: AuditEntry) {
+        let _ = self.write(|d| {
+            d.oauth_log.push(e);
+            if d.oauth_log.len() > AUDIT_MAX {
+                let n = d.oauth_log.len() - AUDIT_MAX;
+                d.oauth_log.drain(..n);
+            }
+        });
+    }
+
+    /// What the page shows under a connection: its tool calls and the exchanges of its client, newest first.
+    pub fn journal_of(&self, conn_id: &str, client_id: &str) -> Vec<AuditEntry> {
+        let d = self.lock();
+        let mut v: Vec<AuditEntry> = d.audit.get(conn_id).cloned().unwrap_or_default();
+        v.extend(
+            d.oauth_log
+                .iter()
+                .filter(|e| {
+                    e.conn == conn_id || (e.conn.is_empty() && !e.client_id.is_empty() && e.client_id == client_id)
+                })
+                .cloned(),
+        );
+        // Newest first; of two lines in the same second, the one written later.
+        let mut indexed: Vec<(usize, AuditEntry)> = v.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(i, e)| std::cmp::Reverse((e.ts, *i)));
+        indexed.truncate(AUDIT_MAX);
+        indexed.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// For the health check, with nothing personal: how many mailboxes, how many failed exchanges of tokens in the
+    /// last 24 hours, and when a tool last worked (a call that reached a mailbox).
+    pub fn health(&self) -> (usize, usize, Option<i64>) {
+        let d = self.lock();
+        let since = now() - 86_400;
+        let errors = d.oauth_log.iter().filter(|e| !e.ok && e.ts >= since).count();
+        let last = d
+            .audit
+            .values()
+            .flatten()
+            .filter(|e| e.ok && e.tool != "list_accounts")
+            .map(|e| e.ts)
+            .max();
+        (d.accounts.len(), errors, last)
     }
 
     pub fn revoke(&self, conn_id: &str, person: &str, all: bool) -> Res<bool> {
@@ -607,6 +950,7 @@ impl Store {
             let ok = d.connections.get(conn_id).is_some_and(|c| all || c.person == person);
             if ok {
                 d.connections.remove(conn_id);
+                d.audit.remove(conn_id);
                 d.access.retain(|_, k| k.conn != conn_id);
                 d.refresh.retain(|_, k| k.conn != conn_id);
             }
@@ -855,6 +1199,18 @@ mod tests {
         assert!(!s.remove_account("ann", "work").expect("remove"));
         s.sync_seeds(&[]).expect("sync");
         assert!(s.accounts_of("ann").is_empty());
+    }
+
+    #[test]
+    fn a_client_name_is_cleaned_before_it_is_stored() {
+        let s = Store::open(None).expect("store");
+        let evil = format!("Claude\r\napproved: FAKE for bob{}", "x".repeat(200));
+        let cid = s.register_client(&evil, vec![]).expect("client");
+        let (a, _) = s.issue("ann", &cid, Rights::all()).expect("issue");
+        let name = s.authenticate(&a).expect("conn").client_name;
+        assert!(!name.contains(['\r', '\n']), "{name:?}");
+        assert_eq!(name.chars().count(), 80);
+        assert!(name.starts_with("Claudeapproved: FAKE"));
     }
 
     #[test]

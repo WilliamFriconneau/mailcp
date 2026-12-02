@@ -8,6 +8,7 @@ use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, 
 use chrono_tz::Tz;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::str::FromStr;
 
 pub fn tools() -> Vec<Tool> {
     use Kind::*;
@@ -45,7 +46,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_event",
             Write,
-            "Create an event. start and end are YYYY-MM-DDTHH:MM in the mailbox's time zone, or YYYY-MM-DD with all_day=true. Without end: one hour (or one day).",
+            "Create an event. start and end are YYYY-MM-DDTHH:MM in the mailbox's time zone, or YYYY-MM-DD with all_day=true. Without end: one hour (or one day). Participants are never added here: use invite.",
             [
                 req("title", "string", "Title"),
                 req("start", "string", "Start"),
@@ -62,11 +63,6 @@ pub fn tools() -> Vec<Tool> {
                     "reminder_minutes",
                     "integer",
                     "Reminder before the start, 30 by default, -1 for none"
-                ),
-                opt(
-                    "attendees",
-                    "strings",
-                    "Addresses of participants (they are listed, not mailed: use invite)"
                 )
             ],
             create_event
@@ -113,7 +109,8 @@ pub fn tools() -> Vec<Tool> {
             [
                 req("uid", "string", "The uid of the event"),
                 req("attendees", "strings", "Addresses to invite"),
-                opt("message", "string", "A line of text for the mail")
+                opt("message", "string", "A line of text for the mail"),
+                super::idempotency()
             ],
             invite
         ),
@@ -171,9 +168,20 @@ pub fn ical_date(params: &str, value: &str, tz: Tz) -> Option<(DateTime<Tz>, boo
     let zone = params
         .split(';')
         .find_map(|p| p.strip_prefix("TZID="))
-        .and_then(|z| z.trim_matches('"').parse::<Tz>().ok())
+        .and_then(|z| zone_of(z.trim_matches('"')))
         .unwrap_or(tz);
     Some((zone.from_local_datetime(&n).earliest()?.with_timezone(&tz), false))
+}
+
+/// A zone by its IANA name, or by the Windows name some calendar programs write in TZID.
+pub fn zone_of(name: &str) -> Option<Tz> {
+    let name = name.trim();
+    name.parse::<Tz>().ok().or_else(|| {
+        crate::winzones::WINDOWS_ZONES
+            .iter()
+            .find(|(w, _)| w.eq_ignore_ascii_case(name))
+            .and_then(|(_, iana)| iana.parse::<Tz>().ok())
+    })
 }
 
 fn weekday(d: &DateTime<Tz>) -> &'static str {
@@ -222,7 +230,7 @@ fn stamp(params: &str, v: &str, tz: Tz) -> String {
 }
 
 /// The VEVENT blocks of an iCalendar text.
-fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
+pub(crate) fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
     let (open, close) = (format!("BEGIN:{kind}"), format!("END:{kind}"));
     let mut out = Vec::new();
     let mut rest = ics;
@@ -236,7 +244,7 @@ fn blocks<'a>(ics: &'a str, kind: &str) -> Vec<&'a str> {
 }
 
 /// A block without its alarms: their lines must not be read as the event's own.
-fn without_alarms(block: &str) -> String {
+pub(crate) fn without_alarms(block: &str) -> String {
     let mut out = Vec::new();
     let mut depth = 0;
     for l in block.split('\n') {
@@ -296,6 +304,24 @@ fn parse_events(ics: &str, calendar: &str, tz: Tz) -> Vec<Event> {
 pub type Fetched = (Vec<Event>, Vec<Value>);
 
 pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Fetched> {
+    let (mut events, mut skipped) = fetch_own_events(mb, from, to, only)?;
+    // The calendar subscriptions: read only, and one that cannot be read does not hide the others.
+    for src in &mb.ics {
+        if only.is_some_and(|o| !src.name.trim().eq_ignore_ascii_case(o.trim())) {
+            continue;
+        }
+        match crate::ics::events(src, from, to, mb.tz) {
+            Ok(e) => events.extend(e),
+            Err(reason) => skipped.push(json!({"id": src.name, "reason": reason})),
+        }
+    }
+    Ok((events, skipped))
+}
+
+fn fetch_own_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: Option<&str>) -> Res<Fetched> {
+    if mb.ics_only {
+        return Ok((Vec::new(), Vec::new()));
+    }
     if let Some(g) = &mb.graph {
         let mut out = Vec::new();
         let mut skipped = Vec::new();
@@ -339,21 +365,26 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
 }
 
 fn calendars(mb: &Mailbox, _a: &Args) -> Res<Value> {
-    if let Some(g) = &mb.graph {
-        return Ok(Value::Array(
-            g.calendars()?
-                .into_iter()
-                .map(|(id, name, _)| json!({"name": name, "ref": id}))
-                .collect(),
-        ));
-    }
-    Ok(Value::Array(
+    let mut out: Vec<Value> = if mb.ics_only {
+        Vec::new()
+    } else if let Some(g) = &mb.graph {
+        g.calendars()?
+            .into_iter()
+            .map(|(id, name, _)| json!({"name": name, "ref": id}))
+            .collect()
+    } else {
         mb.dav
             .calendars()?
             .into_iter()
             .map(|(href, name)| json!({"name": name, "ref": href}))
-            .collect(),
-    ))
+            .collect()
+    };
+    out.extend(
+        mb.ics
+            .iter()
+            .map(|s| json!({"name": s.name, "ref": "subscription", "read_only": true})),
+    );
+    Ok(Value::Array(out))
 }
 
 fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -441,7 +472,6 @@ pub fn vevent(
     location: &str,
     description: &str,
     reminder: Option<i64>,
-    attendees: &[String],
 ) -> String {
     let (ps, s) = ical_value(start, all_day);
     let (pe, e) = ical_value(end, all_day);
@@ -465,9 +495,6 @@ pub fn vevent(
     }
     if !description.is_empty() {
         l.push(format!("DESCRIPTION:{}", escape_text(description)));
-    }
-    for p in attendees {
-        l.push(format!("ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:{p}"));
     }
     if let Some(m) = reminder.filter(|m| *m >= 0) {
         l.extend([
@@ -557,13 +584,9 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
         );
         let made = g.create_event(&cal, &body)?;
         let uid = made["id"].as_str().unwrap_or("");
-        let note = if a.strings("attendees").is_some_and(|v| !v.is_empty()) {
-            " The attendees were not added (Microsoft would mail them at once): use invite."
-        } else {
-            ""
-        };
         return Ok(json!(format!(
-            "event created in \"{name}\": {title} (uid {uid}).{note}"
+            "event created in \"{name}\": {title} (uid {uid}).{}",
+            attendees_note(a)
         )));
     }
     let (href, name) = pick_calendar(mb, a.str("calendar"))?;
@@ -577,7 +600,6 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
         a.or("location", ""),
         a.or("description", ""),
         reminder,
-        &a.strings("attendees").unwrap_or_default(),
     );
     mb.dav.put(
         &format!("{}/{uid}.ics", href.trim_end_matches('/')),
@@ -586,7 +608,20 @@ fn create_event(mb: &Mailbox, a: &Args) -> Res<Value> {
         None,
         true,
     )?;
-    Ok(json!(format!("event created in \"{name}\": {title} (uid {uid})")))
+    Ok(json!(format!(
+        "event created in \"{name}\": {title} (uid {uid}).{}",
+        attendees_note(a)
+    )))
+}
+
+/// `create_event` has no attendees (it is not in its schema) and never writes any: only `invite` sends invitations. A
+/// model that passes the field anyway is told where it went.
+fn attendees_note(a: &Args) -> &'static str {
+    if a.strings("attendees").is_some_and(|v| !v.is_empty()) {
+        " The attendees were not added: create_event does not handle them, use invite."
+    } else {
+        ""
+    }
 }
 
 /// An event by its exact UID: (href, etag, ics, calendar name). The server may ignore the filter, so the UID line of
@@ -803,8 +838,31 @@ fn graph_ics(mb: &Mailbox, g: &graph::Graph, id: &str) -> Res<String> {
         &e.location,
         &clean_text(&e.description, 4000),
         None,
-        &[],
     ))
+}
+
+/// Each attendee must be one plain address: it goes after `mailto:` in the iCalendar file, where a line break would
+/// start a new property. Returns the addresses as parsed (trimmed).
+fn valid_attendees(list: &[String]) -> Res<Vec<String>> {
+    list.iter()
+        .map(|p| {
+            let t = p.trim();
+            let bad = |why: &str| {
+                format!(
+                    "`{}` is not a valid address ({why}): nothing was sent",
+                    p.escape_debug()
+                )
+            };
+            // A quoted local part such as "a,b"@x.fr is a valid address for lettre, but the comma, the semicolon, the
+            // quote and spaces would split or alter the property and the mail recipients: refused.
+            if t.chars().any(|c| c.is_whitespace() || matches!(c, ',' | ';' | '"')) {
+                return Err(bad("no comma, semicolon, quote or space"));
+            }
+            lettre::Address::from_str(t)
+                .map(|a| a.to_string())
+                .map_err(|e| bad(&e.to_string()))
+        })
+        .collect()
 }
 
 fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -813,6 +871,7 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
         .strings("attendees")
         .filter(|v| !v.is_empty())
         .ok_or("`attendees` is required")?;
+    let attendees = valid_attendees(&attendees)?;
     let ics = match &mb.graph {
         Some(g) => graph_ics(mb, g, uid)?,
         None => find_event(mb, uid)?.2,
@@ -836,7 +895,11 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
     let cn = if mb.display_name.is_empty() {
         String::new()
     } else {
-        format!(";CN={}", mb.display_name.replace([';', ':', ','], " "))
+        format!(
+            ";CN={}",
+            mb.display_name
+                .replace(|c: char| c.is_control() || [';', ':', ',', '"'].contains(&c), " ")
+        )
     };
     let mut add = vec![format!("ORGANIZER{cn}:mailto:{}", mb.user)];
     add.extend(
@@ -850,7 +913,7 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
         .str("message")
         .map(str::to_string)
         .unwrap_or_else(|| format!("Invitation: {title}"));
-    let dests = super::mail::send_with_file(
+    let sent = super::mail::send_with_file(
         mb,
         &attendees.join(", "),
         &format!("Invitation: {title}"),
@@ -860,8 +923,9 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
         "text/calendar; method=REQUEST; charset=utf-8",
     )?;
     Ok(json!(format!(
-        "invitation sent to {} for \"{title}\"",
-        dests.join(", ")
+        "invitation sent to {} for \"{title}\".{}",
+        sent.to(),
+        sent.note()
     )))
 }
 
@@ -974,12 +1038,62 @@ mod tests {
             "",
             "",
             Some(30),
-            &[],
         );
         let e = parse_events(&body, "C", PARIS).remove(0);
         assert_eq!(
             (e.title.as_str(), e.start.hour(), e.end.hour()),
             ("Dentist; 2nd", 14, 15)
         );
+    }
+
+    #[test]
+    fn create_event_does_not_write_attendees_and_points_to_invite() {
+        let a = Args(&json!({"attendees": ["x@y.fr"]}));
+        assert!(attendees_note(&a).contains("use invite"));
+        assert_eq!(attendees_note(&Args(&json!({}))), "");
+        let s = parse_when("2026-11-26T14:00", PARIS).expect("s");
+        let body = vevent("u1", "T", &s, &(s + Duration::hours(1)), false, "", "", None);
+        assert!(!body.contains("ATTENDEE"));
+    }
+
+    #[test]
+    fn attendees_with_a_line_break_are_refused() {
+        let bad = "a@b.fr\r\nATTENDEE:mailto:evil@x.fr".to_string();
+        let e = valid_attendees(&["ok@b.fr".into(), bad]).expect_err("refused");
+        assert!(e.contains("not a valid address") && !e.contains('\r'), "{e}");
+        assert_eq!(valid_attendees(&[" ok@b.fr ".into()]).expect("ok"), vec!["ok@b.fr"]);
+    }
+
+    #[test]
+    fn attendees_with_separators_or_quotes_are_refused() {
+        for bad in [
+            "\"a,b\"@x.fr",
+            "\"a;b\"@x.fr",
+            "\"a b\"@x.fr",
+            "\"q\"@x.fr",
+            "a b@x.fr",
+            "a@x.fr, b@x.fr",
+        ] {
+            let e = valid_attendees(&[bad.to_string()]).expect_err(bad);
+            assert!(e.contains("not a valid address"), "{bad}: {e}");
+        }
+        assert!(valid_attendees(&["first.last+tag@x.fr".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn create_event_has_no_attendees_in_its_schema_or_its_note() {
+        let t = tools();
+        let ce = t.iter().find(|t| t.name == "create_event").expect("create_event");
+        assert!(
+            !ce.schema(false)["properties"]
+                .as_object()
+                .expect("props")
+                .contains_key("attendees")
+        );
+        assert!(ce.description.contains("use invite"));
+        let note = attendees_note(&Args(&json!({"attendees": ["x@y.fr"]})));
+        for brand in ["Google", "iCloud", "Nextcloud"] {
+            assert!(!note.contains(brand) && !ce.description.contains(brand));
+        }
     }
 }

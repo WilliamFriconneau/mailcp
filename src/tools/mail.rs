@@ -1,6 +1,6 @@
 //! Mail tools: read, search, draft, send, reply, forward, sort, and the folders.
 
-use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, opt, req};
+use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, idempotency, opt, req};
 use crate::auth::Provider;
 use crate::imap::{self, Imap, Seg, string, t};
 use crate::util::{self, Res};
@@ -29,7 +29,11 @@ pub fn tools() -> Vec<Tool> {
             "List the recent mails of a folder (sender, subject, date, read or not, uid), newest first. Does not mark anything as read.",
             [
                 opt("folder", "string", "Folder name, INBOX by default"),
-                opt("days", "integer", "How many days back, 3 by default"),
+                opt(
+                    "days",
+                    "integer",
+                    "How many days back, 3 by default, between 1 and 3650"
+                ),
                 opt("unread_only", "boolean", "Only unread mails"),
                 opt(
                     "limit",
@@ -116,7 +120,8 @@ pub fn tools() -> Vec<Tool> {
                     "attachments",
                     "attachments",
                     "Files to attach: {name, content_base64, type}"
-                )
+                ),
+                idempotency()
             ],
             send_mail
         ),
@@ -130,7 +135,8 @@ pub fn tools() -> Vec<Tool> {
                 opt("reply_all", "boolean", "Also answer the other recipients"),
                 opt("folder", "string", "Folder of the mail, INBOX by default"),
                 opt("html", "string", "A formatted version of the reply"),
-                opt("attachments", "attachments", "Files to attach")
+                opt("attachments", "attachments", "Files to attach"),
+                idempotency()
             ],
             reply_mail
         ),
@@ -142,15 +148,16 @@ pub fn tools() -> Vec<Tool> {
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "One or more addresses, comma separated"),
                 opt("comment", "string", "A line written above the forwarded mail"),
-                opt("folder", "string", "Folder of the mail, INBOX by default")
+                opt("folder", "string", "Folder of the mail, INBOX by default"),
+                idempotency()
             ],
             forward_mail
         ),
         tool!(
             "send_draft",
             Send,
-            "Send a draft that is already in Drafts, then remove it from Drafts.",
-            [req("uid", "string", "The uid of the draft in Drafts")],
+            "Send a draft that is already in Drafts, then remove it from Drafts. Fails, naming it and sending nothing, if a recipient is not a valid address. If the mail is sent but the draft cannot be removed, the answer is a success with a warning: do not send it again.",
+            [req("uid", "string", "The uid of the draft in Drafts"), idempotency()],
             send_draft
         ),
         tool!(
@@ -184,7 +191,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "move_mail",
             Write,
-            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role.",
+            "Move a mail to another folder. `to` may be Sent, Drafts, Trash, Junk or Archive for the folder of that role. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "Destination folder"),
@@ -195,7 +202,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "archive_mail",
             Write,
-            "Move a mail to Archive (created if missing).",
+            "Move a mail to Archive (created if missing). Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 opt("folder", "string", "Current folder, INBOX by default")
@@ -205,7 +212,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "trash_mail",
             Write,
-            "Move a mail to the trash. It is not erased: it can be found there.",
+            "Move a mail to the trash. It is not erased: it can be found there. Refused, with nothing changed, on a server that has neither MOVE nor UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 opt("folder", "string", "Current folder, INBOX by default")
@@ -234,7 +241,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "tag_mail",
             Write,
-            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore).",
+            "Add (or remove) a keyword label on a mail (letters, digits, dash, underscore). On Gmail, removing a label is refused, with nothing changed, on a server without UIDPLUS.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("label", "string", "The label"),
@@ -316,8 +323,20 @@ fn heads_json(c: &mut Imap, uids: &[u32]) -> Res<Value> {
     Ok(Value::Array(out))
 }
 
+/// "N days back" as an IMAP date. N is bounded: a huge value overflows the date arithmetic.
+fn since_days(days: i64) -> Res<String> {
+    if !(1..=3650).contains(&days) {
+        return Err(format!("`days` must be between 1 and 3650 (got {days})"));
+    }
+    Ok((chrono::Utc::now() - chrono::Duration::days(days))
+        .format("%d-%b-%Y")
+        .to_string())
+}
+
 fn imap_date(day: &str) -> Res<String> {
-    let d = chrono::NaiveDate::parse_from_str(&day[..day.len().min(10)], "%Y-%m-%d")
+    // By characters, not bytes: cutting inside a multi-byte character would panic.
+    let head: String = day.chars().take(10).collect();
+    let d = chrono::NaiveDate::parse_from_str(&head, "%Y-%m-%d")
         .map_err(|_| format!("`{day}` is not a date (use YYYY-MM-DD)"))?;
     Ok(d.format("%d-%b-%Y").to_string())
 }
@@ -337,10 +356,7 @@ fn last_n(mut v: Vec<u32>, n: usize) -> Vec<u32> {
 
 fn list_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
     let mut c = open(mb, folder_arg(a), false)?;
-    let days = a.int("days").unwrap_or(3).max(1);
-    let since = (chrono::Utc::now() - chrono::Duration::days(days))
-        .format("%d-%b-%Y")
-        .to_string();
+    let since = since_days(a.int("days").unwrap_or(3))?;
     let unread = if a.bool("unread_only").unwrap_or(false) {
         " UNSEEN"
     } else {
@@ -606,16 +622,69 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
             .timeout(Some(Duration::from_secs(60)))
             .build());
     }
-    Ok(SmtpTransport::relay(&mb.smtp_host)
-        .map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?
+    let mut relay =
+        SmtpTransport::relay(&mb.smtp_host).map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?;
+    let extra = crate::imap::extra_roots();
+    if !extra.is_empty() {
+        // A server with a certificate of its own authority (MAILCP_EXTRA_CA): trusted in addition to the public ones.
+        use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
+        let mut tls = TlsParameters::builder(mb.smtp_host.clone());
+        for der in extra {
+            if let Ok(c) = Certificate::from_der(der) {
+                tls = tls.add_root_certificate(c);
+            }
+        }
+        relay = relay.tls(Tls::Wrapper(tls.build().map_err(|e| format!("TLS: {e}"))?));
+    }
+    Ok(relay
         .port(mb.smtp_port)
         .credentials(Credentials::new(login.user, login.password))
         .timeout(Some(Duration::from_secs(60)))
         .build())
 }
 
+/// A mail the SMTP server accepted. What comes after (copy in Sent, flags, draft removal) may fail without undoing the
+/// send: those failures are kept as warnings, never returned as an error, which would push the assistant to send again.
+pub struct Sent {
+    pub to: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Sent {
+    fn new(to: Vec<String>) -> Self {
+        Sent {
+            to,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn to(&self) -> String {
+        self.to.join(", ")
+    }
+
+    /// Runs a step that follows the send; its failure becomes a warning.
+    pub fn after(&mut self, what: &str, step: impl FnOnce() -> Res<()>) {
+        if let Err(e) = step() {
+            eprintln!("{what} failed after the send: {e}");
+            self.warnings.push(format!("{what}: {e}"));
+        }
+    }
+
+    /// The text to append to the answer: empty when all went well.
+    pub fn note(&self) -> String {
+        if self.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Warning: the mail WAS sent, but {}. Do not send it again.",
+                self.warnings.join("; ")
+            )
+        }
+    }
+}
+
 /// Sends an already formatted message to the envelope, and keeps a copy in Sent.
-fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Vec<String>> {
+fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Sent> {
     let dests: Vec<String> = envelope.to().iter().map(ToString::to_string).collect();
     if dests.is_empty() {
         return Err("no recipient".into());
@@ -623,20 +692,20 @@ fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Vec<String>> {
     transport(mb)?
         .send_raw(envelope, raw)
         .map_err(|e| format!("the server refused the mail: {e}"))?;
+    let mut sent = Sent::new(dests);
     // Gmail and Outlook file what goes through their SMTP server in Sent themselves: a copy would be a duplicate.
-    if mb.files_sent_mail() {
-        return Ok(dests);
+    if !mb.files_sent_mail() {
+        // The mail is gone already; a failed copy must not look like a failed send.
+        sent.after("it could not be copied to Sent", || {
+            let mut c = mb.imap()?;
+            let folder = c.special("\\Sent", "Sent")?;
+            c.append(&folder, "\\Seen", raw)
+        });
     }
-    let mut c = mb.imap()?;
-    let sent = c.special("\\Sent", "Sent")?;
-    // The mail is gone already; a failed copy must not look like a failed send.
-    if let Err(e) = c.append(&sent, "\\Seen", raw) {
-        eprintln!("copy to {sent} failed: {e}");
-    }
-    Ok(dests)
+    Ok(sent)
 }
 
-fn send(mb: &Mailbox, o: &Out) -> Res<Vec<String>> {
+fn send(mb: &Mailbox, o: &Out) -> Res<Sent> {
     let msg = compose(mb, o)?;
     let raw = without_bcc(&msg.formatted());
     deliver(mb, msg.envelope(), &raw)
@@ -651,7 +720,7 @@ pub fn send_with_file(
     name: &str,
     data: Vec<u8>,
     ty: &str,
-) -> Res<Vec<String>> {
+) -> Res<Sent> {
     send(
         mb,
         &Out {
@@ -687,7 +756,12 @@ fn send_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         extra: None,
     };
     let d = send(mb, &o)?;
-    Ok(json!(format!("mail sent to {}: \"{}\"", d.join(", "), o.subject)))
+    Ok(json!(format!(
+        "mail sent to {}: \"{}\".{}",
+        d.to(),
+        o.subject,
+        d.note()
+    )))
 }
 
 fn quote(m: &mail_parser::Message<'_>) -> String {
@@ -759,9 +833,15 @@ fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         references: format!("{refs} {id}").trim().to_string(),
         extra: None,
     };
-    let dests = send(mb, &o)?;
-    c.store(uid, "+FLAGS", "\\Answered")?;
-    Ok(json!(format!("reply sent to {}: \"{subject}\"", dests.join(", "))))
+    let mut sent = send(mb, &o)?;
+    sent.after("the mail could not be flagged Answered", || {
+        c.store(uid, "+FLAGS", "\\Answered")
+    });
+    Ok(json!(format!(
+        "reply sent to {}: \"{subject}\".{}",
+        sent.to(),
+        sent.note()
+    )))
 }
 
 fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -808,9 +888,15 @@ fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         references: String::new(),
         extra: None,
     };
-    let d = send(mb, &o)?;
-    c.store(uid, "+FLAGS", "$Forwarded")?;
-    Ok(json!(format!("mail forwarded to {} ({n} attachment(s))", d.join(", "))))
+    let mut sent = send(mb, &o)?;
+    sent.after("the mail could not be flagged Forwarded", || {
+        c.store(uid, "+FLAGS", "$Forwarded")
+    });
+    Ok(json!(format!(
+        "mail forwarded to {} ({n} attachment(s)).{}",
+        sent.to(),
+        sent.note()
+    )))
 }
 
 fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -846,6 +932,40 @@ fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     )))
 }
 
+/// The envelope recipients of a draft (To, Cc, Bcc). One that is not an address fails the send, naming it: dropping it
+/// quietly would send the mail to fewer people than the draft says.
+fn draft_recipients(m: &mail_parser::Message<'_>) -> Res<Vec<Address>> {
+    let mut all = Vec::new();
+    for (field, list) in [("To", m.to()), ("Cc", m.cc()), ("Bcc", m.bcc())] {
+        for mailbox in list.iter().flat_map(|l| l.mailboxes()) {
+            match mailbox.address().map(str::trim).filter(|a| !a.is_empty()) {
+                Some(a) => all.push(a.to_string()),
+                None => {
+                    return Err(format!(
+                        "the draft has a recipient without an address in {field} (`{}`): nothing was sent",
+                        mailbox.name().unwrap_or("").escape_debug()
+                    ));
+                }
+            }
+        }
+    }
+    let to = all
+        .into_iter()
+        .map(|x| {
+            Address::from_str(&x).map_err(|e| {
+                format!(
+                    "the draft has an invalid recipient `{}` ({e}): nothing was sent",
+                    x.escape_debug()
+                )
+            })
+        })
+        .collect::<Res<Vec<_>>>()?;
+    if to.is_empty() {
+        return Err("the draft has no recipient".into());
+    }
+    Ok(to)
+}
+
 fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = mb.imap()?;
@@ -855,15 +975,7 @@ fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
         .fetch_message(uid)?
         .ok_or_else(|| format!("draft {uid} not found in {drafts}"))?;
     let m = parse(&h.raw)?;
-    let to: Vec<Address> = addresses(m.to())
-        .into_iter()
-        .chain(addresses(m.cc()))
-        .chain(addresses(m.bcc()))
-        .filter_map(|x| Address::from_str(&x).ok())
-        .collect();
-    if to.is_empty() {
-        return Err("the draft has no recipient".into());
-    }
+    let to = draft_recipients(&m)?;
     let from = Address::from_str(&mb.user).map_err(|e| e.to_string())?;
     let envelope = Envelope::new(Some(from), to).map_err(|e| format!("bad recipients: {e}"))?;
     // A new date and identity: the draft may be old; and no Bcc header goes out.
@@ -895,11 +1007,12 @@ fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     ));
     let mut out = fresh.into_bytes();
     out.extend_from_slice(&raw[split..]);
-    let dests = deliver(mb, &envelope, &out)?;
-    c.select(&drafts, true)?;
-    c.store(uid, "+FLAGS", "\\Deleted")?;
-    c.expunge()?;
-    Ok(json!(format!("draft sent to {}", dests.join(", "))))
+    let mut sent = deliver(mb, &envelope, &out)?;
+    sent.after("the draft could not be deleted from Drafts", || {
+        c.select(&drafts, true)?;
+        c.remove_uid(uid)
+    });
+    Ok(json!(format!("draft sent to {}.{}", sent.to(), sent.note())))
 }
 
 // ---- folders and sorting ----
@@ -1162,5 +1275,71 @@ mod tests {
     fn dates_for_search() {
         assert_eq!(imap_date("2026-11-05").expect("date"), "05-Nov-2026");
         assert!(imap_date("tomorrow").is_err());
+    }
+
+    #[test]
+    fn a_failure_after_the_send_is_a_warning_and_never_an_error() {
+        let mut s = Sent::new(vec!["a@b.fr".into()]);
+        assert_eq!(s.note(), "");
+        s.after("it could not be copied to Sent", || Ok(()));
+        assert_eq!(s.note(), "");
+        s.after("it could not be copied to Sent", || Err("connection lost".into()));
+        s.after("the draft could not be deleted", || Err("no such folder".into()));
+        let n = s.note();
+        assert!(
+            n.contains("WAS sent") && n.contains("connection lost") && n.contains("no such folder"),
+            "{n}"
+        );
+        assert!(n.contains("Do not send it again"));
+        assert_eq!(s.to(), "a@b.fr");
+    }
+
+    #[test]
+    fn dates_and_days_never_panic() {
+        assert_eq!(imap_date("2026-11-26").expect("ok"), "26-Nov-2026");
+        assert_eq!(imap_date("2026-11-26T10:00:00Z").expect("ok"), "26-Nov-2026");
+        // 9 ASCII bytes then a 2-byte character: a byte cut at 10 falls inside it.
+        assert!(imap_date("2026-11-2\u{e9}").is_err());
+        assert!(imap_date("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_err());
+        assert!(since_days(1).is_ok() && since_days(3650).is_ok());
+        for bad in [0, -1, 3651, i64::MAX, i64::MIN] {
+            assert!(
+                since_days(bad).expect_err("refused").contains("between 1 and 3650"),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_draft_with_an_invalid_recipient_fails_naming_it() {
+        let raw = b"From: a@x.org\r\nTo: ok@x.org, bad address@@x.org\r\nCc: fine@x.org\r\nSubject: s\r\n\r\nhi\r\n";
+        let m = parse(raw).expect("parsed");
+        let e = draft_recipients(&m).expect_err("refused");
+        assert!(e.contains("invalid recipient") && e.contains("bad"), "{e}");
+        let good = b"From: a@x.org\r\nTo: ok@x.org\r\nCc: fine@x.org\r\nSubject: s\r\n\r\nhi\r\n";
+        assert_eq!(draft_recipients(&parse(good).expect("parsed")).expect("ok").len(), 2);
+    }
+
+    #[test]
+    fn tool_descriptions_state_the_refusals_and_warnings() {
+        let all = crate::tools::all();
+        let d = |n: &str| all.iter().find(|t| t.name == n).expect(n).description;
+        assert!(d("send_draft").contains("not a valid address") && d("send_draft").contains("warning"));
+        for n in ["move_mail", "archive_mail", "trash_mail"] {
+            assert!(d(n).contains("neither MOVE nor UIDPLUS"), "{n}");
+        }
+        assert!(d("tag_mail").contains("UIDPLUS"));
+    }
+
+    #[test]
+    fn a_draft_recipient_without_an_address_fails_naming_it() {
+        for to in ["ok@x.org, Bob <>", "Bob <>, ok@x.org", "Bob <>"] {
+            let raw = format!("From: a@x.org\r\nTo: {to}\r\nSubject: s\r\n\r\nhi\r\n");
+            let e = draft_recipients(&parse(raw.as_bytes()).expect("parsed")).expect_err(to);
+            assert!(e.contains("Bob") && e.contains("nothing was sent"), "{to}: {e}");
+        }
+        let raw = b"From: a@x.org\r\nTo: ok@x.org\r\nCc: Bob\r\nSubject: s\r\n\r\nhi\r\n";
+        let e = draft_recipients(&parse(raw).expect("parsed")).expect_err("bare name");
+        assert!(e.contains("Bob") && e.contains("nothing was sent"), "{e}");
     }
 }

@@ -4,8 +4,8 @@ Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for
 
 ## Quick start
 
-1. Start the add-on. Open **Mail** in the sidebar and add your mailbox (an application password if your provider has
-   two-step verification). The add-on checks the login before it saves.
+1. Start the add-on. Open **Mail** in the sidebar, type the address of your mailbox and press **Continue** (see
+   [The page](#the-page)). The add-on checks the login before it saves.
 2. Open the add-on log, approve the Tailscale node once (see below); the public address is then shown there.
 3. In Claude, add a custom connector with `<public address>/mcp/<your name>`. When Claude asks you to sign in, make an invitation
    code on the page (**Connect Claude on the web**) and type it on the page that opens, then choose what Claude may do.
@@ -62,8 +62,8 @@ What each provider gives:
 | Tasks | **not available**: Google's CalDAV does not support `VTODO` (same guide); the task tools answer with a clear error | Microsoft To Do through Graph (`/me/todo/lists`) |
 | Contacts | CardDAV `www.googleapis.com/carddav/v1/` | Graph `/me/contacts`, `/me/contactFolders` |
 
-The tools, their inputs and outputs are the same as for a password mailbox. Rights per connection, read-only and the
-ban on sending by default apply exactly the same. Tokens are never shown on the page, never written to the log and never
+The tools, their inputs and outputs are the same as for a password mailbox. Rights per connection (level, areas,
+mailboxes) apply exactly the same. Tokens are never shown on the page, never written to the log and never
 returned by an MCP tool.
 
 ### Step by step: Google Cloud
@@ -83,7 +83,7 @@ returned by an MCP tool.
    alone, continue past it. Google's rules for unverified apps (user limit, warning) were **not** checked while writing
    this: read them in the console before relying on them.
 5. **Clients → Create client → Web application.** Under **Authorized redirect URIs** add the address shown on the page
-   under *Add a Google or Microsoft account → Address to declare* (see below). Google compares it exactly, scheme, case
+   under *Help for Google and Microsoft* (see below). Google compares it exactly, scheme, case
    and trailing slash included ([Google, OAuth 2.0 for web server applications](https://developers.google.com/identity/protocols/oauth2/web-server), read 2026-12-02).
 6. Copy the **Client ID** and **Client secret** into the add-on options *Google client ID* and *Google client secret*,
    save and restart the add-on.
@@ -116,17 +116,18 @@ It is the private address of the page, which Tailscale Serve publishes on port 8
 `https://<node name>.<your tailnet>.ts.net:8796/connect/callback`
 
 With the default node name: `https://mailcp.<your tailnet>.ts.net:8796/connect/callback`. The page prints the exact
-address it uses (open **Add a Google or Microsoft account → Address to declare**); copy it from there. To use another
+address it uses (open **Help for Google and Microsoft** under the *Add a mailbox* card); copy it from there. To use another
 address, fill the option *Redirect address*. Declare the same address at Google and at Microsoft.
 
 ### Adding the account
 
-1. Open **Mail** in the sidebar. Under *Add a Google or Microsoft account*, press **Add a Google account** (or Microsoft).
-   The sign-in opens in a **new tab** (the providers refuse to be shown inside Home Assistant).
+1. Open **Mail** in the sidebar, type the address in *Add a mailbox* and press **Continue**. For a Google or Microsoft
+   address, press **Sign in with Google** (or Microsoft): the provider's page opens on that address (`login_hint`), in a
+   **new tab** (the providers refuse to be shown inside Home Assistant).
 2. Sign in and accept. If the tab then shows the page of the add-on, the mailbox is added: nothing more to do.
 3. If the tab shows an error or an empty page (for example because the browser is not on your tailnet), that does not
-   matter: **copy the address of the tab and paste it in the field under the buttons** (*After signing in, copy the address of
-   the tab and paste it here*), then press **Finish adding the account**. The address carries the one-time code; the
+   matter: **copy the address of the tab and paste it in the field folded under the button** (*Finish the sign-in by hand*),
+   then press **Finish adding**. The address carries the one-time code; the
    sign-in lasts ten minutes and works once.
 
 The address of the account is read from the provider (Google userinfo, Microsoft Graph `/me`) and the mailbox is created
@@ -142,18 +143,121 @@ the same account.
   the Inbox) or, with `remove`, removes it. `create_folder` creates a label; the system folders cannot be renamed or deleted.
 - **Sent mail:** Gmail and Outlook file what they send in Sent themselves, so the add-on does not add a copy.
 - **Microsoft:** tasks are those of Microsoft To Do (the uid is `list~task`); a due date without a time is a date. Contacts
-  keep one mobile number: further mobile numbers are stored as home numbers. `create_event` does not add attendees
-  (Microsoft would mail the invitation at once); use `invite`, which mails the invitation as for any mailbox.
+  keep one mobile number: further mobile numbers are stored as home numbers.
+- **Attendees:** `create_event` has no attendees parameter and never adds any, on any account; if one is passed anyway,
+  its answer says so. Use `invite`, which mails the invitation as for any mailbox.
+  `invite` checks every address first and refuses the whole call, naming the bad one, if an address is not valid (for
+  example one containing a line break).
+- **After a send:** once the SMTP server has accepted a mail, a later failure (copy in Sent, Answered or Forwarded flag,
+  removal of the sent draft) never turns the answer into an error: the answer says the mail was sent and adds a warning, so
+  that the assistant does not send it twice.
+- **Deleting and moving mail:** a server with `MOVE` moves the mail directly. Otherwise the add-on copies, flags `\Deleted`
+  and removes that one message with `UID EXPUNGE` (capability `UIDPLUS`). A server with neither is refused (*this server does
+  not support UIDPLUS: deletion refused so as not to purge other messages*): the add-on never issues a global `EXPUNGE`, which
+  would also purge mail you flagged `\Deleted` yourself.
+  If `UID EXPUNGE` fails after the flag was set, the flag is taken off again and the error says where the mail is (when it
+  was a move, in both folders).
 - Google offers no tasks over CalDAV: `list_tasks`, `create_task`, `complete_task` and `delete_task` answer with an error.
 - **Not yet checked against real accounts** (written from the providers' documentation, tested with fake servers only):
   the XOAUTH2 login on Gmail and Outlook, Google's CalDAV discovery and `expand` of recurring events, Google CardDAV paths,
   Microsoft time-zone names in task due times, the exact consent wording of both consoles, and the Gmail label commands.
   If one of them fails on your account, the error text of the tool says which call was refused.
 
+## Proxy in front of the add-on
+
+The limits per client address (sign-in attempts, registrations) count the address in the `X-Forwarded-For` header, and only
+when the request comes from a private address (a proxy on the same machine or network). Several lines of that header are
+read as one list, and **the rightmost entry is the one used**: the proxy in front of the add-on must **append** the address
+of its client to the header, and not pass on a header written by the
+client as if it were its own. An entry that is not an IP address is ignored and the address of the proxy is used instead.
+
 ## Rights
 
-When a connection is approved the person ticks what it may do. Nothing about sending is ticked by default. A connection
-can be revoked on the page at any time; its tokens stop working immediately.
+**Three levels.** The page that asks you to approve a connection, each connection of the owner page and the key form
+have the same choice: *Everything (read, drafts, send)*, *Drafts, no sending* (reads, sorts and writes drafts; send, reply,
+forward, send a draft and invite do not exist for it) and *Read only* (never changes anything, never sends). **Everything
+is the default**, with every area ticked (mail, calendars and tasks, contacts). *Read only* greys out the other tool
+options, and the server enforces it even if the browser did not. It is the assistant that allows or refuses each tool on
+its side.
+
+**Mailboxes.** *All mailboxes, future ones included* is not ticked by default and each mailbox is unticked: tick at least
+one, or the page says so. A mailbox added later is reached by the connections that cover *All mailboxes*; a connection
+limited to named mailboxes does not reach it.
+
+**Rename and change afterwards.** On the owner page each connection shows its client, a short client id, when it was
+approved, its rights and its mailboxes. You can give it a name of your own (for example "mailCP pro") and change level,
+areas and mailboxes without signing in again; it applies at once.
+
+**Activity log.** Under each connection, folded: the last 200 tool calls (time, tool, mailbox, outcome, and the
+idempotency key of a send) and the token exchanges, failures included. No mail content, recipient, code or token is kept.
+
+**A mail is sent once.** Tools that send take an optional `idempotency_key`. The same key again, or a draft already sent,
+sends nothing and answers with the first answer. A send that failed frees its key.
+
+**Calendar subscriptions (ICS).** On the page, *Add a calendar published by address*: a name and an `https://` or
+`webcal://` address. It is read only: `list_events`, `free_slots` and `calendars` include it; every other tool refuses it.
+The feed is fetched with a 20 s limit and a 5 MiB cap and kept five minutes. The address (often a secret) is kept
+encrypted and never shown. Addresses of private networks are refused.
+
+**Health and watchdog.** `GET /health` (on the public address, the private one and the add-on page port) answers with
+counts only: `ok`, `version`, `accounts`, `oauth_errors_24h`, `last_ok_provider_call`. The add-on declares it as its
+`watchdog`; the program also exits with an error if a listener stops.
+
+**Pending approvals survive a restart.** A consent page left open while the server restarts still works (for ten minutes
+at most); an older one shows "the request has expired".
+
+**Existing connections do not change.** A connection or key made before this version keeps exactly the rights stored with
+it (for example mail, calendars and contacts without sending, which was the old default): opening the page, restarting or
+updating the add-on does not widen it. To give it more, open its form on the page, choose the level and save; or revoke it
+and connect again, which now starts at Everything. The rights apply at once, without a new
+sign-in.
+
+The fixes to sending (a mail is not sent twice) and to `create_event` (no invitation is sent by creating an event; use
+`invite`) are bug fixes, not restrictions: they are the same for every connection.
+
+A connection can be revoked on the page at any time, after a confirmation; its tokens stop working immediately.
+
+## The page
+
+The page (the **Mail** entry of Home Assistant, or the private address of the add-on) is in French, and in English when
+the browser's `Accept-Language` prefers it. It uses no script and no external resource, and keeps the same content
+security policy as before.
+
+**Adding a mailbox** takes two steps. 1) Type the address and press **Continue**. 2) The server recognises the provider
+from the address:
+
+| The address | What is offered |
+|---|---|
+| `gmail.com`, `googlemail.com`; or a domain whose mail exchangers (MX) are `aspmx.l.google.com` or `*.google.com` (Google Workspace) | **Sign in with Google**: the sign-in described below, opened with the address as `login_hint` |
+| `outlook`, `hotmail`, `live`, `msn` with `.com` or a country ending (`outlook.fr`, `hotmail.co.uk`); or MX `*.mail.protection.outlook.com` (Microsoft 365) | **Sign in with Microsoft**, same way |
+| anything else | a password field (an application password if two-step verification is on). The servers are filled in; **Advanced settings** stay folded |
+
+The name of the mailbox is optional and defaults to the address. The MX lookup asks the DNS resolvers of the add-on's
+machine (`/etc/resolv.conf`) and sends the domain only, never the address nor a password.
+
+For another provider the servers come from, in this order: a short list of providers (mailbox.org, Yahoo, Fastmail,
+free.fr, orange.fr, laposte.net); the Mozilla *autoconfig* file the domain publishes itself
+(`https://autoconfig.<domain>/mail/config-v1.1.xml` or `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`,
+see [Mozilla, Thunderbird autoconfiguration](https://wiki.mozilla.org/Thunderbird:Autoconfiguration), read 2026-12-02: the
+wiki lists `http://` addresses too, the add-on asks `https://` only). Only IMAP with TLS from the first byte and SMTP on
+the same terms (port 465) are used, as that is all the server speaks: a provider that only offers STARTTLS for
+sending (for example iCloud) is not filled in. Mozilla's central database and Microsoft's Autodiscover are **not** used.
+When nothing is found, the settings are shown open with a warning, filled with the add-on's default servers: check them.
+The login is tried before the mailbox is saved; a failure shows the form again, filled in, without the password.
+
+**Each mailbox** shows its name, address, kind of sign-in (Google, Microsoft, password) and its state: *OK*, or *To
+reconnect* with its button. *Test* shows one line per check (mail login, calendars). *Delete* leads to a page that asks
+again (*Confirm deletion* / *Cancel*); the page is rendered by the server because a `<dialog>` needs a script, which the
+security policy of the page forbids. Revoking a connection asks the same way. A mailbox defined in the add-on options
+shows *Defined in the add-on configuration: edit it there* and has no Delete button.
+
+The detection rules and the choice of provider follow the documentation of the providers
+([Google, OAuth 2.0 for web server applications](https://developers.google.com/identity/protocols/oauth2/web-server),
+updated 2026-11-19, and [Microsoft identity platform, authorization code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow),
+both document `login_hint`; read 2026-12-02). The MX record format is that of
+[RFC 1035](https://datatracker.ietf.org/doc/html/rfc1035). That Google Workspace and Microsoft 365 are recognised by
+those MX names is a rule given by the maintainers of this add-on, not a statement of either provider's documentation;
+a domain behind a mail filter (other MX names) is shown as "other provider" and asks for a password.
 
 ## Backups
 
