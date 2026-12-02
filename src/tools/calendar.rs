@@ -871,7 +871,7 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
         .str("message")
         .map(str::to_string)
         .unwrap_or_else(|| format!("Invitation: {title}"));
-    let dests = super::mail::send_with_file(
+    let sent = super::mail::send_with_file(
         mb,
         &attendees.join(", "),
         &format!("Invitation: {title}"),
@@ -881,8 +881,9 @@ fn invite(mb: &Mailbox, a: &Args) -> Res<Value> {
         "text/calendar; method=REQUEST; charset=utf-8",
     )?;
     Ok(json!(format!(
-        "invitation sent to {} for \"{title}\"",
-        dests.join(", ")
+        "invitation sent to {} for \"{title}\".{}",
+        sent.to(),
+        sent.note()
     )))
 }
 

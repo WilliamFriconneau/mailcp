@@ -147,6 +147,9 @@ the same account.
   invitation at once); its answer says so. Use `invite`, which mails the invitation as for any mailbox.
   `invite` checks every address first and refuses the whole call, naming the bad one, if an address is not valid (for
   example one containing a line break).
+- **After a send:** once the SMTP server has accepted a mail, a later failure (copy in Sent, Answered or Forwarded flag,
+  removal of the sent draft) never turns the answer into an error: the answer says the mail was sent and adds a warning, so
+  that the assistant does not send it twice.
 - Google offers no tasks over CalDAV: `list_tasks`, `create_task`, `complete_task` and `delete_task` answer with an error.
 - **Not yet checked against real accounts** (written from the providers' documentation, tested with fake servers only):
   the XOAUTH2 login on Gmail and Outlook, Google's CalDAV discovery and `expand` of recurring events, Google CardDAV paths,

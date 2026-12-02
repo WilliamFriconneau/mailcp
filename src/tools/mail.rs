@@ -614,8 +614,48 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
         .build())
 }
 
+/// A mail the SMTP server accepted. What comes after (copy in Sent, flags, draft removal) may fail without undoing the
+/// send: those failures are kept as warnings, never returned as an error, which would push the assistant to send again.
+pub struct Sent {
+    pub to: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl Sent {
+    fn new(to: Vec<String>) -> Self {
+        Sent {
+            to,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn to(&self) -> String {
+        self.to.join(", ")
+    }
+
+    /// Runs a step that follows the send; its failure becomes a warning.
+    pub fn after(&mut self, what: &str, step: impl FnOnce() -> Res<()>) {
+        if let Err(e) = step() {
+            eprintln!("{what} failed after the send: {e}");
+            self.warnings.push(format!("{what}: {e}"));
+        }
+    }
+
+    /// The text to append to the answer: empty when all went well.
+    pub fn note(&self) -> String {
+        if self.warnings.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Warning: the mail WAS sent, but {}. Do not send it again.",
+                self.warnings.join("; ")
+            )
+        }
+    }
+}
+
 /// Sends an already formatted message to the envelope, and keeps a copy in Sent.
-fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Vec<String>> {
+fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Sent> {
     let dests: Vec<String> = envelope.to().iter().map(ToString::to_string).collect();
     if dests.is_empty() {
         return Err("no recipient".into());
@@ -623,20 +663,20 @@ fn deliver(mb: &Mailbox, envelope: &Envelope, raw: &[u8]) -> Res<Vec<String>> {
     transport(mb)?
         .send_raw(envelope, raw)
         .map_err(|e| format!("the server refused the mail: {e}"))?;
+    let mut sent = Sent::new(dests);
     // Gmail and Outlook file what goes through their SMTP server in Sent themselves: a copy would be a duplicate.
-    if mb.files_sent_mail() {
-        return Ok(dests);
+    if !mb.files_sent_mail() {
+        // The mail is gone already; a failed copy must not look like a failed send.
+        sent.after("it could not be copied to Sent", || {
+            let mut c = mb.imap()?;
+            let folder = c.special("\\Sent", "Sent")?;
+            c.append(&folder, "\\Seen", raw)
+        });
     }
-    let mut c = mb.imap()?;
-    let sent = c.special("\\Sent", "Sent")?;
-    // The mail is gone already; a failed copy must not look like a failed send.
-    if let Err(e) = c.append(&sent, "\\Seen", raw) {
-        eprintln!("copy to {sent} failed: {e}");
-    }
-    Ok(dests)
+    Ok(sent)
 }
 
-fn send(mb: &Mailbox, o: &Out) -> Res<Vec<String>> {
+fn send(mb: &Mailbox, o: &Out) -> Res<Sent> {
     let msg = compose(mb, o)?;
     let raw = without_bcc(&msg.formatted());
     deliver(mb, msg.envelope(), &raw)
@@ -651,7 +691,7 @@ pub fn send_with_file(
     name: &str,
     data: Vec<u8>,
     ty: &str,
-) -> Res<Vec<String>> {
+) -> Res<Sent> {
     send(
         mb,
         &Out {
@@ -687,7 +727,12 @@ fn send_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         extra: None,
     };
     let d = send(mb, &o)?;
-    Ok(json!(format!("mail sent to {}: \"{}\"", d.join(", "), o.subject)))
+    Ok(json!(format!(
+        "mail sent to {}: \"{}\".{}",
+        d.to(),
+        o.subject,
+        d.note()
+    )))
 }
 
 fn quote(m: &mail_parser::Message<'_>) -> String {
@@ -759,9 +804,15 @@ fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         references: format!("{refs} {id}").trim().to_string(),
         extra: None,
     };
-    let dests = send(mb, &o)?;
-    c.store(uid, "+FLAGS", "\\Answered")?;
-    Ok(json!(format!("reply sent to {}: \"{subject}\"", dests.join(", "))))
+    let mut sent = send(mb, &o)?;
+    sent.after("the mail could not be flagged Answered", || {
+        c.store(uid, "+FLAGS", "\\Answered")
+    });
+    Ok(json!(format!(
+        "reply sent to {}: \"{subject}\".{}",
+        sent.to(),
+        sent.note()
+    )))
 }
 
 fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -808,9 +859,15 @@ fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         references: String::new(),
         extra: None,
     };
-    let d = send(mb, &o)?;
-    c.store(uid, "+FLAGS", "$Forwarded")?;
-    Ok(json!(format!("mail forwarded to {} ({n} attachment(s))", d.join(", "))))
+    let mut sent = send(mb, &o)?;
+    sent.after("the mail could not be flagged Forwarded", || {
+        c.store(uid, "+FLAGS", "$Forwarded")
+    });
+    Ok(json!(format!(
+        "mail forwarded to {} ({n} attachment(s)).{}",
+        sent.to(),
+        sent.note()
+    )))
 }
 
 fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -895,11 +952,13 @@ fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     ));
     let mut out = fresh.into_bytes();
     out.extend_from_slice(&raw[split..]);
-    let dests = deliver(mb, &envelope, &out)?;
-    c.select(&drafts, true)?;
-    c.store(uid, "+FLAGS", "\\Deleted")?;
-    c.expunge()?;
-    Ok(json!(format!("draft sent to {}", dests.join(", "))))
+    let mut sent = deliver(mb, &envelope, &out)?;
+    sent.after("the draft could not be deleted from Drafts", || {
+        c.select(&drafts, true)?;
+        c.store(uid, "+FLAGS", "\\Deleted")?;
+        c.expunge()
+    });
+    Ok(json!(format!("draft sent to {}.{}", sent.to(), sent.note())))
 }
 
 // ---- folders and sorting ----
@@ -1162,5 +1221,22 @@ mod tests {
     fn dates_for_search() {
         assert_eq!(imap_date("2026-11-05").expect("date"), "05-Nov-2026");
         assert!(imap_date("tomorrow").is_err());
+    }
+
+    #[test]
+    fn a_failure_after_the_send_is_a_warning_and_never_an_error() {
+        let mut s = Sent::new(vec!["a@b.fr".into()]);
+        assert_eq!(s.note(), "");
+        s.after("it could not be copied to Sent", || Ok(()));
+        assert_eq!(s.note(), "");
+        s.after("it could not be copied to Sent", || Err("connection lost".into()));
+        s.after("the draft could not be deleted", || Err("no such folder".into()));
+        let n = s.note();
+        assert!(
+            n.contains("WAS sent") && n.contains("connection lost") && n.contains("no such folder"),
+            "{n}"
+        );
+        assert!(n.contains("Do not send it again"));
+        assert_eq!(s.to(), "a@b.fr");
     }
 }
