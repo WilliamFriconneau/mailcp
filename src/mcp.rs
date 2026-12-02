@@ -29,8 +29,12 @@ fn allowed(t: &Tool, c: &Connection) -> bool {
 }
 
 /// Tools that delete or discard something (or change many items at once): clients may ask for confirmation.
-const DESTRUCTIVE: [&str; 6] = [
+/// The hint is per tool, not per call: `move_mail` can move to the trash and `tag_mail` can remove a label, so both are
+/// flagged.
+const DESTRUCTIVE: [&str; 8] = [
     "trash_mail",
+    "move_mail",
+    "tag_mail",
     "delete_folder",
     "mark_folder_read",
     "delete_event",
@@ -304,5 +308,17 @@ mod tests {
         }
         let list = annotations(registry().iter().find(|t| t.name == "list_mails").expect("list_mails"));
         assert_eq!(list["readOnlyHint"], json!(true));
+    }
+
+    #[test]
+    fn moving_to_the_trash_and_removing_a_label_are_flagged() {
+        for n in ["move_mail", "tag_mail"] {
+            let t = registry().iter().find(|t| t.name == n).expect(n);
+            assert_eq!(annotations(t)["destructiveHint"], json!(true), "{n}");
+        }
+        for n in ["archive_mail", "mark_mail", "create_event"] {
+            let t = registry().iter().find(|t| t.name == n).expect(n);
+            assert_eq!(annotations(t)["destructiveHint"], json!(false), "{n}");
+        }
     }
 }

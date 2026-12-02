@@ -354,4 +354,51 @@ mod tests {
         }
         assert_eq!(client_ip("172.30.32.2", &xff("x, 2001:db8::1")), "2001:db8::1");
     }
+
+    /// One raw request to a real server on this machine: the status line of the answer.
+    fn status_of(port: u16, request: &[u8]) -> String {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("timeout");
+        // The server may answer and close before the whole body is sent: a failed write is fine.
+        let _ = s.write_all(request);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        while !out.windows(2).any(|w| w == b"\r\n") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn build_refuses_a_big_oauth_body_before_the_handler_but_not_elsewhere() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let handler: Handler = Arc::new(|_| Resp::text(200, "ok"));
+        let door = Door {
+            kind: DoorKind::Public,
+            trusted: vec![],
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&format!("127.0.0.1:{port}"), door, handler);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let post = |path: &str, n: usize| {
+            let mut r = format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")
+                .into_bytes();
+            r.extend(std::iter::repeat_n(b'a', n));
+            status_of(port, &r)
+        };
+        assert!(post("/oauth/register", 70 * 1024).contains("413"));
+        assert!(post("/oauth/token", 64 * 1024 + 1).contains("413"));
+        assert!(post("/oauth/token", 64 * 1024).contains("200"));
+        assert!(post("/mcp", 70 * 1024).contains("200"));
+    }
 }
