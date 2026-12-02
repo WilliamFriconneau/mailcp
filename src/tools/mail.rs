@@ -29,7 +29,11 @@ pub fn tools() -> Vec<Tool> {
             "List the recent mails of a folder (sender, subject, date, read or not, uid), newest first. Does not mark anything as read.",
             [
                 opt("folder", "string", "Folder name, INBOX by default"),
-                opt("days", "integer", "How many days back, 3 by default"),
+                opt(
+                    "days",
+                    "integer",
+                    "How many days back, 3 by default, between 1 and 3650"
+                ),
                 opt("unread_only", "boolean", "Only unread mails"),
                 opt(
                     "limit",
@@ -316,8 +320,20 @@ fn heads_json(c: &mut Imap, uids: &[u32]) -> Res<Value> {
     Ok(Value::Array(out))
 }
 
+/// "N days back" as an IMAP date. N is bounded: a huge value overflows the date arithmetic.
+fn since_days(days: i64) -> Res<String> {
+    if !(1..=3650).contains(&days) {
+        return Err(format!("`days` must be between 1 and 3650 (got {days})"));
+    }
+    Ok((chrono::Utc::now() - chrono::Duration::days(days))
+        .format("%d-%b-%Y")
+        .to_string())
+}
+
 fn imap_date(day: &str) -> Res<String> {
-    let d = chrono::NaiveDate::parse_from_str(&day[..day.len().min(10)], "%Y-%m-%d")
+    // By characters, not bytes: cutting inside a multi-byte character would panic.
+    let head: String = day.chars().take(10).collect();
+    let d = chrono::NaiveDate::parse_from_str(&head, "%Y-%m-%d")
         .map_err(|_| format!("`{day}` is not a date (use YYYY-MM-DD)"))?;
     Ok(d.format("%d-%b-%Y").to_string())
 }
@@ -337,10 +353,7 @@ fn last_n(mut v: Vec<u32>, n: usize) -> Vec<u32> {
 
 fn list_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
     let mut c = open(mb, folder_arg(a), false)?;
-    let days = a.int("days").unwrap_or(3).max(1);
-    let since = (chrono::Utc::now() - chrono::Duration::days(days))
-        .format("%d-%b-%Y")
-        .to_string();
+    let since = since_days(a.int("days").unwrap_or(3))?;
     let unread = if a.bool("unread_only").unwrap_or(false) {
         " UNSEEN"
     } else {
@@ -1238,5 +1251,21 @@ mod tests {
         );
         assert!(n.contains("Do not send it again"));
         assert_eq!(s.to(), "a@b.fr");
+    }
+
+    #[test]
+    fn dates_and_days_never_panic() {
+        assert_eq!(imap_date("2026-11-26").expect("ok"), "26-Nov-2026");
+        assert_eq!(imap_date("2026-11-26T10:00:00Z").expect("ok"), "26-Nov-2026");
+        // 9 ASCII bytes then a 2-byte character: a byte cut at 10 falls inside it.
+        assert!(imap_date("2026-11-2\u{e9}").is_err());
+        assert!(imap_date("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}").is_err());
+        assert!(since_days(1).is_ok() && since_days(3650).is_ok());
+        for bad in [0, -1, 3651, i64::MAX, i64::MIN] {
+            assert!(
+                since_days(bad).expect_err("refused").contains("between 1 and 3650"),
+                "{bad}"
+            );
+        }
     }
 }
