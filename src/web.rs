@@ -36,7 +36,7 @@ p{margin:.4rem 0}a{color:var(--acc)}form{margin:0}\
 .mute{color:var(--mute)}.hint{color:var(--mute);font-size:.9rem;margin:.25rem 0}.bad{color:var(--bad)}.ok{color:var(--ok)}\
 .head{display:flex;gap:.5rem 1rem;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}\
 .title{font-weight:650;font-size:1.05rem;overflow-wrap:anywhere}.addr{color:var(--mute);overflow-wrap:anywhere}\
-.facts{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;margin:.75rem 0 0}.facts dt{color:var(--mute)}.facts dd{margin:0}\
+.facts{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;margin:.75rem 0 .5rem}.facts dt{color:var(--mute)}.facts dd{margin:0}\
 .badge{display:inline-block;padding:.1rem .6rem;border-radius:999px;font-size:.9rem;font-weight:600;border:1px solid var(--line)}\
 .badge.ok{background:var(--okbg);color:var(--ok);border-color:transparent}.badge.bad{background:var(--badbg);color:var(--bad);border-color:transparent}\
 .actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.9rem}\
