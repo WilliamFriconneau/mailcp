@@ -40,7 +40,7 @@ To use your own proxy instead, turn **Own Tailscale node** off, enable the ports
 | Google client ID / secret | the OAuth client made in Google Cloud, to add Google accounts (see below) |
 | Microsoft application (client) ID | the application registered in Microsoft Entra (public client, no secret), to add Microsoft accounts |
 | Redirect address | optional: replaces the default `<private address of the page>/connect/callback` |
-| Default servers | IMAP, SMTP, CalDAV/CardDAV used by a mailbox that names none (mailbox.org by default) |
+| Default servers | IMAP, SMTP, CalDAV/CardDAV used by a mailbox that names none (mailbox.org by default). The CalDAV/CardDAV address (`dav_url`, here or on a mailbox) **must start with `https://`**: a plain `http://` address, even `localhost`, now stops the add-on from starting |
 | Mailboxes | mailboxes set here; `person` is the Home Assistant user name that owns it |
 
 People add their own mailboxes on the page: each Home Assistant user sees only their own mailboxes and connections.
@@ -157,4 +157,4 @@ can be revoked on the page at any time; its tokens stop working immediately.
 
 ## Backups
 
-The add-on is backed up cold. The backup includes the mailbox logins and the refresh tokens of Google and Microsoft accounts (in clear, in `state.json`): protect your backups.
+The add-on is backed up cold. The backup includes the mailbox logins and the refresh tokens of Google and Microsoft accounts, which are **encrypted** in `state.json` (XChaCha20-Poly1305) with a key in `state.key`, **in the same `/data` directory and so in the backup**: a restore brings the key back with the file, and anyone who holds the backup can decrypt the secrets, so protect your backups. If `state.key` is missing or does not match, the add-on refuses to start (it never starts empty); restore both files from the same backup. A `state.json` from an earlier version, with passwords in clear, is encrypted automatically at the first start.

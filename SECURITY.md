@@ -24,11 +24,25 @@ Revoking a connection invalidates its tokens at once.
 
 ## Stored data
 
-The state file (`state.json` under the data directory, mode 0600) holds the mailbox logins **in clear** (the program must
-present them to the mail server), and only hashes of tokens, codes and invitations. The refresh token of a Google or Microsoft mailbox is kept the same way (clear, mode 0600): it is the equivalent of a
-password, and is never shown, logged or returned by a tool. Access tokens live in memory only. Treat the data directory
-like the passwords it holds, and prefer application passwords; a Google or Microsoft access can be withdrawn at any time in
-the account's security page. Sign-ins in progress (state and PKCE verifier) are kept in memory for ten minutes. Home Assistant add-on backups include it.
+The state file (`state.json` under the data directory, mode 0600) holds the mailbox logins and only hashes of tokens,
+codes and invitations. The **passwords and the refresh tokens of Google and Microsoft accounts are encrypted** in it
+with XChaCha20-Poly1305 (each value is written `enc:v1:<base64>`), under a random 32-byte key kept in
+`/data/state.key`, created at the first start with mode 0600.
+
+- **The key is in `/data`, so it is in the Home Assistant add-on backups.** A restore brings it back together with
+  `state.json`, which is what makes a restore work; but anyone who holds a backup holds both files and can decrypt the
+  secrets. The encryption keeps a copy of `state.json` alone (or a file shown by mistake) from giving the secrets away; it
+  does not protect a full copy of the data directory, nor a compromise of the running add-on, because the program itself
+  must decrypt the secrets to present them to the mail server. Protect backups like passwords.
+- **A missing or wrong key stops the start.** If `state.key` is lost, damaged or does not match `state.json`, the program
+  refuses to start with an explicit message: it never starts empty over secrets it cannot read, and never makes a new key
+  over them. Restore both files from the same backup.
+- **Migration is automatic.** A `state.json` from an earlier version, with passwords in clear, is read at the first start and
+  rewritten encrypted, and the key is made then.
+
+The refresh token is never shown, logged or returned by a tool. Access tokens live in memory only. A Google or Microsoft
+access can be withdrawn at any time in the account's security page. Sign-ins in progress (state and PKCE verifier) are kept
+in memory for ten minutes. Prefer application passwords for mailboxes that have them.
 
 Before an event, task or contact is changed or deleted, a copy of the previous version is kept under `backups/` in the
 data directory. Mails are never erased by the tools: "delete" moves to the trash.

@@ -92,6 +92,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_documents_describe_the_encryption_and_no_longer_claim_clear_storage() {
+        let sec = include_str!("../SECURITY.md");
+        let docs = include_str!("../ha-addon/mailcp/DOCS.md");
+        for (name, t) in [("SECURITY.md", sec), ("DOCS.md", docs)] {
+            assert!(t.contains("XChaCha20-Poly1305") && t.contains("state.key"), "{name}");
+            assert!(t.contains("backup"), "{name} says the key is in the backups");
+            for stale in ["in clear, in `state.json`", "**in clear**", "kept the same way (clear"] {
+                assert!(!t.contains(stale), "{name} still says: {stale}");
+            }
+        }
+        assert!(sec.contains("stops the start") && sec.contains("Migration is automatic"));
+        assert!(docs.contains("must start with `https://`") && docs.contains("even `localhost`"));
+    }
+
+    #[test]
     fn a_secret_round_trips_and_each_seal_is_different() {
         let key = util::random_bytes::<32>();
         let a = seal(&key, "1//refresh-token-fake").expect("seal");
