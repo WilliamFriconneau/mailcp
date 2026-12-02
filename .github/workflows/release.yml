@@ -3,27 +3,36 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A pull request that touches this file builds the programs without publishing.
+  pull_request:
+    paths: [".github/workflows/release.yml"]
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
             short: linux-x64
+            runner: ubuntu-latest
           - target: aarch64-unknown-linux-musl
             short: linux-arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Build with cross
+      # Native musl build on a runner of the same architecture: no container
+      # image to download, so a registry outage cannot break a release.
+      - name: Build
         run: |
-          cargo install cross --locked
-          cross build --release --locked --target ${{ matrix.target }}
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          cargo build --release --locked --target ${{ matrix.target }}
+          file target/${{ matrix.target }}/release/mailcp
           mkdir dist
           cp target/${{ matrix.target }}/release/mailcp dist/mailcp-${{ matrix.short }}
       - uses: actions/upload-artifact@v4
@@ -32,6 +41,7 @@ jobs:
           path: dist/*
   release:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

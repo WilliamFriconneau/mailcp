@@ -21,5 +21,8 @@ jobs:
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           # The add-on version drops a trailing ".0" (20261202.2 for 20261202.2.0).
           v=${v%.0}
-          grep -q "^version: \"$v\"" ha-addon/mailcp/config.yaml
           grep -q "MAILCP_VERSION: \"$v\"" ha-addon/mailcp/build.yaml
+          # The add-on announces a version only once its release is online, so
+          # config.yaml may lag behind but never run ahead.
+          a=$(sed -n 's/^version: "\(.*\)"/\1/p' ha-addon/mailcp/config.yaml)
+          [ "$(printf '%s\n%s\n' "$a" "$v" | sort -V | tail -1)" = "$v" ]
