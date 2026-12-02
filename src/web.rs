@@ -1,14 +1,22 @@
-//! The page of the server, for the people who use it: their mailboxes, the connections they approved (revoked
-//! with one button), invitation codes for Claude on the web, and keys for local tools. It is reached through
-//! Home Assistant (ingress) or Tailscale serve, never through the public address.
+//! The page of the server, for the people who use it: their mailboxes (added from the address alone), the assistants
+//! connected to them, invitation codes for Claude on the web, and keys for local tools. It is reached through Home
+//! Assistant (ingress) or Tailscale serve, never through the public address.
+//!
+//! The page is in French unless the browser asks for English (`i18n`). It has no script: what needs a second step
+//! (detecting the provider, confirming a deletion) is a page the server renders, so the policy of the page stays as strict
+//! as before (`default-src 'none'`, styles inline, forms to itself and to the two sign-in pages).
 
 use crate::app::App;
 use crate::auth::{self, Provider};
 use crate::http::{Origin, Req, Resp};
+use crate::i18n::Lang;
 use crate::imap::Imap;
-use crate::state::{AREAS, Account, OAuthLink, Rights, now, slug};
+use crate::provider::{self, Kind, Servers, Source};
+use crate::state::{AREAS, Account, Connection, OAuthLink, Rights, now};
+use crate::tr;
 use crate::util::{html_escape, truncate};
 use chrono::TimeZone;
+use std::collections::HashMap;
 
 const MAX_MAILBOXES: usize = 10;
 
@@ -16,48 +24,81 @@ const MAX_MAILBOXES: usize = 10;
 /// Microsoft sign-in of personal accounts may pass through login.live.com).
 const FORM_ACTION: &str = "'self' https://accounts.google.com https://login.microsoftonline.com https://login.live.com";
 
+/// Colours: text on its background is at least 4.5:1 (WCAG AA) in both schemes, the edges of fields and buttons 3:1.
 const STYLE: &str = "\
-:root{color-scheme:light dark;--fg:#1c1c1e;--bg:#f6f6f8;--card:#fff;--mute:#6b6b73;--line:#dcdce2;--acc:#2f6fed;--bad:#c62828;--ok:#1b7f3b}\
-@media(prefers-color-scheme:dark){:root{--fg:#ececf0;--bg:#141417;--card:#1f1f24;--mute:#9a9aa5;--line:#34343c;--acc:#6b9bff;--bad:#ff7b72;--ok:#56d364}}\
-body{font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:1rem}\
-main{max-width:46rem;margin:0 auto}h1{font-size:1.4rem}h2{font-size:1.1rem;margin-top:2rem}\
-section,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.8rem 1rem;margin:.7rem 0}\
-.mute{color:var(--mute)}.bad{color:var(--bad)}.ok{color:var(--ok)}code,.code{font:1.05rem ui-monospace,monospace;word-break:break-all}\
-.code{display:block;padding:.6rem;border:1px dashed var(--line);border-radius:8px;margin:.5rem 0}\
-input,select{font:inherit;padding:.35rem .5rem;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);max-width:100%;box-sizing:border-box}\
-input[type=text],input[type=password],input[type=email]{width:100%}label{display:block;margin:.3rem 0}\
-button{font:inherit;padding:.4rem .9rem;border:0;border-radius:6px;background:var(--acc);color:#fff;cursor:pointer}\
-button.plain{background:transparent;color:var(--fg);border:1px solid var(--line)}button.danger{background:var(--bad)}\
-p.tight{margin:.25rem 0}.needsw{transition:opacity .15s}form:has(input[name=readonly]:checked) .needsw{opacity:.35;pointer-events:none;text-decoration:line-through}.row{display:flex;gap:.6rem;align-items:center;justify-content:space-between;flex-wrap:wrap}.sub{margin-left:1.4rem}\
-details{margin:.5rem 0}summary{cursor:pointer;color:var(--mute)}form{margin:0}";
+:root{color-scheme:light dark;--fg:#1a1d23;--bg:#f4f5f7;--card:#fff;--mute:#4f5663;--line:#d0d4dc;--field:#6b7280;--acc:#1a56c4;--on-acc:#fff;--bad:#a8231b;--on-bad:#fff;--ok:#14692b;--okbg:#e4f4e8;--badbg:#fdeceb}\
+@media(prefers-color-scheme:dark){:root{--fg:#e9ebf0;--bg:#101217;--card:#1a1d25;--mute:#a7aebb;--line:#363b47;--field:#7c8494;--acc:#8ab4ff;--on-acc:#0a1226;--bad:#ff938a;--on-bad:#2a0705;--ok:#7ee08f;--okbg:#14291a;--badbg:#3a1917}}\
+*{box-sizing:border-box}\
+body{font:16px/1.55 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:1rem}\
+main{max-width:44rem;margin:0 auto}h1{font-size:1.5rem;line-height:1.25;margin:.5rem 0 .25rem}h2{font-size:1.15rem;margin:2rem 0 .25rem}\
+p{margin:.4rem 0}a{color:var(--acc)}form{margin:0}\
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:1rem;margin:.75rem 0}\
+.mute{color:var(--mute)}.hint{color:var(--mute);font-size:.9rem;margin:.25rem 0}.bad{color:var(--bad)}.ok{color:var(--ok)}\
+.head{display:flex;gap:.5rem 1rem;justify-content:space-between;align-items:flex-start;flex-wrap:wrap}\
+.title{font-weight:650;font-size:1.05rem;overflow-wrap:anywhere}.addr{color:var(--mute);overflow-wrap:anywhere}\
+.facts{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;margin:.75rem 0 0}.facts dt{color:var(--mute)}.facts dd{margin:0}\
+.badge{display:inline-block;padding:.1rem .6rem;border-radius:999px;font-size:.9rem;font-weight:600;border:1px solid var(--line)}\
+.badge.ok{background:var(--okbg);color:var(--ok);border-color:transparent}.badge.bad{background:var(--badbg);color:var(--bad);border-color:transparent}\
+.actions{display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.9rem}\
+button,.btn{font:inherit;font-weight:600;min-height:2.75rem;padding:.5rem 1.1rem;border:1px solid transparent;border-radius:8px;background:var(--acc);color:var(--on-acc);cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}\
+button.plain,.btn.plain{background:transparent;color:var(--fg);border-color:var(--field)}\
+button.danger{background:var(--bad);color:var(--on-bad)}button.plain.danger{background:transparent;color:var(--bad);border-color:var(--bad)}\
+a:focus-visible,button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid var(--acc);outline-offset:2px}\
+label{display:block;margin:.8rem 0 .25rem;font-weight:600}label.check{display:flex;gap:.6rem;align-items:flex-start;font-weight:400;margin:.4rem 0}\
+label.check .mute{display:block}input[type=checkbox]{width:1.25rem;height:1.25rem;flex:none;margin:.15rem 0 0;accent-color:var(--acc)}\
+input[type=text],input[type=email],input[type=password]{width:100%;font:inherit;min-height:2.75rem;padding:.5rem .7rem;border:1px solid var(--field);border-radius:8px;background:var(--card);color:var(--fg)}\
+input::placeholder{color:var(--mute);opacity:1}\
+.grid{display:grid;grid-template-columns:1fr 7rem;gap:0 .75rem}\
+@media(max-width:32rem){.grid{grid-template-columns:1fr}body{padding:.75rem}.card{padding:.85rem}.actions>*,.actions form{flex:1 1 100%}.actions button,.actions .btn{width:100%}}\
+details.adv{margin-top:1rem;border-top:1px solid var(--line);padding-top:.35rem}summary{cursor:pointer;color:var(--mute);font-weight:600;padding:.5rem 0}\
+.note{padding:.75rem 1rem;border-radius:10px;border:1px solid var(--line);margin:.75rem 0;overflow-wrap:anywhere;background:var(--card)}\
+.note.ok{background:var(--okbg);border-color:var(--ok)}.note.err{background:var(--badbg);border-color:var(--bad)}\
+.confirm{border:2px solid var(--bad)}.result ul{margin:.4rem 0 0;padding-left:1.2rem}\
+code,.code{font:1rem ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}\
+.code{display:block;padding:.6rem;border:1px dashed var(--field);border-radius:8px;margin:.5rem 0}\
+.needsw{transition:opacity .15s}form:has(input[name=readonly]:checked) .needsw{opacity:.5;text-decoration:line-through}\
+.sub{margin-left:1.8rem}";
 
 /// The frame of every page.
-pub fn shell(title: &str, body: &str) -> String {
+pub fn shell(l: Lang, title: &str, body: &str) -> String {
     format!(
-        "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
+        "<!doctype html><html lang={}><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
          <title>{}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>",
+        l.code(),
         html_escape(title)
     )
 }
 
-fn note_box(note: &str) -> String {
+/// A page as a response: it depends on the language of the browser.
+fn html(l: Lang, title: &str, body: &str, req: &Req) -> Resp {
+    Resp::html(200, shell(l, title, &absolute(body, &prefix(req))))
+        .with_form_action(FORM_ACTION)
+        .with("Vary", "Accept-Language")
+}
+
+fn note_box(note: &str, kind: &str) -> String {
     if note.is_empty() {
         String::new()
     } else {
-        format!("<section>{}</section>", html_escape(note))
+        let class = match kind {
+            "ok" => " ok",
+            "err" => " err",
+            _ => "",
+        };
+        format!("<div class=\"note{class}\" role=status>{}</div>", html_escape(note))
     }
 }
 
-fn ago(ts: i64) -> String {
+fn ago(l: Lang, ts: i64) -> String {
     if ts <= 0 {
-        return "never".into();
+        return l.t("jamais", "never").into();
     }
     let d = now() - ts;
     match d {
-        ..60 => "just now".into(),
-        60..3600 => format!("{} min ago", d / 60),
-        3600..86400 => format!("{} h ago", d / 3600),
-        _ => format!("{} days ago", d / 86400),
+        ..60 => l.t("à l'instant", "just now").into(),
+        60..3600 => tr!(l, "il y a {} min", "{} min ago", d / 60),
+        3600..86400 => tr!(l, "il y a {} h", "{} h ago", d / 3600),
+        _ => tr!(l, "il y a {} j", "{} days ago", d / 86400),
     }
 }
 
@@ -69,39 +110,120 @@ fn date(ts: i64) -> String {
         .unwrap_or_default()
 }
 
+fn provider_name(l: Lang, a: &Account) -> String {
+    match &a.oauth {
+        Some(link) => Provider::parse(&link.provider)
+            .map_or("OAuth", Provider::label)
+            .to_string(),
+        None => l.t("Mot de passe", "Password").to_string(),
+    }
+}
+
+/// What a connection may do, in a few words.
+fn rights_summary(l: Lang, r: &Rights) -> String {
+    if r.is_full() {
+        return l.t("Accès complet", "Full access").into();
+    }
+    let names: Vec<&str> = r
+        .areas
+        .iter()
+        .map(|a| match a.as_str() {
+            "mail" => l.t("courrier", "mail"),
+            "send" => l.t("envoi", "sending"),
+            "calendar" => l.t("agendas et tâches", "calendars and tasks"),
+            "contacts" => l.t("contacts", "contacts"),
+            _ => "?",
+        })
+        .collect();
+    let areas = if names.is_empty() {
+        l.t("rien", "nothing").to_string()
+    } else {
+        names.join(", ")
+    };
+    let ro = if r.read_only {
+        l.t(", lecture seule", ", read only")
+    } else {
+        ""
+    };
+    let boxes = if r.accounts.is_empty() {
+        l.t("toutes les boîtes", "all mailboxes").to_string()
+    } else {
+        tr!(l, "{} boîte(s)", "{} mailbox(es)", r.accounts.len())
+    };
+    tr!(
+        l,
+        "Accès limité : {areas}{ro} ; {boxes}",
+        "Limited access: {areas}{ro}; {boxes}"
+    )
+}
+
 /// The rights part of a form: areas, read only, mailboxes. The same names serve the consent page, the edit form of a
-/// connection and the key form, and `rights_from_form` reads them back.
-pub fn rights_fields(r: &Rights, accounts: &[Account]) -> String {
+/// connection and the key form, and `rights_from_form` reads them back. It is shown in the advanced settings only: a
+/// new connection has full access unless its owner restricts it here.
+pub fn rights_fields(l: Lang, r: &Rights, accounts: &[Account]) -> String {
     let rows = [
-        ("mail", "Mail", "read, search and sort mails and folders", ""),
+        (
+            "mail",
+            l.t("Courrier", "Mail"),
+            l.t(
+                "lire, chercher et classer les mails et les dossiers",
+                "read, search and sort mails and folders",
+            ),
+            "",
+        ),
         (
             "send",
-            "Send mail",
-            "send, reply, forward, send drafts, send invitations",
+            l.t("Envoi de mail", "Send mail"),
+            l.t(
+                "envoyer, répondre, transférer, envoyer des brouillons et des invitations",
+                "send, reply, forward, send drafts, send invitations",
+            ),
             " needsw",
         ),
-        ("calendar", "Calendars and tasks", "events, free slots, tasks", ""),
-        ("contacts", "Contacts", "contacts, groups, birthdays", ""),
+        (
+            "calendar",
+            l.t("Agendas et tâches", "Calendars and tasks"),
+            l.t("événements, créneaux libres, tâches", "events, free slots, tasks"),
+            "",
+        ),
+        (
+            "contacts",
+            l.t("Contacts", "Contacts"),
+            l.t("contacts, groupes, anniversaires", "contacts, groups, birthdays"),
+            "",
+        ),
     ];
-    let mut h = String::new();
+    let mut h = format!(
+        "<p class=hint>{}</p>",
+        l.t(
+            "Par défaut, une connexion a tous les droits : c'est l'assistant qui autorise ou interdit chaque outil de son côté. Décochez pour restreindre celle-ci.",
+            "By default a connection has every right: the assistant allows or refuses each tool on its side. Untick to restrict this one.",
+        )
+    );
     for (k, name, desc, class) in rows {
         h.push_str(&format!(
-            "<p class=\"tight{class}\"><label><input type=checkbox name=area_{k} value=1{}> <b>{name}</b> <span class=mute>{desc}{}</span></label></p>",
+            "<label class=\"check{class}\"><input type=checkbox name=area_{k} value=1{}><span><b>{name}</b><span class=mute>{desc}</span></span></label>",
             if r.areas.iter().any(|a| a == k) { " checked" } else { "" },
-            if k == "send" { " (not with read only)" } else { "" },
         ));
     }
     h.push_str(&format!(
-        "<p class=tight><label><input type=checkbox name=readonly value=1{}> <b>Read only</b> <span class=mute>it can look, never change or send</span></label></p>",
-        if r.read_only { " checked" } else { "" }
+        "<label class=check><input type=checkbox name=readonly value=1{}><span><b>{}</b><span class=mute>{}</span></span></label>",
+        if r.read_only { " checked" } else { "" },
+        l.t("Lecture seule", "Read only"),
+        l.t(
+            "peut consulter, ne modifie ni n'envoie rien (l'envoi est alors coupé)",
+            "can look, never change or send (sending is then off)"
+        ),
     ));
     h.push_str(&format!(
-        "<p class=tight><label><input type=checkbox name=all value=1{}> <b>All mailboxes</b>, those added later included</label></p>",
-        if r.accounts.is_empty() { " checked" } else { "" }
+        "<label class=check><input type=checkbox name=all value=1{}><span><b>{}</b><span class=mute>{}</span></span></label>",
+        if r.accounts.is_empty() { " checked" } else { "" },
+        l.t("Toutes les boîtes", "All mailboxes"),
+        l.t("y compris celles ajoutées plus tard", "those added later included"),
     ));
     for a in accounts {
         h.push_str(&format!(
-            "<p class=\"tight sub\"><label><input type=checkbox name=\"acct_{}\" value=1{}> {} <span class=mute>{}</span></label></p>",
+            "<label class=\"check sub\"><input type=checkbox name=\"acct_{}\" value=1{}><span>{} <span class=mute>{}</span></span></label>",
             html_escape(&a.id),
             if r.accounts.contains(&a.id) { " checked" } else { "" },
             html_escape(&a.label),
@@ -111,7 +233,7 @@ pub fn rights_fields(r: &Rights, accounts: &[Account]) -> String {
     h
 }
 
-pub fn rights_from_form(q: &std::collections::HashMap<String, String>, accounts: &[Account]) -> Result<Rights, String> {
+pub fn rights_from_form(l: Lang, q: &HashMap<String, String>, accounts: &[Account]) -> Result<Rights, String> {
     let read_only = q.contains_key("readonly");
     let areas: Vec<String> = AREAS
         .iter()
@@ -126,7 +248,12 @@ pub fn rights_from_form(q: &std::collections::HashMap<String, String>, accounts:
         .map(|a| a.id.clone())
         .collect();
     if areas.is_empty() || (!all && chosen.is_empty()) {
-        return Err("Tick at least one area and one mailbox: without them the assistant gets nothing.".into());
+        return Err(l
+            .t(
+                "Cochez au moins un domaine et une boîte : sans cela l'assistant n'obtient rien.",
+                "Tick at least one area and one mailbox: without them the assistant gets nothing.",
+            )
+            .into());
     }
     Ok(Rights {
         areas,
@@ -135,140 +262,280 @@ pub fn rights_from_form(q: &std::collections::HashMap<String, String>, accounts:
     })
 }
 
-fn dashboard(app: &App, req: &Req, person: &str, note: &str, secret: Option<String>) -> Resp {
+/// The advanced settings of a form of rights.
+fn advanced_rights(l: Lang, r: &Rights, accounts: &[Account]) -> String {
+    format!(
+        "<details class=adv><summary>{}</summary>{}</details>",
+        l.t("Réglages avancés", "Advanced settings"),
+        rights_fields(l, r, accounts)
+    )
+}
+
+/// What the page shows above the list of mailboxes after an action.
+#[derive(Default)]
+struct Banner {
+    text: String,
+    /// "ok", "err" or "" (neutral).
+    kind: &'static str,
+    /// Ready-made html (a test result, a secret shown once).
+    extra: String,
+}
+
+impl Banner {
+    fn note(text: &str, kind: &'static str) -> Banner {
+        Banner {
+            text: text.into(),
+            kind,
+            extra: String::new(),
+        }
+    }
+
+    fn extra(html: String) -> Banner {
+        Banner {
+            extra: html,
+            ..Banner::default()
+        }
+    }
+}
+
+/// The card of one mailbox: what it is, whether it works, and what can be done with it.
+fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
+    let needs_reconnect = a.oauth.as_ref().is_some_and(|o| o.needs_reconnect);
+    let state = if needs_reconnect {
+        format!(
+            "<span class=\"badge bad\">{}</span>",
+            l.t("À reconnecter", "To reconnect")
+        )
+    } else {
+        "<span class=\"badge ok\">OK</span>".to_string()
+    };
+    let id = html_escape(&a.id);
+    let mut h = format!(
+        "<section class=card id=\"box-{id}\"><div class=head><div><div class=title>{}</div><div class=addr>{}</div></div><div>{state}</div></div>\
+         <dl class=facts><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>",
+        html_escape(&a.label),
+        html_escape(&a.user),
+        l.t("Connexion", "Sign-in"),
+        html_escape(&provider_name(l, a)),
+        l.t("État", "Status"),
+        if needs_reconnect {
+            l.t(
+                "À reconnecter : le fournisseur n'accepte plus la connexion enregistrée.",
+                "To reconnect: the provider no longer accepts the saved sign-in.",
+            )
+        } else {
+            l.t("OK", "OK")
+        },
+    );
+    if !with_actions {
+        return h;
+    }
+    h.push_str("<div class=actions>");
+    if needs_reconnect && let Some(link) = &a.oauth {
+        h.push_str(&format!(
+            "<form method=post action=connect/start target=_blank><input type=hidden name=provider value=\"{}\"><input type=hidden name=reconnect value=\"{id}\"><input type=hidden name=login_hint value=\"{}\"><button>{}</button></form>",
+            html_escape(&link.provider),
+            html_escape(&a.user),
+            l.t("Reconnecter", "Reconnect"),
+        ));
+    }
+    h.push_str(&format!(
+        "<form method=post action=accounts/test><input type=hidden name=id value=\"{id}\"><button class=plain>{}</button></form>",
+        l.t("Tester", "Test")
+    ));
+    if a.from_options {
+        h.push_str(&format!(
+            "</div><p class=hint>{}</p>",
+            l.t(
+                "Définie dans la configuration de l'add-on : modifiable là-bas",
+                "Defined in the add-on configuration: edit it there",
+            )
+        ));
+    } else {
+        h.push_str(&format!(
+            "<form method=post action=accounts/remove><input type=hidden name=id value=\"{id}\"><button class=\"plain danger\">{}</button></form></div>",
+            l.t("Supprimer", "Delete")
+        ));
+    }
+    h.push_str("</section>");
+    h
+}
+
+/// The first step of adding a mailbox: the address.
+fn add_card(l: Lang) -> String {
+    format!(
+        "<section class=card><div class=title>{}</div>\
+         <form method=post action=accounts/detect><label for=email>{}</label>\
+         <input type=email id=email name=email required autocomplete=email inputmode=email autocapitalize=none spellcheck=false placeholder=\"vous@example.com\">\
+         <p class=hint>{}</p><div class=actions><button>{}</button></div></form></section>",
+        l.t("Ajouter une boîte", "Add a mailbox"),
+        l.t("Adresse mail", "Email address"),
+        l.t(
+            "Le serveur reconnaît le fournisseur (Gmail, Outlook, autre) et vous propose la bonne connexion.",
+            "The server recognises the provider (Gmail, Outlook, other) and offers the right way to sign in.",
+        ),
+        l.t("Continuer", "Continue"),
+    )
+}
+
+fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
+    let l = Lang::of(req);
     let cfg = &app.cfg;
     let mut h = format!(
-        "<h1>Mail for assistants</h1><p class=mute>Signed in as <b>{}</b>.</p>{}",
-        html_escape(person),
-        note_box(note)
+        "<h1>{}</h1><p class=mute>{}</p>{}{}",
+        l.t("Boîtes mail des assistants", "Mail for assistants"),
+        tr!(
+            l,
+            "Connecté en tant que <b>{}</b>. Les assistants (Claude…) lisent et écrivent dans ces boîtes.",
+            "Signed in as <b>{}</b>. Assistants (Claude…) read and write in these mailboxes.",
+            html_escape(person)
+        ),
+        note_box(&banner.text, banner.kind),
+        banner.extra
     );
-    if let Some(s) = secret {
-        h.push_str(&s);
-    }
 
     // Mailboxes.
-    h.push_str("<h2>Your mailboxes</h2>");
+    h.push_str(&format!("<h2>{}</h2>", l.t("Vos boîtes", "Your mailboxes")));
     let mine = app.store.accounts_of(person);
     if mine.is_empty() {
-        h.push_str("<section class=mute>No mailbox yet. Add one below.</section>");
+        h.push_str(&format!(
+            "<section class=\"card mute\">{}</section>",
+            l.t(
+                "Aucune boîte pour l'instant. Ajoutez-en une ci-dessous.",
+                "No mailbox yet. Add one below."
+            )
+        ));
     }
     for a in &mine {
-        let actions = if a.from_options {
-            "<span class=mute>set in the add-on options</span>".to_string()
-        } else {
-            format!(
-                "<form method=post action=accounts/remove><input type=hidden name=id value=\"{id}\"><label><input type=checkbox name=confirm value=1 required> sure</label><button class='plain danger'>Remove</button></form>",
-                id = html_escape(&a.id)
-            )
-        };
-        let (kind, reconnect) = match &a.oauth {
-            Some(l) => (
-                format!(
-                    " · {} sign-in",
-                    Provider::parse(&l.provider).map_or("OAuth", Provider::label)
-                ),
-                if l.needs_reconnect {
-                    format!(
-                        "<p class=bad><b>To reconnect.</b> The provider no longer accepts the saved sign-in. \
-                         <form method=post action=connect/start target=_blank><input type=hidden name=provider value=\"{}\"><input type=hidden name=reconnect value=\"{id}\"><button>Reconnect</button></form></p>",
-                        html_escape(&l.provider),
-                        id = html_escape(&a.id)
-                    )
-                } else {
-                    String::new()
-                },
+        h.push_str(&mailbox_card(l, a, true));
+    }
+    if mine.len() < MAX_MAILBOXES {
+        h.push_str(&add_card(l));
+        h.push_str(&format!(
+            "<details class=adv><summary>{}</summary><p class=hint>{}</p><p><span class=code>{}</span></p>{}</details>",
+            l.t("Aide pour Google et Microsoft", "Help for Google and Microsoft"),
+            l.t(
+                "Cette adresse doit être déclarée telle quelle comme URI de redirection de l'application (voir la documentation de l'add-on).",
+                "It must be declared exactly like this as the redirect URI of the application (see the add-on documentation).",
             ),
-            None => (String::new(), String::new()),
-        };
-        h.push_str(&format!(
-            "<section><div class=row><div><b>{}</b> <span class=mute>{}{kind} · id <code>{}</code></span></div><div class=row>\
-             <form method=post action=accounts/test><input type=hidden name=id value=\"{id}\"><button class=plain>Test</button></form>{actions}</div></div>{reconnect}</section>",
-            html_escape(&a.label),
-            html_escape(&a.user),
-            html_escape(&a.id),
-            id = html_escape(&a.id),
+            html_escape(&cfg.redirect_uri()),
+            paste_form(l),
         ));
-    }
-    if mine.len() < MAX_MAILBOXES {
+    } else {
         h.push_str(&format!(
-            "<section><b>Add a mailbox</b><form method=post action=accounts/add>\
-             <label>Name <input type=text name=label placeholder=\"Home, Work…\" required maxlength=60></label>\
-             <label>Address <input type=email name=user required></label>\
-             <label>Password <input type=password name=password autocomplete=new-password required></label>\
-             <p class=mute>An application password if the provider has two-step verification.</p>\
-             <details><summary>Servers and options</summary>\
-             <label>Name shown in sent mail <input type=text name=display_name></label>\
-             <label>IMAP server <input type=text name=imap_host placeholder=\"{ih}\"></label>\
-             <label>IMAP port <input type=text name=imap_port placeholder=\"{ip}\" size=6></label>\
-             <label>SMTP server <input type=text name=smtp_host placeholder=\"{sh}\"></label>\
-             <label>SMTP port <input type=text name=smtp_port placeholder=\"{sp}\" size=6></label>\
-             <label>Calendar and contacts server (CalDAV/CardDAV) <input type=text name=dav_url placeholder=\"{dv}\"></label>\
-             <label>Time zone <input type=text name=timezone placeholder=\"{tz}\"></label></details>\
-             <button>Add and test</button></form></section>",
-            ih = html_escape(&cfg.defaults.imap_host),
-            ip = cfg.defaults.imap_port,
-            sh = html_escape(&cfg.defaults.smtp_host),
-            sp = cfg.defaults.smtp_port,
-            dv = html_escape(&cfg.defaults.dav_url),
-            tz = cfg.timezone,
+            "<p class=hint>{}</p>",
+            tr!(
+                l,
+                "Maximum atteint : {MAX_MAILBOXES} boîtes.",
+                "Limit reached: {MAX_MAILBOXES} mailboxes."
+            )
         ));
-    }
-
-    if mine.len() < MAX_MAILBOXES {
-        h.push_str(&connect_section(app));
     }
 
     // Connections.
-    h.push_str("<h2>Connections</h2>");
+    h.push_str(&format!(
+        "<h2>{}</h2>",
+        l.t("Assistants connectés", "Connected assistants")
+    ));
     let conns = app.store.connections_of(person, app.is_admin(person));
     if conns.is_empty() {
-        h.push_str("<section class=mute>No assistant is connected.</section>");
+        h.push_str(&format!(
+            "<section class=\"card mute\">{}</section>",
+            l.t("Aucun assistant n'est connecté.", "No assistant is connected.")
+        ));
     }
     for c in conns {
-        let owner = if c.person == person {
-            String::new()
-        } else {
-            format!(" · of {}", html_escape(&c.person))
-        };
-        let theirs = app.store.accounts_of(&c.person);
-        h.push_str(&format!(
-            "<section><div class=row><div><b>{}</b>{owner}<br><span class=mute>{} · since {} · used {}</span></div>\
-             <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><label><input type=checkbox name=confirm value=1 required> sure</label><button class=danger>Revoke</button></form></div>\
-             <details><summary>Change what it may do</summary><form method=post action=connections/update><input type=hidden name=id value=\"{id}\">{fields}<button>Save</button></form></details></section>",
-            html_escape(&c.client_name),
-            html_escape(&c.rights.summary()),
-            date(c.created),
-            ago(c.last_used),
-            id = html_escape(&c.id),
-            fields = rights_fields(&c.rights, &theirs),
-        ));
+        h.push_str(&connection_card(app, l, person, &c));
     }
 
     // Claude on the web.
     let url = if cfg.public_url().is_empty() {
-        "(set public_url in the options)".to_string()
+        l.t(
+            "(renseignez public_url dans les options)",
+            "(set public_url in the options)",
+        )
+        .to_string()
     } else {
         format!("{}/mcp/{person}", cfg.public_url())
     };
     h.push_str(&format!(
-        "<h2>Connect Claude on the web</h2><section><p>In Claude, add a custom connector with this address:</p><span class=code>{}</span>\
-         <p>When Claude asks you to sign in, a page opens where you type an invitation code, then choose what it may do.</p>\
-         <form method=post action=invite><button>Make an invitation code</button></form>{}</section>",
+        "<h2>{}</h2><section class=card><p>{}</p><span class=code>{}</span><p>{}</p>\
+         <form method=post action=invite><div class=actions><button>{}</button></div></form>{}</section>",
+        l.t("Connecter Claude sur le web", "Connect Claude on the web"),
+        l.t(
+            "Dans Claude, ajoutez un connecteur personnalisé avec cette adresse :",
+            "In Claude, add a custom connector with this address:"
+        ),
         html_escape(&url),
-        if cfg.consent_url().is_empty() { String::new() } else { format!("<p class=mute>This page, from your private network: {}</p>", html_escape(&cfg.consent_url())) }
+        l.t(
+            "Quand Claude demande de se connecter, une page s'ouvre où l'on saisit un code d'invitation. L'accès est complet par défaut ; les restrictions sont dans les réglages avancés de cette page.",
+            "When Claude asks you to sign in, a page opens where you type an invitation code. Access is full by default; restrictions are in the advanced settings of that page.",
+        ),
+        l.t("Créer un code d'invitation", "Make an invitation code"),
+        if cfg.consent_url().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=hint>{}</p>",
+                tr!(
+                    l,
+                    "Cette page, depuis votre réseau privé : {}",
+                    "This page, from your private network: {}",
+                    html_escape(&cfg.consent_url())
+                )
+            )
+        }
     ));
 
     // Keys.
     h.push_str(&format!(
-        "<h2>Keys for local tools</h2><section><p class=mute>For a tool that cannot sign in (a script, a command-line assistant): a key it sends as <code>Authorization: Bearer …</code>. It does not expire; revoke it above.</p>\
-         <form method=post action=keys/create><label>Name <input type=text name=name required maxlength=60></label>{}<button>Make a key</button></form></section>",
-        rights_fields(
-            &Rights { areas: vec!["mail".into(), "calendar".into(), "contacts".into()], read_only: false, accounts: vec![] },
-            &mine
-        )
+        "<h2>{}</h2><section class=card><p class=mute>{}</p>\
+         <form method=post action=keys/create><label for=keyname>{}</label><input type=text id=keyname name=name required maxlength=60>{}\
+         <div class=actions><button>{}</button></div></form></section>",
+        l.t("Clés pour outils locaux", "Keys for local tools"),
+        l.t(
+            "Pour un outil qui ne peut pas se connecter (script, assistant en ligne de commande) : une clé envoyée en en-tête Authorization: Bearer. Elle n'expire pas ; révoquez-la plus haut.",
+            "For a tool that cannot sign in (a script, a command-line assistant): a key it sends as Authorization: Bearer. It does not expire; revoke it above.",
+        ),
+        l.t("Nom", "Name"),
+        advanced_rights(l, &Rights::all(), &mine),
+        l.t("Créer une clé", "Make a key"),
     ));
-    // The forms of this page post to itself; the sign-in buttons are sent on to the two providers only.
-    Resp::html(200, shell("Mail for assistants", &absolute(&h, &prefix(req)))).with_form_action(FORM_ACTION)
+    html(l, l.t("Boîtes mail des assistants", "Mail for assistants"), &h, req)
+}
+
+fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
+    let owner = if c.person == person {
+        String::new()
+    } else {
+        tr!(l, " · de {}", " · of {}", html_escape(&c.person))
+    };
+    let badge = if c.rights.is_full() {
+        String::new()
+    } else {
+        format!(" <span class=badge>{}</span>", l.t("Restreint", "Restricted"))
+    };
+    let id = html_escape(&c.id);
+    format!(
+        "<section class=card><div class=head><div><div class=title>{}{badge}</div><div class=addr>{}{owner}</div>\
+         <div class=hint>{}</div></div>\
+         <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><button class=\"plain danger\">{}</button></form></div>\
+         <details class=adv><summary>{}</summary><form method=post action=connections/update><input type=hidden name=id value=\"{id}\">{}\
+         <div class=actions><button>{}</button></div></form></details></section>",
+        html_escape(&c.client_name),
+        html_escape(&rights_summary(l, &c.rights)),
+        tr!(
+            l,
+            "depuis le {} · utilisée {}",
+            "since {} · used {}",
+            date(c.created),
+            ago(l, c.last_used)
+        ),
+        l.t("Révoquer", "Revoke"),
+        l.t("Réglages avancés", "Advanced settings"),
+        rights_fields(l, &c.rights, &app.store.accounts_of(&c.person)),
+        l.t("Enregistrer", "Save"),
+    )
 }
 
 /// The address of the page as the browser sees it: Home Assistant ingress serves it under a prefix it names in a header.
@@ -285,12 +552,14 @@ fn prefix(req: &Req) -> String {
 fn absolute(html: &str, prefix: &str) -> String {
     let mut out = html.to_string();
     for a in [
+        "accounts/detect",
         "accounts/remove",
         "accounts/test",
         "accounts/add",
         "connect/start",
         "connect/paste",
         "connections/revoke",
+        "connections/update",
         "keys/create",
         "invite",
     ] {
@@ -300,37 +569,215 @@ fn absolute(html: &str, prefix: &str) -> String {
     out
 }
 
-/// Add a Google or Microsoft account. The sign-in opens in a tab of its own (the providers refuse to be framed, and the
-/// page may be shown inside Home Assistant); the field to paste the address of that tab is always shown.
-fn connect_section(app: &App) -> String {
-    let mut h = String::from("<section><b>Add a Google or Microsoft account</b>");
-    let mut buttons = String::new();
-    for p in [Provider::Google, Provider::Microsoft] {
-        if app.cfg.oauth_client(p).is_some() {
-            buttons.push_str(&format!(
-                "<form method=post action=connect/start target=_blank><input type=hidden name=provider value={}><button>Add a {} account</button></form>",
-                p.as_str(),
-                p.label()
+// ---- adding a mailbox, step two ----
+
+/// What the second step shows: the address, who runs it, and the values of the form to fill.
+struct AddView<'a> {
+    email: &'a str,
+    kind: Kind,
+    /// Values of the form (the label, the servers…), found or typed.
+    values: HashMap<String, String>,
+    /// Where the servers came from; `None`: not found, the add-on defaults are shown to check.
+    source: Option<Source>,
+    note: String,
+}
+
+fn value(v: &AddView, k: &str) -> String {
+    html_escape(v.values.get(k).map_or("", String::as_str))
+}
+
+fn add_step(app: &App, req: &Req, l: Lang, v: &AddView) -> Resp {
+    let email = html_escape(v.email);
+    let mut h = format!(
+        "<h1>{}</h1>{}<section class=card><div class=head><div><div class=hint>{}</div><div class=title>{email}</div></div>\
+         <a class=\"btn plain\" href=\"{}/\">{}</a></div>",
+        l.t("Ajouter une boîte", "Add a mailbox"),
+        v.note,
+        l.t("Adresse mail", "Email address"),
+        prefix(req),
+        l.t("Changer d'adresse", "Change address"),
+    );
+    let label = format!(
+        "<label for=label>{} <span class=mute>({})</span></label><input type=text id=label name=label maxlength=60 value=\"{}\" placeholder=\"{email}\">\
+         <p class=hint>{}</p>",
+        l.t("Nom de la boîte", "Mailbox name"),
+        l.t("facultatif", "optional"),
+        value(v, "label"),
+        l.t("Par défaut, l'adresse.", "The address by default."),
+    );
+    match v.kind {
+        Kind::Google | Kind::Microsoft => {
+            let p = if v.kind == Kind::Google {
+                Provider::Google
+            } else {
+                Provider::Microsoft
+            };
+            h.push_str(&format!(
+                "<p>{}</p>",
+                tr!(
+                    l,
+                    "Cette adresse est gérée par <b>{}</b>. La connexion se fait sur le site du fournisseur : mailCP ne voit jamais votre mot de passe.",
+                    "This address is run by <b>{}</b>. You sign in on the provider's site: mailCP never sees your password.",
+                    p.label()
+                )
             ));
-        } else {
-            buttons.push_str(&format!("<p class=mute>{}.</p>", html_escape(&auth::not_configured(p))));
+            if app.cfg.oauth_client(p).is_some() {
+                h.push_str(&format!(
+                    "<form method=post action=connect/start target=_blank><input type=hidden name=provider value={}>\
+                     <input type=hidden name=login_hint value=\"{email}\">{label}\
+                     <div class=actions><button>{}</button></div></form>\
+                     <p class=hint>{}</p>",
+                    p.as_str(),
+                    tr!(l, "Se connecter avec {}", "Sign in with {}", p.label()),
+                    l.t(
+                        "La connexion s'ouvre dans un nouvel onglet. Une fois terminée, revenez ici : si cet onglet ne se met pas à jour, collez ci-dessous l'adresse de l'autre onglet.",
+                        "The sign-in opens in a new tab. When it is done, come back here: if this tab does not update, paste the address of the other tab below.",
+                    ),
+                ));
+                h.push_str(&paste_form(l));
+            } else {
+                h.push_str(&format!(
+                    "<div class=\"note err\">{}</div>",
+                    html_escape(&auth::not_configured_in(p, l))
+                ));
+            }
+        }
+        Kind::Other => {
+            let found = match v.source {
+                Some(Source::Typed) => format!(
+                    "<p class=hint>{}</p>",
+                    tr!(
+                        l,
+                        "Serveurs : {} (réception), {} (envoi).",
+                        "Servers: {} (incoming), {} (outgoing).",
+                        value(v, "imap_host"),
+                        value(v, "smtp_host")
+                    )
+                ),
+                Some(_) => format!(
+                    "<p class=hint>{}</p>",
+                    tr!(
+                        l,
+                        "Serveurs trouvés automatiquement : {} (réception), {} (envoi).",
+                        "Servers found automatically: {} (incoming), {} (outgoing).",
+                        value(v, "imap_host"),
+                        value(v, "smtp_host")
+                    )
+                ),
+                None => format!(
+                    "<div class=\"note err\">{}</div>",
+                    l.t(
+                        "Les serveurs de ce fournisseur n'ont pas été trouvés. Vérifiez-les dans les réglages avancés ci-dessous (ce sont ceux par défaut de l'add-on).",
+                        "This provider's servers were not found. Check them in the advanced settings below (they are the add-on defaults).",
+                    )
+                ),
+            };
+            let d = &app.cfg.defaults;
+            h.push_str(&format!(
+                "<p>{}</p>{found}<form method=post action=accounts/add><input type=hidden name=user value=\"{email}\">\
+                 <label for=password>{}</label><input type=password id=password name=password autocomplete=new-password required>\
+                 <p class=hint>{}</p>{label}\
+                 <details class=adv{}><summary>{}</summary>\
+                 <label for=imap_host>{}</label><div class=grid><div><input type=text id=imap_host name=imap_host value=\"{}\" placeholder=\"{}\" autocapitalize=none></div>\
+                 <div><input type=text name=imap_port aria-label=\"{}\" inputmode=numeric value=\"{}\" placeholder=\"{}\"></div></div>\
+                 <label for=smtp_host>{}</label><div class=grid><div><input type=text id=smtp_host name=smtp_host value=\"{}\" placeholder=\"{}\" autocapitalize=none></div>\
+                 <div><input type=text name=smtp_port aria-label=\"{}\" inputmode=numeric value=\"{}\" placeholder=\"{}\"></div></div>\
+                 <label for=dav_url>{}</label><input type=text id=dav_url name=dav_url value=\"{}\" placeholder=\"{}\" autocapitalize=none>\
+                 <label for=display_name>{}</label><input type=text id=display_name name=display_name value=\"{}\">\
+                 <label for=timezone>{}</label><input type=text id=timezone name=timezone value=\"{}\" placeholder=\"{}\"></details>\
+                 <div class=actions><button>{}</button></div></form>",
+                l.t(
+                    "Cette adresse se connecte avec un mot de passe.",
+                    "This address signs in with a password.",
+                ),
+                l.t("Mot de passe", "Password"),
+                l.t(
+                    "Utilisez un mot de passe d'application si la validation en deux étapes est active.",
+                    "Use an application password if two-step verification is on.",
+                ),
+                if matches!(v.source, None | Some(Source::Typed)) { " open" } else { "" },
+                l.t("Réglages avancés", "Advanced settings"),
+                l.t("Serveur IMAP (réception)", "IMAP server (incoming)"),
+                value(v, "imap_host"),
+                html_escape(&d.imap_host),
+                l.t("Port IMAP", "IMAP port"),
+                value(v, "imap_port"),
+                d.imap_port,
+                l.t("Serveur SMTP (envoi)", "SMTP server (outgoing)"),
+                value(v, "smtp_host"),
+                html_escape(&d.smtp_host),
+                l.t("Port SMTP", "SMTP port"),
+                value(v, "smtp_port"),
+                d.smtp_port,
+                l.t(
+                    "Serveur d'agendas et de contacts (CalDAV/CardDAV)",
+                    "Calendar and contacts server (CalDAV/CardDAV)"
+                ),
+                value(v, "dav_url"),
+                html_escape(&d.dav_url),
+                l.t("Nom affiché dans les mails envoyés", "Name shown in sent mail"),
+                value(v, "display_name"),
+                l.t("Fuseau horaire", "Time zone"),
+                value(v, "timezone"),
+                app.cfg.timezone,
+                l.t("Ajouter et tester", "Add and test"),
+            ));
         }
     }
-    h.push_str(&format!("<div class=row>{buttons}</div>"));
-    h.push_str(
-        "<p class=mute>The sign-in opens in a new tab. After signing in, copy the address of the tab and paste it here. \
-         (If the new tab shows this page again, nothing more is needed.)</p>\
-         <form method=post action=connect/paste><label>Address of the tab after the sign-in \
-         <input type=text name=url autocomplete=off placeholder=\"https://…/connect/callback?code=…&state=…\"></label>\
-         <button>Finish adding the account</button></form>",
-    );
-    h.push_str(&format!(
-        "<details><summary>Address to declare at Google and Microsoft</summary><p><span class=code>{}</span></p>\
-         <p class=mute>It must be declared exactly like this as the redirect URI of the application (see the add-on documentation).</p></details></section>",
-        html_escape(&app.cfg.redirect_uri())
-    ));
-    h
+    h.push_str("</section>");
+    html(l, l.t("Ajouter une boîte", "Add a mailbox"), &h, req)
 }
+
+/// The field to paste the address of the sign-in tab into, for when the page cannot be told that it ended.
+fn paste_form(l: Lang) -> String {
+    format!(
+        "<details class=adv><summary>{}</summary><form method=post action=connect/paste><label for=url>{}</label>\
+         <input type=text id=url name=url autocomplete=off placeholder=\"https://…/connect/callback?code=…&amp;state=…\">\
+         <div class=actions><button class=plain>{}</button></div></form></details>",
+        l.t("Terminer la connexion à la main", "Finish the sign-in by hand"),
+        l.t(
+            "Adresse de l'onglet après la connexion",
+            "Address of the tab after the sign-in"
+        ),
+        l.t("Terminer l'ajout", "Finish adding"),
+    )
+}
+
+// ---- confirming a deletion ----
+
+/// What a page of confirmation says and posts.
+struct Confirm<'a> {
+    /// The card of the thing, as html.
+    card: &'a str,
+    question: &'a str,
+    detail: &'a str,
+    /// The form address (relative) and the id it posts.
+    action: &'a str,
+    id: &'a str,
+    button: &'a str,
+}
+
+/// The page that asks again before something is removed: a second button, the first only leads here.
+fn confirm_page(req: &Req, l: Lang, c: &Confirm) -> Resp {
+    let h = format!(
+        "<h1>{question}</h1><section class=\"card confirm\" role=alertdialog aria-labelledby=confirm-title aria-describedby=confirm-text>\
+         <div id=confirm-title class=hint>{}</div>{card}<p id=confirm-text>{detail}</p>\
+         <form method=post action={action}><input type=hidden name=id value=\"{}\"><input type=hidden name=confirm value=1>\
+         <div class=actions><button class=danger>{button}</button><a class=\"btn plain\" href=\"{}/\">{}</a></div></form></section>",
+        l.t("Cette action est définitive.", "This cannot be undone."),
+        html_escape(c.id),
+        prefix(req),
+        l.t("Annuler", "Cancel"),
+        question = c.question,
+        card = c.card,
+        detail = c.detail,
+        action = c.action,
+        button = c.button,
+    );
+    html(l, c.question, &h, req)
+}
+
+// ---- Google and Microsoft sign-ins ----
 
 /// Whether a mailbox address is one of the addresses the provider gave for the account (case does not matter).
 fn is_one_of(user: &str, emails: &[String]) -> bool {
@@ -341,6 +788,7 @@ fn is_one_of(user: &str, emails: &[String]) -> bool {
 /// account), or, for a new sign-in, a mailbox of the same provider with the same address. `emails` are all the addresses
 /// the provider knows the account by: a mailbox made with the sign-in name is recognised by `mail` and the other way round.
 fn known_account<'a>(
+    l: Lang,
     mine: &'a [Account],
     reconnect: Option<&str>,
     provider: &str,
@@ -348,14 +796,18 @@ fn known_account<'a>(
 ) -> Result<Option<&'a Account>, String> {
     match reconnect {
         Some(id) => {
-            let a = mine
-                .iter()
-                .find(|a| a.id == id && a.oauth.is_some())
-                .ok_or("The mailbox to reconnect no longer exists.")?;
+            let a = mine.iter().find(|a| a.id == id && a.oauth.is_some()).ok_or(l.t(
+                "La boîte à reconnecter n'existe plus.",
+                "The mailbox to reconnect no longer exists.",
+            ))?;
             if !is_one_of(&a.user, emails) {
-                return Err(format!(
+                return Err(tr!(
+                    l,
+                    "Vous vous êtes connecté avec {}, mais cette boîte est {}. Connectez-vous avec ce compte.",
                     "You signed in as {}, but this mailbox is {}. Sign in with that account.",
-                    emails.first().map_or("another account", String::as_str),
+                    emails
+                        .first()
+                        .map_or(l.t("un autre compte", "another account"), String::as_str),
                     a.user
                 ));
             }
@@ -363,7 +815,7 @@ fn known_account<'a>(
         }
         None => Ok(mine
             .iter()
-            .find(|a| a.oauth.as_ref().is_some_and(|l| l.provider == provider) && is_one_of(&a.user, emails))),
+            .find(|a| a.oauth.as_ref().is_some_and(|k| k.provider == provider) && is_one_of(&a.user, emails))),
     }
 }
 
@@ -371,6 +823,7 @@ fn known_account<'a>(
 /// created (or, when it is a known one, reconnected). Returns what to tell the person.
 fn finish_connect(
     app: &App,
+    l: Lang,
     person: &str,
     code: Option<String>,
     state: Option<String>,
@@ -390,33 +843,45 @@ fn finish_connect(
             "login_required",
         ];
         return Err(if KNOWN.contains(&e.as_str()) {
-            format!("The provider ended the sign-in ({e}).")
+            tr!(
+                l,
+                "Le fournisseur a interrompu la connexion ({e}).",
+                "The provider ended the sign-in ({e})."
+            )
         } else {
-            "The provider ended the sign-in.".to_string()
+            l.t(
+                "Le fournisseur a interrompu la connexion.",
+                "The provider ended the sign-in.",
+            )
+            .to_string()
         });
     }
     let (Some(code), Some(state)) = (code, state) else {
-        return Err(
-            "This address holds no sign-in code. Copy the whole address of the tab, once the sign-in is done.".into(),
-        );
+        return Err(l
+            .t(
+                "Cette adresse ne contient aucun code de connexion. Copiez l'adresse complète de l'onglet, une fois la connexion terminée.",
+                "This address holds no sign-in code. Copy the whole address of the tab, once the sign-in is done.",
+            )
+            .into());
     };
-    let flow = app
-        .flows
-        .take(&state, person)
-        .ok_or("This sign-in is unknown or has expired (it lasts 10 minutes and works once). Start it again.")?;
+    let flow = app.flows.take(&state, person).ok_or(l.t(
+        "Cette connexion est inconnue ou a expiré (elle dure 10 minutes et ne sert qu'une fois). Recommencez.",
+        "This sign-in is unknown or has expired (it lasts 10 minutes and works once). Start it again.",
+    ))?;
     let provider = flow.provider;
     let client = app
         .cfg
         .oauth_client(provider)
-        .ok_or_else(|| auth::not_configured(provider))?;
+        .ok_or_else(|| auth::not_configured_in(provider, l))?;
     let ep = provider.endpoints();
     let tokens =
         auth::exchange_code(&ep, &client, &app.cfg.redirect_uri(), &code, &flow.verifier).map_err(|e| e.message())?;
     let refresh = tokens.refresh_token.clone().ok_or_else(|| {
-        format!(
-            "{} sent no refresh token. Remove this application from the access of your {} account, then sign in again.",
-            provider.label(),
-            provider.label()
+        tr!(
+            l,
+            "{p} n'a pas envoyé de jeton de renouvellement. Retirez cette application de l'accès de votre compte {p}, puis reconnectez-vous.",
+            "{p} sent no refresh token. Remove this application from the access of your {p} account, then sign in again.",
+            p = provider.label()
         )
     })?;
     let emails = auth::account_emails(provider, &ep, &tokens.access_token)?;
@@ -427,7 +892,7 @@ fn finish_connect(
         needs_reconnect: false,
     };
     let mine = app.store.accounts_of(person);
-    let known = known_account(&mine, flow.reconnect.as_deref(), &link.provider, &emails)?.cloned();
+    let known = known_account(l, &mine, flow.reconnect.as_deref(), &link.provider, &emails)?.cloned();
     let reconnected = known.is_some();
     let account = match known {
         Some(mut a) => {
@@ -436,11 +901,12 @@ fn finish_connect(
         }
         None => {
             if mine.len() >= MAX_MAILBOXES {
-                return Err("Too many mailboxes.".into());
+                return Err(l.t("Trop de boîtes.", "Too many mailboxes.").into());
             }
+            let name = flow.label.trim();
             Account {
                 person: person.to_string(),
-                label: truncate(&email, 60),
+                label: truncate(if name.is_empty() { &email } else { name }, 60),
                 user: email.clone(),
                 oauth: Some(link),
                 ..Account::default()
@@ -448,60 +914,88 @@ fn finish_connect(
         }
     };
     let saved = app.store.put_account(account)?;
-    let test = check(&saved, app).unwrap_or_else(|e| format!("{}: added, but the test failed ({e})", saved.label));
-    Ok(format!(
-        "{} {}. {test} Its id is {}.",
-        if reconnected { "Reconnected" } else { "Added" },
-        email,
-        saved.id
+    let test = match check(&saved, app) {
+        Ok(c) => check_line(l, &c),
+        Err(e) => tr!(
+            l,
+            "ajoutée, mais le test a échoué ({e})",
+            "added, but the test failed ({e})"
+        ),
+    };
+    Ok(tr!(
+        l,
+        "{} : {email}. {test}",
+        "{} {email}. {test}",
+        if reconnected {
+            "Boîte reconnectée"
+        } else {
+            "Boîte ajoutée"
+        }
     ))
 }
 
 fn secret_box(title: &str, value: &str, hint: &str) -> String {
     format!(
-        "<section><b>{}</b><span class=code>{}</span><p class=mute>{}</p></section>",
+        "<section class=card><div class=title>{}</div><span class=code>{}</span><p class=hint>{}</p></section>",
         html_escape(title),
         html_escape(value),
         html_escape(hint)
     )
 }
 
-fn back(req: &Req, note: &str) -> Resp {
+fn back_kind(req: &Req, note: &str, kind: &str) -> Resp {
     Resp::redirect(&format!(
-        "{}/?note={}",
+        "{}/?note={}&k={kind}",
         prefix(req),
-        crate::util::percent_encode(&truncate(note, 200))
+        crate::util::percent_encode(&truncate(note, 300))
     ))
 }
 
-fn account_from_form(person: &str, f: &std::collections::HashMap<String, String>) -> Result<Account, String> {
+fn account_from_form(l: Lang, person: &str, f: &HashMap<String, String>) -> Result<Account, String> {
     let get = |k: &str| f.get(k).map(|s| s.trim().to_string()).unwrap_or_default();
     let port = |k: &str| -> Result<u16, String> {
         let v = get(k);
         if v.is_empty() {
             Ok(0)
         } else {
-            v.parse().map_err(|_| format!("{k} must be a number"))
+            v.parse()
+                .map_err(|_| tr!(l, "{k} doit être un nombre", "{k} must be a number"))
         }
     };
-    let (label, user, password) = (
-        get("label"),
-        get("user"),
-        f.get("password").cloned().unwrap_or_default(),
-    );
-    if label.is_empty() || user.is_empty() || password.is_empty() {
-        return Err("name, address and password are required".into());
+    let (user, password) = (get("user"), f.get("password").cloned().unwrap_or_default());
+    if user.is_empty() || password.is_empty() {
+        return Err(l
+            .t(
+                "L'adresse et le mot de passe sont nécessaires.",
+                "The address and the password are required.",
+            )
+            .into());
     }
-    if !user.contains('@') {
-        return Err("the address must look like name@domain".into());
+    if provider::domain_of(&user).is_none() {
+        return Err(l
+            .t(
+                "L'adresse doit ressembler à nom@domaine.",
+                "The address must look like name@domain.",
+            )
+            .into());
     }
+    // The name is optional: the address is used.
+    let label = match get("label") {
+        n if n.is_empty() => user.clone(),
+        n => n,
+    };
     let tz = get("timezone");
     if !tz.is_empty() && tz.parse::<chrono_tz::Tz>().is_err() {
-        return Err(format!("unknown time zone: {tz}"));
+        return Err(tr!(l, "fuseau horaire inconnu : {tz}", "unknown time zone: {tz}"));
     }
     let dav = get("dav_url");
     if !dav.is_empty() && !dav.starts_with("https://") {
-        return Err("the calendar and contacts server must be an https:// address".into());
+        return Err(l
+            .t(
+                "le serveur d'agendas et de contacts doit être une adresse https://",
+                "the calendar and contacts server must be an https:// address",
+            )
+            .into());
     }
     Ok(Account {
         id: String::new(),
@@ -521,25 +1015,86 @@ fn account_from_form(person: &str, f: &std::collections::HashMap<String, String>
     })
 }
 
+/// What a test found out.
+struct Check {
+    /// Signing in to the mail server.
+    mail: Result<(), String>,
+    /// How many calendars were found.
+    calendars: Result<usize, String>,
+}
+
 /// Tries to sign in to the mail server and to find the calendars: what the person needs to know before saving.
-fn check(a: &Account, app: &App) -> Result<String, String> {
+fn check(a: &Account, app: &App) -> Result<Check, String> {
     let mb = app.mailbox(a);
     if let Some(e) = &mb.setup_error {
         return Err(e.clone());
     }
-    Imap::connect(&mb.mail_login()?)?.logout();
-    let cal = match &mb.graph {
+    let mail = mb
+        .mail_login()
+        .and_then(|login| Imap::connect(&login))
+        .map(Imap::logout);
+    let calendars = match &mb.graph {
         Some(g) => g.calendars().map(|c| c.len()),
         None => mb.dav.calendars().map(|c| c.len()),
     };
-    let cal = match cal {
-        Ok(n) => format!("{n} calendar(s)"),
-        Err(e) => format!("calendars not reachable ({e})"),
+    Ok(Check { mail, calendars })
+}
+
+/// The result in one sentence, for the line shown after an addition.
+fn check_line(l: Lang, c: &Check) -> String {
+    let mail = match &c.mail {
+        Ok(()) => l.t("courrier OK", "mail OK").to_string(),
+        Err(e) => tr!(l, "courrier : échec ({e})", "mail: failed ({e})"),
     };
-    Ok(format!("{}: mail login works; {cal}.", a.label))
+    let cal = match &c.calendars {
+        Ok(n) => tr!(l, "{n} agenda(s)", "{n} calendar(s)"),
+        Err(e) => tr!(l, "agendas injoignables ({e})", "calendars not reachable ({e})"),
+    };
+    format!("{mail} ; {cal}.")
+}
+
+/// The result of a test, as a card a person can read: one line per thing tried.
+fn check_card(l: Lang, a: &Account, c: &Result<Check, String>) -> String {
+    let line = |ok: bool, text: String| {
+        format!(
+            "<li class={}><b>{}</b> {}</li>",
+            if ok { "ok" } else { "bad" },
+            if ok { l.t("OK", "OK") } else { l.t("Échec", "Failed") },
+            html_escape(&text)
+        )
+    };
+    let items = match c {
+        Err(e) => line(false, e.clone()),
+        Ok(c) => {
+            let mail = match &c.mail {
+                Ok(()) => line(
+                    true,
+                    l.t(
+                        "Réception du courrier : la connexion fonctionne.",
+                        "Mail: the login works.",
+                    )
+                    .into(),
+                ),
+                Err(e) => line(false, tr!(l, "Réception du courrier : {e}", "Mail: {e}")),
+            };
+            let cal = match &c.calendars {
+                Ok(n) => line(true, tr!(l, "Agendas : {n} trouvé(s).", "Calendars: {n} found.")),
+                Err(e) => line(
+                    false,
+                    tr!(l, "Agendas : injoignables ({e})", "Calendars: not reachable ({e})"),
+                ),
+            };
+            format!("{mail}{cal}")
+        }
+    };
+    format!(
+        "<section class=\"card result\" role=status><div class=title>{}</div><ul>{items}</ul></section>",
+        tr!(l, "Test de « {} »", "Test of “{}”", html_escape(&a.label))
+    )
 }
 
 pub fn handle(app: &App, req: &Req) -> Resp {
+    let l = Lang::of(req);
     // The page is never on the public address.
     let Some(person) = (match &req.origin {
         Origin::Public => return Resp::text(404, "not found"),
@@ -547,71 +1102,124 @@ pub fn handle(app: &App, req: &Req) -> Resp {
     }) else {
         return Resp::text(
             403,
-            "Your identity is not known here. For Tailscale, add your login to `tailnet_users` in the options.",
+            l.t(
+                "Votre identité n'est pas connue ici. Pour Tailscale, ajoutez votre identifiant à `tailnet_users` dans les options.",
+                "Your identity is not known here. For Tailscale, add your login to `tailnet_users` in the options.",
+            ),
         );
     };
     let path = req.path.trim_end_matches('/');
     if req.method == "GET" && path.is_empty() {
         let note = req.query.get("note").cloned().unwrap_or_default();
-        return dashboard(app, req, &person, &note, None);
+        let kind = match req.query.get("k").map(String::as_str) {
+            Some("ok") => "ok",
+            Some("err") => "err",
+            _ => "",
+        };
+        return dashboard(app, req, &person, &Banner::note(&note, kind));
     }
     // Where Google and Microsoft send the browser back to (through Tailscale serve); a state only this person holds.
     if req.method == "GET" && path == "/connect/callback" {
         let (code, state, error) = auth::parse_return(&format!("?{}", raw_query(req)));
-        return match finish_connect(app, &person, code, state, error) {
-            Ok(m) | Err(m) => back(req, &m),
+        return match finish_connect(app, l, &person, code, state, error) {
+            Ok(m) => back_kind(req, &m, "ok"),
+            Err(m) => back_kind(req, &m, "err"),
         };
     }
     if req.method != "POST" {
         return Resp::text(404, "not found");
     }
     if !crate::oauth::same_origin(req) {
-        return Resp::text(403, "This request did not come from the page.");
+        return Resp::text(
+            403,
+            l.t(
+                "Cette requête ne vient pas de la page.",
+                "This request did not come from the page.",
+            ),
+        );
     }
     let f = req.form();
     let id = f.get("id").map(String::as_str).unwrap_or("");
+    let err = |m: &str| back_kind(req, m, "err");
     match path {
-        "/accounts/add" => {
-            if app.store.accounts_of(&person).len() >= MAX_MAILBOXES {
-                return back(req, "Too many mailboxes.");
-            }
-            let a = match account_from_form(&person, &f) {
-                Ok(a) => a,
-                Err(e) => return back(req, &e),
-            };
-            match check(&a, app) {
-                Ok(msg) => match app.store.put_account(a) {
-                    Ok(saved) => back(req, &format!("Added. {msg} Its id is {}.", saved.id)),
-                    Err(e) => back(req, &e),
-                },
-                Err(e) => back(req, &format!("Not added: {e}")),
-            }
-        }
+        "/accounts/detect" => detect_step(app, req, l, &person, &f),
+        "/accounts/add" => add_mailbox(app, req, l, &person, &f),
         "/accounts/test" => match app.store.account(&person, id) {
-            Some(a) => match check(&a, app) {
-                Ok(m) => back(req, &m),
-                Err(e) => back(req, &format!("{}: {e}", a.label)),
+            Some(a) => {
+                let c = check(&a, app);
+                dashboard(app, req, &person, &Banner::extra(check_card(l, &a, &c)))
+            }
+            None => err(l.t("Boîte inconnue.", "Unknown mailbox.")),
+        },
+        "/accounts/remove" => match app.store.account(&person, id) {
+            None => err(l.t("Boîte inconnue.", "Unknown mailbox.")),
+            Some(a) if a.from_options => err(l.t(
+                "Cette boîte est définie dans la configuration de l'add-on : modifiez-la là-bas.",
+                "This mailbox is defined in the add-on configuration: edit it there.",
+            )),
+            Some(a) if !f.contains_key("confirm") => confirm_page(
+                req,
+                l,
+                &Confirm {
+                    card: &mailbox_card(l, &a, false),
+                    question: l.t("Supprimer cette boîte ?", "Delete this mailbox?"),
+                    detail: &html_escape(&tr!(
+                        l,
+                        "La boîte « {} » sera retirée de ce serveur : les assistants n'y auront plus accès. Vos mails, agendas et contacts chez le fournisseur ne sont pas supprimés.{}",
+                        "The mailbox “{}” will be removed from this server: assistants lose access to it. Your mails, calendars and contacts at the provider are not deleted.{}",
+                        a.label,
+                        if a.oauth.is_some() {
+                            l.t(
+                                " L'autorisation donnée à mailCP reste visible dans votre compte Google ou Microsoft : vous pouvez l'y retirer aussi.",
+                                " The permission given to mailCP stays visible in your Google or Microsoft account: you can remove it there too.",
+                            )
+                        } else {
+                            ""
+                        }
+                    )),
+                    action: "accounts/remove",
+                    id: &a.id,
+                    button: l.t("Confirmer la suppression", "Confirm deletion"),
+                },
+            ),
+            Some(_) => match app.store.remove_account(&person, id) {
+                Ok(true) => back_kind(req, l.t("Boîte supprimée.", "Mailbox deleted."), "ok"),
+                Ok(false) => err(l.t(
+                    "Cette boîte ne peut pas être supprimée ici.",
+                    "This mailbox cannot be deleted here.",
+                )),
+                Err(e) => err(&e),
             },
-            None => back(req, "Unknown mailbox."),
         },
         "/connect/start" => {
             let Some(provider) = f.get("provider").and_then(|p| Provider::parse(p)) else {
                 return Resp::text(400, "unknown provider");
             };
             let Some(client) = app.cfg.oauth_client(provider) else {
-                return back(req, &auth::not_configured(provider));
+                return err(&auth::not_configured_in(provider, l));
             };
             let reconnect = f.get("reconnect").filter(|r| !r.is_empty()).cloned();
-            if let Some(r) = &reconnect
-                && app.store.account(&person, r).is_none_or(|a| a.oauth.is_none())
-            {
-                return back(req, "Unknown mailbox.");
+            let mine = app.store.accounts_of(&person);
+            // The sign-in page of the provider opens on the address typed (or on the mailbox being reconnected).
+            let mut hint = f
+                .get("login_hint")
+                .map(|h| h.trim().to_string())
+                .filter(|h| provider::domain_of(h).is_some());
+            if let Some(r) = &reconnect {
+                match mine.iter().find(|a| &a.id == r && a.oauth.is_some()) {
+                    Some(a) => hint = Some(a.user.clone()),
+                    None => return err(l.t("Boîte inconnue.", "Unknown mailbox.")),
+                }
             }
-            if reconnect.is_none() && app.store.accounts_of(&person).len() >= MAX_MAILBOXES {
-                return back(req, "Too many mailboxes.");
+            if reconnect.is_none() && mine.len() >= MAX_MAILBOXES {
+                return err(l.t("Trop de boîtes.", "Too many mailboxes."));
             }
-            let Some((state, challenge)) = app.flows.start(&person, provider, reconnect) else {
-                return back(req, "Too many sign-ins are waiting: finish or wait ten minutes.");
+            let label = f.get("label").map(|s| truncate(s.trim(), 60)).unwrap_or_default();
+            let Some((state, challenge)) = app.flows.start(&person, provider, reconnect, &label) else {
+                return err(l.t(
+                    "Trop de connexions sont en attente : terminez-les ou patientez dix minutes.",
+                    "Too many sign-ins are waiting: finish or wait ten minutes.",
+                ));
             };
             Resp::redirect(&auth::authorize_url(
                 provider,
@@ -620,13 +1228,15 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 &app.cfg.redirect_uri(),
                 &state,
                 &challenge,
+                hint.as_deref(),
             ))
         }
         "/connect/paste" => {
             let text = f.get("url").map(String::as_str).unwrap_or("");
             let (code, state, error) = auth::parse_return(text);
-            match finish_connect(app, &person, code, state, error) {
-                Ok(m) | Err(m) => back(req, &m),
+            match finish_connect(app, l, &person, code, state, error) {
+                Ok(m) => back_kind(req, &m, "ok"),
+                Err(m) => back_kind(req, &m, "err"),
             }
         }
         "/connections/update" => {
@@ -636,28 +1246,58 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 .into_iter()
                 .find(|c| c.id == id)
             else {
-                return back(req, "Unknown connection.");
+                return err(l.t("Connexion inconnue.", "Unknown connection."));
             };
-            match rights_from_form(&f, &app.store.accounts_of(&c.person)) {
+            match rights_from_form(l, &f, &app.store.accounts_of(&c.person)) {
                 Ok(r) => match app.store.update_rights(&c.id, r) {
-                    Ok(true) => back(req, "Rights changed. It applies at once."),
-                    _ => back(req, "Unknown connection."),
+                    Ok(true) => back_kind(
+                        req,
+                        l.t(
+                            "Droits modifiés. C'est effectif tout de suite.",
+                            "Rights changed. It applies at once.",
+                        ),
+                        "ok",
+                    ),
+                    _ => err(l.t("Connexion inconnue.", "Unknown connection.")),
                 },
-                Err(e) => back(req, &e),
+                Err(e) => err(&e),
             }
         }
-        "/accounts/remove" | "/connections/revoke" if !f.contains_key("confirm") => {
-            back(req, "Tick the box to confirm.")
+        "/connections/revoke" => {
+            let Some(c) = app
+                .store
+                .connections_of(&person, app.is_admin(&person))
+                .into_iter()
+                .find(|c| c.id == id)
+            else {
+                return err(l.t("Connexion inconnue.", "Unknown connection."));
+            };
+            if !f.contains_key("confirm") {
+                return confirm_page(
+                    req,
+                    l,
+                    &Confirm {
+                        card: &format!(
+                            "<div class=title>{}</div><div class=addr>{}</div>",
+                            html_escape(&c.client_name),
+                            html_escape(&rights_summary(l, &c.rights))
+                        ),
+                        question: l.t("Révoquer cette connexion ?", "Revoke this connection?"),
+                        detail: l.t(
+                            "L'assistant perdra l'accès à vos boîtes tout de suite. Il pourra se reconnecter avec un nouveau code d'invitation.",
+                            "The assistant loses access to your mailboxes at once. It can sign in again with a new invitation code.",
+                        ),
+                        action: "connections/revoke",
+                        id: &c.id,
+                        button: l.t("Confirmer la révocation", "Confirm revocation"),
+                    },
+                );
+            }
+            match app.store.revoke(id, &person, app.is_admin(&person)) {
+                Ok(true) => back_kind(req, l.t("Connexion révoquée.", "Connection revoked."), "ok"),
+                _ => err(l.t("Connexion inconnue.", "Unknown connection.")),
+            }
         }
-        "/accounts/remove" => match app.store.remove_account(&person, id) {
-            Ok(true) => back(req, "Mailbox removed."),
-            Ok(false) => back(req, "This mailbox cannot be removed here."),
-            Err(e) => back(req, &e),
-        },
-        "/connections/revoke" => match app.store.revoke(id, &person, app.is_admin(&person)) {
-            Ok(true) => back(req, "Connection revoked."),
-            _ => back(req, "Unknown connection."),
-        },
         "/invite" => match app.store.invite_create(&person) {
             Ok(Some(code)) => {
                 let shown = format!("{}-{}", &code[..5], &code[5..]);
@@ -665,43 +1305,169 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                     app,
                     req,
                     &person,
-                    "",
-                    Some(secret_box(
-                        "Invitation code",
+                    &Banner::extra(secret_box(
+                        l.t("Code d'invitation", "Invitation code"),
                         &shown,
-                        "Good for one hour, once. Type it on the page Claude opens; it is shown only now.",
+                        l.t(
+                            "Valable une heure, une seule fois. Saisissez-le sur la page que Claude ouvre ; il n'est affiché que maintenant.",
+                            "Good for one hour, once. Type it on the page Claude opens; it is shown only now.",
+                        ),
                     )),
                 )
             }
-            Ok(None) => back(req, "Too many invitations are waiting."),
-            Err(e) => back(req, &e),
+            Ok(None) => err(l.t("Trop d'invitations en attente.", "Too many invitations are waiting.")),
+            Err(e) => err(&e),
         },
         "/keys/create" => {
             let name = f.get("name").map(|s| s.trim()).unwrap_or("");
             if name.is_empty() {
-                return back(req, "A key needs a name.");
+                return err(l.t("Une clé a besoin d'un nom.", "A key needs a name."));
             }
-            let rights = match rights_from_form(&f, &app.store.accounts_of(&person)) {
+            let rights = match rights_from_form(l, &f, &app.store.accounts_of(&person)) {
                 Ok(r) => r,
-                Err(e) => return back(req, &e),
+                Err(e) => return err(&e),
             };
             match app.store.issue_key(&person, name, rights) {
                 Ok(k) => dashboard(
                     app,
                     req,
                     &person,
-                    "",
-                    Some(secret_box(
-                        &format!("Key “{name}”"),
+                    &Banner::extra(secret_box(
+                        &tr!(l, "Clé « {name} »", "Key “{name}”"),
                         &k,
-                        "Shown only now. Send it as Authorization: Bearer <key> to /mcp (or /mcp/<your name>).",
+                        l.t(
+                            "Affichée une seule fois. Envoyez-la en Authorization: Bearer <clé> à /mcp (ou /mcp/<votre nom>).",
+                            "Shown only now. Send it as Authorization: Bearer <key> to /mcp (or /mcp/<your name>).",
+                        ),
                     )),
                 ),
-                Err(e) => back(req, &e),
+                Err(e) => err(&e),
             }
         }
         _ => Resp::text(404, "not found"),
     }
+}
+
+/// Step one of adding a mailbox: who runs this address, then the right second step.
+fn detect_step(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, String>) -> Resp {
+    let err = |m: &str| back_kind(req, m, "err");
+    let email = f.get("email").map(|s| s.trim()).unwrap_or("");
+    let Some(domain) = provider::domain_of(email) else {
+        return err(l.t(
+            "Cette adresse ne semble pas valide : elle doit ressembler à nom@domaine.",
+            "This address does not look valid: it must look like name@domain.",
+        ));
+    };
+    let mine = app.store.accounts_of(person);
+    if mine.len() >= MAX_MAILBOXES {
+        return err(l.t("Trop de boîtes.", "Too many mailboxes."));
+    }
+    if let Some(a) = mine.iter().find(|a| a.user.eq_ignore_ascii_case(email)) {
+        return err(&tr!(
+            l,
+            "Cette adresse est déjà ajoutée, sous le nom « {} ».",
+            "This address is already added, as “{}”.",
+            a.label
+        ));
+    }
+    if !app.limits.hit(&format!("detect:{person}"), 30, 600) {
+        return err(l.t(
+            "Trop de demandes : patientez quelques minutes.",
+            "Too many requests: wait a few minutes.",
+        ));
+    }
+    let kind = provider::detect(&domain, &*app.net.mx);
+    let mut values = HashMap::new();
+    let mut source = None;
+    if kind == Kind::Other
+        && let Some((s, src)) = provider::discover(email, &domain, &*app.net.fetch)
+    {
+        values = servers_values(&s);
+        source = Some(src);
+    }
+    add_step(
+        app,
+        req,
+        l,
+        &AddView {
+            email,
+            kind,
+            values,
+            source,
+            note: String::new(),
+        },
+    )
+}
+
+fn servers_values(s: &Servers) -> HashMap<String, String> {
+    HashMap::from([
+        ("imap_host".to_string(), s.imap_host.clone()),
+        ("imap_port".to_string(), s.imap_port.to_string()),
+        ("smtp_host".to_string(), s.smtp_host.clone()),
+        ("smtp_port".to_string(), s.smtp_port.to_string()),
+    ])
+}
+
+/// Step two for a password mailbox: it is tried before it is saved, and a failure shows the form again, filled in.
+fn add_mailbox(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, String>) -> Resp {
+    let err = |m: &str| back_kind(req, m, "err");
+    let mine = app.store.accounts_of(person);
+    if mine.len() >= MAX_MAILBOXES {
+        return err(l.t("Trop de boîtes.", "Too many mailboxes."));
+    }
+    let a = match account_from_form(l, person, f) {
+        Ok(a) => a,
+        Err(e) => return err(&e),
+    };
+    if mine.iter().any(|x| x.user.eq_ignore_ascii_case(&a.user)) {
+        return err(&tr!(
+            l,
+            "Cette adresse est déjà ajoutée.",
+            "This address is already added."
+        ));
+    }
+    let failed = match check(&a, app) {
+        Ok(c) if c.mail.is_ok() => {
+            return match app.store.put_account(a) {
+                Ok(saved) => back_kind(
+                    req,
+                    &tr!(
+                        l,
+                        "Boîte ajoutée. {} Identifiant : {}.",
+                        "Mailbox added. {} Its id is {}.",
+                        check_line(l, &c),
+                        saved.id
+                    ),
+                    "ok",
+                ),
+                Err(e) => err(&e),
+            };
+        }
+        Ok(c) => check_line(l, &c),
+        Err(e) => e,
+    };
+    let mut values = f.clone();
+    values.remove("password");
+    let typed = f.get("imap_host").is_some_and(|h| !h.trim().is_empty());
+    add_step(
+        app,
+        req,
+        l,
+        &AddView {
+            email: &a.user,
+            kind: Kind::Other,
+            values,
+            source: typed.then_some(Source::Typed),
+            note: format!(
+                "<div class=\"note err\" role=alert>{}</div>",
+                html_escape(&tr!(
+                    l,
+                    "Boîte non ajoutée : {failed} Vérifiez le mot de passe (un mot de passe d'application si la validation en deux étapes est active) et les serveurs.",
+                    "Mailbox not added: {failed} Check the password (an application password if two-step verification is on) and the servers."
+                ))
+            ),
+        },
+    )
 }
 
 /// The query string of a request as it came (decoded once already into `query`: it is put back together).
@@ -713,33 +1479,94 @@ fn raw_query(req: &Req) -> String {
         .join("&")
 }
 
-#[allow(dead_code)]
-fn _slug(s: &str) -> String {
-    slug(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
     use crate::state::Store;
-    use std::collections::HashMap;
 
     fn app() -> App {
         let cfg = Config::load(None).expect("config");
         App::new(cfg, Store::open(None).expect("store"))
     }
 
-    fn req(method: &str, path: &str, body: &str, origin: Origin) -> Req {
+    /// A request with the headers of a form of the page; `lang` is the `Accept-Language` of the browser.
+    fn req_in(lang: &str, method: &str, path: &str, body: &str, origin: Origin) -> Req {
+        let mut headers: HashMap<String, String> = [("sec-fetch-site".to_string(), "same-origin".to_string())].into();
+        if !lang.is_empty() {
+            headers.insert("accept-language".into(), lang.into());
+        }
         Req {
             method: method.into(),
             path: path.into(),
             query: HashMap::new(),
-            headers: [("sec-fetch-site".to_string(), "same-origin".to_string())].into(),
+            headers,
             body: body.as_bytes().to_vec(),
             ip: "10.0.0.2".into(),
             origin,
         }
+    }
+
+    /// French, the default.
+    fn req(method: &str, path: &str, body: &str, origin: Origin) -> Req {
+        req_in("", method, path, body, origin)
+    }
+
+    fn ann() -> Origin {
+        Origin::Ingress(Some("ann".into()))
+    }
+
+    fn body(r: &Resp) -> String {
+        String::from_utf8_lossy(&r.body).into_owned()
+    }
+
+    fn location(r: &Resp) -> String {
+        r.headers
+            .iter()
+            .find(|(k, _)| k == "Location")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    }
+
+    fn page(a: &App, person: &str) -> String {
+        body(&handle(a, &req("GET", "/", "", Origin::Ingress(Some(person.into())))))
+    }
+
+    fn put(a: &App, person: &str, label: &str, user: &str) {
+        a.store
+            .put_account(Account {
+                person: person.into(),
+                label: label.into(),
+                user: user.into(),
+                password: "pw".into(),
+                ..Default::default()
+            })
+            .expect("put");
+    }
+
+    /// An app whose DNS and autoconfig answers are given: nothing leaves the machine.
+    fn app_with_net(mx: &'static [&'static str], autoconfig: Option<&'static str>) -> App {
+        let mut a = app_with_clients();
+        a.net = provider::Net {
+            mx: Box::new(move |_| mx.iter().map(|h| h.to_string()).collect()),
+            fetch: Box::new(move |u| autoconfig.filter(|_| u.contains("/.well-known/")).map(str::to_string)),
+        };
+        a
+    }
+
+    fn detect_page(a: &App, lang: &str, email: &str) -> String {
+        let r = handle(
+            a,
+            &req_in(
+                lang,
+                "POST",
+                "/accounts/detect",
+                &format!("email={}", crate::util::percent_encode(email)),
+                ann(),
+            ),
+        );
+        assert_eq!(r.status, 200, "{}", location(&r));
+        body(&r)
     }
 
     #[test]
@@ -760,34 +1587,18 @@ mod tests {
     #[test]
     fn each_person_sees_only_their_own_things() {
         let a = app();
-        for (p, l) in [("ann", "Ann home"), ("bob", "Bob home")] {
-            a.store
-                .put_account(Account {
-                    person: p.into(),
-                    label: l.into(),
-                    user: format!("{p}@example.org"),
-                    password: "pw".into(),
-                    ..Default::default()
-                })
-                .expect("put");
-        }
+        put(&a, "ann", "Ann home", "ann@example.org");
+        put(&a, "bob", "Bob home", "bob@example.org");
         let cid = a.store.register_client("Claude", vec![]).expect("client");
         a.store.issue("bob", &cid, Rights::all()).expect("issue");
-        let r = handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into()))));
-        let html = String::from_utf8_lossy(&r.body).into_owned();
-        assert!(html.contains("Ann home") && !html.contains("Bob home") && html.contains("No assistant is connected"));
-        // Ann cannot revoke Bob's connection.
+        let html = page(&a, "ann");
+        assert!(html.contains("Ann home") && !html.contains("Bob home") && html.contains("Aucun assistant"));
+        // Ann cannot revoke Bob's connection, with or without the confirmation.
         let conn = a.store.connections_of("bob", false).remove(0);
-        handle(
-            &a,
-            &req(
-                "POST",
-                "/connections/revoke",
-                &format!("id={}&confirm=1", conn.id),
-                Origin::Ingress(Some("ann".into())),
-            ),
-        );
-        assert_eq!(a.store.connections_of("bob", false).len(), 1);
+        for form in [format!("id={}&confirm=1", conn.id), format!("id={}", conn.id)] {
+            handle(&a, &req("POST", "/connections/revoke", &form, ann()));
+            assert_eq!(a.store.connections_of("bob", false).len(), 1);
+        }
         handle(
             &a,
             &req(
@@ -803,39 +1614,119 @@ mod tests {
     #[test]
     fn under_ingress_redirects_and_forms_keep_the_prefix() {
         let a = app();
-        let mut r = req("POST", "/accounts/test", "id=x", Origin::Ingress(Some("ann".into())));
+        let mut r = req("POST", "/accounts/test", "id=x", ann());
         r.headers
             .insert("x-ingress-path".into(), "/api/hassio_ingress/TOKEN".into());
         let resp = handle(&a, &r);
-        let loc = resp
-            .headers
-            .iter()
-            .find(|(k, _)| k == "Location")
-            .map(|(_, v)| v.clone())
-            .expect("location");
-        assert!(loc.starts_with("/api/hassio_ingress/TOKEN/?note="), "{loc}");
-        let mut g = req("GET", "/", "", Origin::Ingress(Some("ann".into())));
+        assert!(
+            location(&resp).starts_with("/api/hassio_ingress/TOKEN/?note="),
+            "{}",
+            location(&resp)
+        );
+        let mut g = req("GET", "/", "", ann());
         g.headers
             .insert("x-ingress-path".into(), "/api/hassio_ingress/TOKEN".into());
-        let html = String::from_utf8_lossy(&handle(&a, &g).body).into_owned();
-        assert!(html.contains("action=\"/api/hassio_ingress/TOKEN/invite\""), "{html}");
+        let html = body(&handle(&a, &g));
+        for action in ["invite", "accounts/detect", "keys/create"] {
+            assert!(
+                html.contains(&format!("action=\"/api/hassio_ingress/TOKEN/{action}\"")),
+                "{action}"
+            );
+        }
         // A hostile prefix is ignored.
         g.headers.insert("x-ingress-path".into(), "/x\"><script>".into());
-        assert!(!String::from_utf8_lossy(&handle(&a, &g).body).contains("<script>"));
+        assert!(!body(&handle(&a, &g)).contains("<script>"));
+    }
+
+    #[test]
+    fn a_new_connection_or_key_has_every_right_and_restricting_is_in_the_advanced_settings() {
+        // The default of the type, and of the forms.
+        assert_eq!(Rights::default(), Rights::all());
+        assert!(Rights::all().is_full());
+        assert_eq!(Rights::all().areas, vec!["mail", "send", "calendar", "contacts"]);
+        assert!(!Rights::all().read_only && Rights::all().accounts.is_empty());
+        let a = app();
+        put(&a, "ann", "Home", "ann@example.org");
+        let html = page(&a, "ann");
+        // The form of a key: every box ticked but read only, and all of it folded in the advanced settings.
+        let key_form = html
+            .split("action=\"/keys/create\"")
+            .nth(1)
+            .or_else(|| html.split("action=keys/create").nth(1))
+            .expect("key form");
+        let key_form = key_form.split("</form>").next().expect("end");
+        for want in [
+            "name=area_mail value=1 checked",
+            "name=area_send value=1 checked",
+            "name=area_calendar value=1 checked",
+            "name=area_contacts value=1 checked",
+            "name=all value=1 checked",
+        ] {
+            assert!(key_form.contains(want), "{want}");
+        }
+        assert!(!key_form.contains("name=readonly value=1 checked"));
+        let adv = key_form.find("<details class=adv>").expect("advanced settings");
+        assert!(
+            key_form.find("name=area_send").expect("send") > adv,
+            "restrictions are inside the advanced settings"
+        );
+        // Posting the form as a browser does with the folded boxes gives a key with full access.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/keys/create",
+                "name=script&area_mail=1&area_send=1&area_calendar=1&area_contacts=1&all=1",
+                ann(),
+            ),
+        );
+        let key = body(&r)
+            .split("<span class=code>")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .expect("key")
+            .to_string();
+        assert!(a.store.authenticate(&key).expect("valid").rights.is_full());
+        // Restricting still works.
+        let r = handle(
+            &a,
+            &req("POST", "/keys/create", "name=ro&area_mail=1&readonly=1&all=1", ann()),
+        );
+        let key = body(&r)
+            .split("<span class=code>")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .expect("key")
+            .to_string();
+        let got = a.store.authenticate(&key).expect("valid").rights;
+        assert!(!got.is_full() && got.read_only && got.areas == vec!["mail"]);
+    }
+
+    #[test]
+    fn an_existing_connection_keeps_its_rights_whatever_the_new_defaults() {
+        let a = app();
+        let old = Rights {
+            areas: vec!["mail".into()],
+            read_only: true,
+            accounts: vec![],
+        };
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        let (token, _) = a.store.issue("ann", &cid, old.clone()).expect("issue");
+        // Showing the page, refreshing, even saving nothing else does not widen it.
+        page(&a, "ann");
+        assert_eq!(a.store.authenticate(&token).expect("valid").rights, old);
+        assert!(page(&a, "ann").contains("Restreint"), "it is shown as restricted");
+        // The state of an earlier version (rights written as they were) is read back unchanged.
+        let stored: Rights =
+            serde_json::from_str(r#"{"areas":["mail","calendar","contacts"],"read_only":false}"#).expect("old file");
+        assert_eq!(stored.areas, vec!["mail", "calendar", "contacts"]);
+        assert!(!stored.is_full() && stored.accounts.is_empty());
     }
 
     #[test]
     fn read_only_never_sends_and_rights_can_be_changed_afterwards() {
         let a = app();
-        a.store
-            .put_account(Account {
-                person: "ann".into(),
-                label: "Home".into(),
-                user: "ann@example.org".into(),
-                password: "pw".into(),
-                ..Default::default()
-            })
-            .expect("put");
+        put(&a, "ann", "Home", "ann@example.org");
         let cid = a.store.register_client("Claude", vec![]).expect("client");
         let (token, _) = a
             .store
@@ -857,7 +1748,7 @@ mod tests {
                 "POST",
                 "/connections/update",
                 &format!("id={}&area_mail=1&area_send=1&readonly=1&all=1", conn.id),
-                Origin::Ingress(Some("ann".into())),
+                ann(),
             ),
         );
         assert_eq!(r.status, 302);
@@ -873,12 +1764,7 @@ mod tests {
         // Nothing ticked: refused, rights unchanged.
         handle(
             &a,
-            &req(
-                "POST",
-                "/connections/update",
-                &format!("id={}&all=1", conn.id),
-                Origin::Ingress(Some("ann".into())),
-            ),
+            &req("POST", "/connections/update", &format!("id={}&all=1", conn.id), ann()),
         );
         assert_eq!(a.store.authenticate(&token).expect("valid").rights.areas, vec!["mail"]);
         // Someone else cannot change it.
@@ -892,10 +1778,9 @@ mod tests {
             ),
         );
         assert_eq!(a.store.authenticate(&token).expect("valid").rights.areas, vec!["mail"]);
-        // The page offers the change.
-        let html = String::from_utf8_lossy(&handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into())))).body)
-            .into_owned();
-        assert!(html.contains("connections/update") && html.contains("needsw"));
+        // The page offers the change, inside the advanced settings.
+        let html = page(&a, "ann");
+        assert!(html.contains("connections/update") && html.contains("needsw") && html.contains("Réglages avancés"));
     }
 
     fn app_with_clients() -> App {
@@ -903,21 +1788,8 @@ mod tests {
         cfg.google_client_id = "gid.apps.example".into();
         cfg.google_client_secret = "gsecret".into();
         cfg.microsoft_client_id = "ms-client-id".into();
-        cfg.consent_url = "https://node.example.ts.net:8796".into();
+        cfg.consent_url = "https://node.example.org:8796".into();
         App::new(cfg, Store::open(None).expect("store"))
-    }
-
-    fn location(r: &Resp) -> String {
-        r.headers
-            .iter()
-            .find(|(k, _)| k == "Location")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
-    }
-
-    fn page(a: &App, person: &str) -> String {
-        String::from_utf8_lossy(&handle(a, &req("GET", "/", "", Origin::Ingress(Some(person.into())))).body)
-            .into_owned()
     }
 
     #[test]
@@ -934,6 +1806,7 @@ mod tests {
             }),
             ..Default::default()
         };
+        let l = Lang::En;
         // Graph says: sign-in name ada@example.net, mail Ada@Example.org (they differ).
         let me = serde_json::json!({"userPrincipalName": "ada@example.net", "mail": "Ada@Example.org"});
         let emails = auth::emails_from_userinfo(Provider::Microsoft, &me);
@@ -941,7 +1814,7 @@ mod tests {
         // A mailbox made earlier with `mail`, one made with the sign-in name: both are reconnected.
         let by_mail = [acct("old", "ada@example.ORG", "microsoft")];
         assert_eq!(
-            known_account(&by_mail, Some("old"), "microsoft", &emails)
+            known_account(l, &by_mail, Some("old"), "microsoft", &emails)
                 .expect("ok")
                 .map(|a| a.id.clone())
                 .as_deref(),
@@ -949,25 +1822,29 @@ mod tests {
         );
         let by_upn = [acct("new", "ADA@example.net", "microsoft")];
         assert!(
-            known_account(&by_upn, Some("new"), "microsoft", &emails)
+            known_account(l, &by_upn, Some("new"), "microsoft", &emails)
                 .expect("ok")
                 .is_some()
         );
         // Without being asked to reconnect, the same recognition applies, for the same provider only.
         assert!(
-            known_account(&by_mail, None, "microsoft", &emails)
+            known_account(l, &by_mail, None, "microsoft", &emails)
                 .expect("ok")
                 .is_some()
         );
-        assert!(known_account(&by_mail, None, "google", &emails).expect("ok").is_none());
+        assert!(
+            known_account(l, &by_mail, None, "google", &emails)
+                .expect("ok")
+                .is_none()
+        );
         // Another account is refused, and says so.
         let other = [acct("x", "someone@example.org", "microsoft")];
-        let e = known_account(&other, Some("x"), "microsoft", &emails).expect_err("another account");
+        let e = known_account(l, &other, Some("x"), "microsoft", &emails).expect_err("another account");
         assert!(
             e.contains("someone@example.org") && e.contains("ada@example.net"),
             "{e}"
         );
-        assert!(known_account(&other, Some("gone"), "microsoft", &emails).is_err());
+        assert!(known_account(l, &other, Some("gone"), "microsoft", &emails).is_err());
         // A new mailbox is made with the sign-in name.
         assert_eq!(
             auth::email_from_userinfo(Provider::Microsoft, &me).as_deref(),
@@ -978,21 +1855,27 @@ mod tests {
     #[test]
     fn the_page_may_only_send_forms_to_itself_and_the_two_providers() {
         let a = app_with_clients();
-        let r = handle(&a, &req("GET", "/", "", Origin::Ingress(Some("ann".into()))));
-        let csp = r
-            .headers
-            .iter()
-            .find(|(k, _)| k == "Content-Security-Policy")
-            .map(|(_, v)| v.clone())
-            .expect("csp");
-        assert!(
-            csp.contains("form-action 'self' https://accounts.google.com https://login.microsoftonline.com"),
-            "{csp}"
-        );
-        assert!(
-            !csp.contains("https:;") && !csp.contains("https: "),
-            "no blanket https: in {csp}"
-        );
+        for r in [
+            handle(&a, &req("GET", "/", "", ann())),
+            handle(&a, &req("POST", "/accounts/test", "id=none", ann())),
+        ] {
+            let csp = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "Content-Security-Policy")
+                .map(|(_, v)| v.clone());
+            if let Some(csp) = csp {
+                assert!(
+                    csp.contains("form-action 'self' https://accounts.google.com https://login.microsoftonline.com"),
+                    "{csp}"
+                );
+                assert!(csp.contains("default-src 'none'") && csp.contains("style-src 'unsafe-inline'"));
+                assert!(
+                    !csp.contains("script-src") && !csp.contains("https:;") && !csp.contains("https: "),
+                    "{csp}"
+                );
+            }
+        }
         // The consent page of the MCP sign-in keeps what it needs: it sends the browser back to the assistant.
         let consent = Resp::html(200, String::new());
         assert!(
@@ -1001,90 +1884,374 @@ mod tests {
                 .iter()
                 .any(|(_, v)| v.contains("form-action 'self' https:;"))
         );
-    }
-
-    #[test]
-    fn the_page_offers_both_providers_a_tab_of_its_own_and_an_always_visible_paste_field() {
-        let a = app_with_clients();
+        // No script and no external resource on the page.
         let html = page(&a, "ann");
-        assert!(html.contains("Add a Google account") && html.contains("Add a Microsoft account"));
-        assert!(html.contains("target=_blank"), "the sign-in opens in a top-level tab");
-        assert!(html.contains("copy the address of the tab and paste it here"));
-        assert!(html.contains("name=url") && html.contains("connect/paste"));
-        assert!(
-            html.contains("https://node.example.ts.net:8796/connect/callback"),
-            "the address to declare is shown"
-        );
-        // Not configured: the buttons are replaced by what to fill in, the paste field stays.
-        let bare = page(&app(), "ann");
-        assert!(!bare.contains("Add a Google account") && bare.contains("google_client_id"));
-        assert!(bare.contains("microsoft_client_id") && bare.contains("name=url"));
-        assert!(bare.contains("http://localhost/connect/callback"));
+        assert!(!html.contains("<script") && !html.contains("http://") && !html.contains("src="));
+        assert!(!html.contains("url(") && !html.contains("@import"));
     }
 
     #[test]
-    fn starting_a_sign_in_redirects_to_the_provider_with_state_and_pkce() {
+    fn the_language_follows_the_browser_french_by_default() {
+        let a = app();
+        let fr = body(&handle(&a, &req("GET", "/", "", ann())));
+        assert!(fr.contains("<html lang=fr>") && fr.contains("Ajouter une boîte") && fr.contains("Adresse mail"));
+        let en_req = req_in("en-GB,en;q=0.9", "GET", "/", "", ann());
+        let r = handle(&a, &en_req);
+        let en = body(&r);
+        assert!(en.contains("<html lang=en>") && en.contains("Add a mailbox") && en.contains("Email address"));
+        assert!(!en.contains("Ajouter une boîte") && !fr.contains("Add a mailbox"));
+        assert!(r.headers.iter().any(|(k, v)| k == "Vary" && v == "Accept-Language"));
+        let mixed = body(&handle(&a, &req_in("fr-FR,fr;q=0.9,en;q=0.5", "GET", "/", "", ann())));
+        assert!(mixed.contains("<html lang=fr>"));
+        let other = body(&handle(&a, &req_in("de-DE", "GET", "/", "", ann())));
+        assert!(other.contains("<html lang=fr>"));
+        // The messages after an action follow it too.
+        let note = |lang: &str| location(&handle(&a, &req_in(lang, "POST", "/accounts/test", "id=none", ann())));
+        assert!(crate::util::percent_decode(&note("")).contains("Boîte inconnue"));
+        assert!(crate::util::percent_decode(&note("en")).contains("Unknown mailbox"));
+    }
+
+    #[test]
+    fn the_old_form_and_the_sure_box_are_gone() {
         let a = app_with_clients();
+        put(&a, "ann", "Home", "ann@example.org");
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        a.store.issue("ann", &cid, Rights::all()).expect("issue");
+        let html = page(&a, "ann");
+        assert!(
+            !html.contains("name=confirm") && !html.contains(" sure"),
+            "no box to tick"
+        );
+        assert!(
+            !html.contains("Add a mailbox") && !html.contains("Servers and options") && !html.contains("name=password")
+        );
+        // One field to start, one button.
+        assert_eq!(html.matches("name=email").count(), 1);
+        assert!(html.contains("Continuer") && html.contains("accounts/detect"));
+    }
+
+    #[test]
+    fn a_gmail_address_goes_to_google_with_the_address_as_hint() {
+        let a = app_with_net(&[], None);
+        let html = detect_page(&a, "", "Ann@Gmail.com");
+        assert!(html.contains("Se connecter avec Google") && html.contains("<b>Google</b>"));
+        assert!(html.contains("name=login_hint value=\"Ann@Gmail.com\""));
+        assert!(!html.contains("name=password"), "no password for Google");
+        assert!(html.contains("target=_blank"), "the sign-in opens in a tab of its own");
+        // The name is optional.
+        assert!(html.contains("name=label") && !html.contains("name=label maxlength=60 required"));
+        assert!(html.contains("facultatif"));
+        // Starting it sends the hint and the name chosen to the provider and the flow.
         let r = handle(
             &a,
             &req(
                 "POST",
                 "/connect/start",
-                "provider=google",
-                Origin::Ingress(Some("ann".into())),
+                "provider=google&login_hint=ann%40gmail.com&label=Perso",
+                ann(),
             ),
         );
-        assert_eq!(r.status, 302);
         let loc = location(&r);
         assert!(
             loc.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"),
             "{loc}"
         );
-        for want in [
-            "client_id=gid.apps.example",
-            "code_challenge_method=S256",
-            "state=",
-            "code_challenge=",
-            "access_type=offline",
-        ] {
-            assert!(loc.contains(want), "{want} in {loc}");
+        assert!(loc.contains("login_hint=ann%40gmail.com"), "{loc}");
+        let state = crate::util::form(loc.split_once('?').expect("query").1)["state"].clone();
+        assert_eq!(a.flows.take(&state, "ann").expect("flow").label, "Perso");
+        // English on request.
+        assert!(detect_page(&a, "en", "ann@gmail.com").contains("Sign in with Google"));
+    }
+
+    #[test]
+    fn microsoft_addresses_and_domains_with_microsoft_mail_exchangers_go_to_microsoft() {
+        let a = app_with_net(&[], None);
+        for e in ["ann@hotmail.fr", "ann@outlook.com", "ann@live.com", "ann@msn.com"] {
+            let html = detect_page(&a, "", e);
+            assert!(html.contains("Se connecter avec Microsoft"), "{e}");
+            assert!(html.contains(&format!("name=login_hint value=\"{e}\"")));
         }
-        assert!(!loc.contains("gsecret"), "the secret never goes through the browser");
-        let m = handle(
+        let ms = app_with_net(&["example-org.mail.protection.outlook.com."], None);
+        assert!(detect_page(&ms, "", "ann@example.org").contains("Se connecter avec Microsoft"));
+        let ws = app_with_net(&["aspmx.l.google.com."], None);
+        assert!(detect_page(&ws, "", "ann@example.org").contains("Se connecter avec Google"));
+        let loc = location(&handle(
+            &ms,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=microsoft&login_hint=ann%40example.org",
+                ann(),
+            ),
+        ));
+        assert!(loc.contains("login_hint=ann%40example.org") && loc.contains("login.microsoftonline.com"));
+    }
+
+    #[test]
+    fn another_provider_gets_a_password_field_and_its_servers_filled_in() {
+        let a = app_with_net(
+            &["mx1.example.net"],
+            Some(include_str!("../tests/fixtures/autoconfig.xml")),
+        );
+        let html = detect_page(&a, "", "ann@example.org");
+        assert!(
+            html.contains("type=password")
+                && html.contains("mot de passe d'application si la validation en deux étapes est active")
+        );
+        assert!(
+            html.contains("name=imap_host value=\"imap.example.org\"")
+                && html.contains("name=smtp_host value=\"smtp.example.org\"")
+        );
+        assert!(html.contains("name=smtp_port") && html.contains("value=\"465\""));
+        assert!(html.contains("<details class=adv><summary>Réglages avancés"), "folded");
+        assert!(!html.contains("Se connecter avec"), "no sign-in button");
+        assert!(html.contains("name=user value=\"ann@example.org\""));
+        // A known provider needs no autoconfig.
+        let known = detect_page(&a, "", "ann@mailbox.org");
+        assert!(known.contains("name=imap_host value=\"imap.mailbox.org\""));
+        // Nothing found: the settings are shown open, with a warning, and a mailbox is never made without being tried.
+        let none = app_with_net(&["mx1.example.net"], None);
+        let html = detect_page(&none, "", "ann@example.net");
+        assert!(html.contains("<details class=adv open>") && html.contains("n'ont pas été trouvés"));
+        // English.
+        assert!(
+            detect_page(&a, "en", "ann@example.org").contains("application password if two-step verification is on")
+        );
+    }
+
+    #[test]
+    fn a_bad_or_known_address_is_refused_before_anything_is_looked_up() {
+        let a = app_with_net(&[], None);
+        put(&a, "ann", "Home", "ann@example.org");
+        for (form, want) in [
+            ("email=", "ne semble pas valide"),
+            ("email=ann", "ne semble pas valide"),
+            ("email=ann%40example.org", "déjà ajoutée"),
+            ("email=ANN%40Example.org", "déjà ajoutée"),
+        ] {
+            let r = handle(&a, &req("POST", "/accounts/detect", form, ann()));
+            assert_eq!(r.status, 302, "{form}");
+            assert!(crate::util::percent_decode(&location(&r)).contains(want), "{form}");
+        }
+    }
+
+    #[test]
+    fn a_mailbox_without_a_name_is_named_by_its_address() {
+        let f = |s: &str| crate::util::form(s);
+        let a = account_from_form(Lang::Fr, "ann", &f("user=ann%40example.org&password=pw&label=")).expect("account");
+        assert_eq!(
+            (a.label.as_str(), a.user.as_str()),
+            ("ann@example.org", "ann@example.org")
+        );
+        let a =
+            account_from_form(Lang::Fr, "ann", &f("user=ann%40example.org&password=pw&label=Perso")).expect("account");
+        assert_eq!(a.label, "Perso");
+        for bad in [
+            "user=ann%40example.org&password=",
+            "user=ann&password=pw",
+            "user=ann%40example.org&password=pw&imap_port=x",
+            "user=ann%40example.org&password=pw&dav_url=http%3A%2F%2Fx.example.org",
+        ] {
+            assert!(account_from_form(Lang::Fr, "ann", &f(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_mailbox_asks_for_a_real_confirmation() {
+        let a = app();
+        put(&a, "ann", "Home", "ann@example.org");
+        let card = page(&a, "ann");
+        assert!(card.contains("Supprimer") && card.contains("accounts/remove") && card.contains("Tester"));
+        // The first button only leads to the question: nothing is deleted.
+        let r = handle(&a, &req("POST", "/accounts/remove", "id=home", ann()));
+        assert_eq!(r.status, 200);
+        let html = body(&r);
+        assert!(html.contains("Confirmer la suppression") && html.contains("Annuler") && html.contains("Home"));
+        assert!(html.contains("name=confirm value=1") && html.contains("alertdialog"));
+        assert!(a.store.account("ann", "home").is_some());
+        // An empty or false confirmation does not count either way: only the second button's form deletes.
+        assert!(handle(&a, &req("POST", "/accounts/remove", "id=home&other=1", ann())).status == 200);
+        assert!(a.store.account("ann", "home").is_some());
+        // Someone else cannot confirm it.
+        handle(
             &a,
             &req(
                 "POST",
-                "/connect/start",
-                "provider=microsoft",
-                Origin::Ingress(Some("ann".into())),
+                "/accounts/remove",
+                "id=home&confirm=1",
+                Origin::Ingress(Some("bob".into())),
             ),
         );
-        assert!(location(&m).starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"));
-        assert!(!location(&m).contains("client_secret"));
-        // Unknown provider, or not set up: nothing is started.
-        assert_eq!(
-            handle(
-                &a,
-                &req(
-                    "POST",
-                    "/connect/start",
-                    "provider=yahoo",
-                    Origin::Ingress(Some("ann".into()))
-                )
-            )
-            .status,
-            400
-        );
+        assert!(a.store.account("ann", "home").is_some());
+        // Confirmed: gone.
+        let r = handle(&a, &req("POST", "/accounts/remove", "id=home&confirm=1", ann()));
+        assert_eq!(r.status, 302);
+        assert!(crate::util::percent_decode(&location(&r)).contains("Boîte supprimée"));
+        assert!(a.store.account("ann", "home").is_none());
+        // English.
+        put(&a, "ann", "Home", "ann@example.org");
+        let en = body(&handle(&a, &req_in("en", "POST", "/accounts/remove", "id=home", ann())));
+        assert!(en.contains("Confirm deletion") && en.contains("Cancel"));
+    }
+
+    #[test]
+    fn revoking_a_connection_asks_too() {
+        let a = app();
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        let (token, _) = a.store.issue("ann", &cid, Rights::all()).expect("issue");
+        let conn = a.store.connections_of("ann", false).remove(0);
         let r = handle(
-            &app(),
-            &req(
-                "POST",
-                "/connect/start",
-                "provider=google",
-                Origin::Ingress(Some("ann".into())),
-            ),
+            &a,
+            &req("POST", "/connections/revoke", &format!("id={}", conn.id), ann()),
+        );
+        assert!(body(&r).contains("Confirmer la révocation"));
+        assert!(a.store.authenticate(&token).is_some());
+    }
+
+    #[test]
+    fn a_mailbox_of_the_add_on_options_says_so_and_cannot_be_deleted() {
+        let a = app();
+        a.store
+            .sync_seeds(&[Account {
+                id: "work".into(),
+                person: "ann".into(),
+                label: "Work".into(),
+                user: "ann@example.org".into(),
+                password: "pw".into(),
+                from_options: true,
+                ..Default::default()
+            }])
+            .expect("seed");
+        let html = page(&a, "ann");
+        assert!(html.contains("Définie dans la configuration de l'add-on : modifiable là-bas"));
+        assert!(!html.contains("accounts/remove") && !html.contains("Supprimer"));
+        assert!(html.contains("Tester"));
+        assert!(page_en(&a).contains("Defined in the add-on configuration: edit it there"));
+        // Even a hand-made request does not delete it.
+        let r = handle(&a, &req("POST", "/accounts/remove", "id=work&confirm=1", ann()));
+        assert_eq!(r.status, 302);
+        assert!(a.store.account("ann", "work").is_some());
+    }
+
+    fn page_en(a: &App) -> String {
+        body(&handle(a, &req_in("en", "GET", "/", "", ann())))
+    }
+
+    #[test]
+    fn a_mailbox_shows_its_name_address_kind_and_state() {
+        let a = app_with_clients();
+        a.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Gmail".into(),
+                user: "ann@example.org".into(),
+                oauth: Some(OAuthLink {
+                    provider: "google".into(),
+                    refresh_token: "rt-secret".into(),
+                    needs_reconnect: true,
+                }),
+                ..Default::default()
+            })
+            .expect("put");
+        put(&a, "ann", "Plain", "plain@example.org");
+        let html = page(&a, "ann");
+        assert!(html.contains("À reconnecter") && html.contains("name=reconnect") && html.contains("Reconnecter"));
+        assert_eq!(html.matches("badge bad").count(), 1);
+        assert!(html.contains("<dd>Google</dd>") && html.contains("<dd>Mot de passe</dd>"));
+        assert!(html.contains("badge ok\">OK"));
+        assert!(html.contains("ann@example.org") && html.contains("plain@example.org"));
+        assert!(
+            !html.contains("rt-secret") && !html.contains("gsecret"),
+            "no secret on the page"
+        );
+        // Reconnecting starts a flow for that mailbox only, on that address.
+        let r = handle(
+            &a,
+            &req("POST", "/connect/start", "provider=google&reconnect=gmail", ann()),
+        );
+        assert!(location(&r).starts_with("https://accounts.google.com/"));
+        assert!(location(&r).contains("login_hint=ann%40example.org"));
+        let r = handle(
+            &a,
+            &req("POST", "/connect/start", "provider=google&reconnect=plain", ann()),
         );
         assert!(location(&r).contains("note=") && !location(&r).contains("accounts.google.com"));
+    }
+
+    #[test]
+    fn the_test_button_shows_a_readable_result() {
+        // A Google mailbox on a server where the sign-in is not set up: the test says so, in words.
+        let a = app();
+        a.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Gmail".into(),
+                user: "ann@example.org".into(),
+                oauth: Some(OAuthLink {
+                    provider: "google".into(),
+                    refresh_token: "rt".into(),
+                    needs_reconnect: false,
+                }),
+                ..Default::default()
+            })
+            .expect("put");
+        let r = handle(&a, &req("POST", "/accounts/test", "id=gmail", ann()));
+        assert_eq!(r.status, 200);
+        let html = body(&r);
+        assert!(html.contains("Test de « Gmail »") && html.contains("Échec") && html.contains("google_client_id"));
+        let c = Check {
+            mail: Ok(()),
+            calendars: Err("down".into()),
+        };
+        assert_eq!(check_line(Lang::Fr, &c), "courrier OK ; agendas injoignables (down).");
+        let ok = check_card(
+            Lang::En,
+            &Account {
+                label: "A".into(),
+                ..Default::default()
+            },
+            &Ok(Check {
+                mail: Ok(()),
+                calendars: Ok(2),
+            }),
+        );
+        assert!(ok.contains("Mail: the login works.") && ok.contains("Calendars: 2 found."));
+    }
+
+    #[test]
+    fn a_failed_addition_shows_the_form_again_without_the_password() {
+        let a = app();
+        // A server that cannot be reached (no such host name): the mailbox is not saved.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/accounts/add",
+                "user=ann%40example.org&password=hunter2&imap_host=imap.invalid&imap_port=993&smtp_host=smtp.invalid&smtp_port=465",
+                ann(),
+            ),
+        );
+        assert_eq!(r.status, 200);
+        let html = body(&r);
+        assert!(html.contains("Boîte non ajoutée") && html.contains("name=imap_host value=\"imap.invalid\""));
+        assert!(!html.contains("hunter2"), "the password is not sent back");
+        assert!(a.store.accounts_of("ann").is_empty());
+    }
+
+    #[test]
+    fn keys_and_invitations_are_shown_once() {
+        let a = app();
+        let r = handle(&a, &req("POST", "/invite", "", ann()));
+        assert!(body(&r).contains("Code d&#39;invitation"));
+        let r = handle(&a, &req("POST", "/keys/create", "name=script&area_mail=1&all=1", ann()));
+        let html = body(&r);
+        let key = html
+            .split("<span class=code>")
+            .nth(1)
+            .and_then(|s| s.split('<').next())
+            .expect("key")
+            .to_string();
+        assert_eq!(a.store.authenticate(&key).expect("valid").rights.areas, vec!["mail"]);
     }
 
     #[test]
@@ -1093,7 +2260,8 @@ mod tests {
         let paste = |text: &str, who: &str| {
             let r = handle(
                 &a,
-                &req(
+                &req_in(
+                    "en",
                     "POST",
                     "/connect/paste",
                     &format!("url={}", crate::util::percent_encode(text)),
@@ -1113,111 +2281,78 @@ mod tests {
             paste("https://x/connect/callback?code=c&state=never-started", "ann").contains("unknown or has expired")
         );
         // A state started by ann is not usable by bob, and a failed try uses it up.
-        let r = handle(
-            &a,
-            &req(
-                "POST",
-                "/connect/start",
-                "provider=google",
-                Origin::Ingress(Some("ann".into())),
-            ),
-        );
+        let r = handle(&a, &req("POST", "/connect/start", "provider=google", ann()));
         let state = crate::util::form(location(&r).split_once('?').expect("query").1)["state"].clone();
-        let tab = format!("https://node.example.ts.net:8796/connect/callback?state={state}&code=c");
+        let tab = format!("https://node.example.org:8796/connect/callback?state={state}&code=c");
         assert!(paste(&tab, "bob").contains("unknown or has expired"));
         assert!(
             a.flows.take(&state, "ann").is_some(),
             "bob did not use up ann's sign-in"
         );
+        // In French by default.
+        let fr = handle(&a, &req("POST", "/connect/paste", "url=", ann()));
+        assert!(crate::util::percent_decode(&location(&fr)).contains("aucun code de connexion"));
     }
 
     #[test]
-    fn a_mailbox_to_reconnect_is_shown_with_its_button_and_a_password_one_is_not() {
+    fn starting_a_sign_in_redirects_to_the_provider_with_state_and_pkce() {
         let a = app_with_clients();
-        a.store
-            .put_account(Account {
-                person: "ann".into(),
-                label: "Gmail".into(),
-                user: "ann@example.org".into(),
-                oauth: Some(OAuthLink {
-                    provider: "google".into(),
-                    refresh_token: "rt-secret".into(),
-                    needs_reconnect: true,
-                }),
-                ..Default::default()
-            })
-            .expect("put");
-        a.store
-            .put_account(Account {
-                person: "ann".into(),
-                label: "Plain".into(),
-                user: "plain@example.org".into(),
-                password: "pw".into(),
-                ..Default::default()
-            })
-            .expect("put");
-        let html = page(&a, "ann");
-        assert!(html.contains("To reconnect") && html.contains("name=reconnect") && html.contains("Google sign-in"));
-        assert_eq!(html.matches("To reconnect").count(), 1);
+        let r = handle(&a, &req("POST", "/connect/start", "provider=google", ann()));
+        assert_eq!(r.status, 302);
+        let loc = location(&r);
+        for want in [
+            "https://accounts.google.com/o/oauth2/v2/auth?",
+            "client_id=gid.apps.example",
+            "code_challenge_method=S256",
+            "state=",
+            "code_challenge=",
+            "access_type=offline",
+        ] {
+            assert!(loc.contains(want), "{want} in {loc}");
+        }
         assert!(
-            !html.contains("rt-secret") && !html.contains("gsecret"),
-            "no secret on the page"
+            !loc.contains("gsecret") && !loc.contains("login_hint"),
+            "no secret, and no hint when none was given"
         );
-        // Reconnecting starts a flow for that mailbox only.
-        let r = handle(
+        let m = handle(&a, &req("POST", "/connect/start", "provider=microsoft", ann()));
+        assert!(location(&m).starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"));
+        assert!(!location(&m).contains("client_secret"));
+        // A hint that is not an address is dropped.
+        let bad = handle(
             &a,
             &req(
                 "POST",
                 "/connect/start",
-                "provider=google&reconnect=gmail",
-                Origin::Ingress(Some("ann".into())),
+                "provider=google&login_hint=x%26scope%3Dy",
+                ann(),
             ),
         );
-        assert!(location(&r).starts_with("https://accounts.google.com/"));
-        let r = handle(
-            &a,
-            &req(
-                "POST",
-                "/connect/start",
-                "provider=google&reconnect=plain",
-                Origin::Ingress(Some("ann".into())),
-            ),
+        assert!(!location(&bad).contains("login_hint"));
+        // Unknown provider, or not set up: nothing is started.
+        assert_eq!(
+            handle(&a, &req("POST", "/connect/start", "provider=yahoo", ann())).status,
+            400
         );
+        let r = handle(&app(), &req("POST", "/connect/start", "provider=google", ann()));
+        assert!(location(&r).contains("note=") && !location(&r).contains("accounts.google.com"));
+    }
+
+    #[test]
+    fn without_provider_keys_the_step_says_what_to_fill_in() {
+        let a = app();
+        let html = detect_page(&a, "", "ann@gmail.com");
+        assert!(html.contains("google_client_id") && !html.contains("Se connecter avec Google"));
         assert!(
-            location(&r).contains("note="),
-            "a password mailbox has nothing to reconnect"
+            page(&a, "ann").contains("http://localhost/connect/callback"),
+            "the address to declare is shown"
         );
     }
 
     #[test]
     fn a_form_without_the_page_headers_is_refused() {
         let a = app();
-        let mut r = req("POST", "/invite", "", Origin::Ingress(Some("ann".into())));
+        let mut r = req("POST", "/invite", "", ann());
         r.headers.clear();
         assert_eq!(handle(&a, &r).status, 403);
-    }
-
-    #[test]
-    fn keys_and_invitations_are_shown_once() {
-        let a = app();
-        let r = handle(&a, &req("POST", "/invite", "", Origin::Ingress(Some("ann".into()))));
-        assert!(String::from_utf8_lossy(&r.body).contains("Invitation code"));
-        let r = handle(
-            &a,
-            &req(
-                "POST",
-                "/keys/create",
-                "name=script&area_mail=1&all=1",
-                Origin::Ingress(Some("ann".into())),
-            ),
-        );
-        let html = String::from_utf8_lossy(&r.body).into_owned();
-        let key = html
-            .split("<span class=code>")
-            .nth(1)
-            .and_then(|s| s.split('<').next())
-            .expect("key")
-            .to_string();
-        assert_eq!(a.store.authenticate(&key).expect("valid").rights.areas, vec!["mail"]);
     }
 }

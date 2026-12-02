@@ -157,6 +157,19 @@ pub fn not_configured(p: Provider) -> String {
     }
 }
 
+/// The same, for the page, in the language of the browser.
+pub fn not_configured_in(p: Provider, l: crate::i18n::Lang) -> String {
+    match (l, p) {
+        (crate::i18n::Lang::En, _) => not_configured(p),
+        (_, Provider::Google) => {
+            "La connexion Google n'est pas configurée : renseignez google_client_id et google_client_secret dans les options de l'add-on".into()
+        }
+        (_, Provider::Microsoft) => {
+            "La connexion Microsoft n'est pas configurée : renseignez microsoft_client_id dans les options de l'add-on".into()
+        }
+    }
+}
+
 // ---- PKCE and the authorization address ----
 
 /// (code_verifier, code_challenge) of RFC 7636, method S256.
@@ -177,6 +190,7 @@ pub fn authorize_url(
     redirect: &str,
     state: &str,
     challenge: &str,
+    login_hint: Option<&str>,
 ) -> String {
     let mut q = vec![
         ("client_id", client_id.to_string()),
@@ -197,6 +211,10 @@ pub fn authorize_url(
             q.push(("response_mode", "query".into()));
             q.push(("prompt", "select_account".into()));
         }
+    }
+    // The address the person typed: the sign-in page of the provider opens on that account.
+    if let Some(h) = login_hint.filter(|h| !h.is_empty()) {
+        q.push(("login_hint", h.to_string()));
     }
     let body: Vec<String> = q.iter().map(|(k, v)| format!("{k}={}", percent_encode(v))).collect();
     format!("{}?{}", ep.auth_url, body.join("&"))
@@ -579,6 +597,8 @@ pub struct Flow {
     pub expires: i64,
     /// The mailbox to reconnect, if it is not a new one.
     pub reconnect: Option<String>,
+    /// The name the person gave the new mailbox; empty: its address.
+    pub label: String,
 }
 
 #[derive(Default)]
@@ -586,7 +606,13 @@ pub struct Flows(Mutex<HashMap<String, Flow>>);
 
 impl Flows {
     /// Starts a sign-in: its `state` and the PKCE challenge to put in the authorization address.
-    pub fn start(&self, person: &str, provider: Provider, reconnect: Option<String>) -> Option<(String, String)> {
+    pub fn start(
+        &self,
+        person: &str,
+        provider: Provider,
+        reconnect: Option<String>,
+        label: &str,
+    ) -> Option<(String, String)> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let t = now();
         m.retain(|_, f| f.expires > t);
@@ -603,6 +629,7 @@ impl Flows {
                 verifier,
                 expires: t + FLOW_TTL,
                 reconnect,
+                label: label.to_string(),
             },
         );
         Some((state, challenge))
@@ -693,10 +720,12 @@ mod tests {
             Provider::Google,
             &Provider::Google.endpoints(),
             "cid.apps.example",
-            "https://node.example.ts.net:8796/connect/callback",
+            "https://node.example.org:8796/connect/callback",
             "st4te",
             "chal",
+            Some("ann+x@example.org"),
         );
+        assert!(g.contains("login_hint=ann%2Bx%40example.org"), "{g}");
         assert!(g.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
         for want in [
             "state=st4te",
@@ -705,7 +734,7 @@ mod tests {
             "response_type=code",
             "access_type=offline",
             "prompt=consent",
-            "redirect_uri=https%3A%2F%2Fnode.example.ts.net%3A8796%2Fconnect%2Fcallback",
+            "redirect_uri=https%3A%2F%2Fnode.example.org%3A8796%2Fconnect%2Fcallback",
             "https%3A%2F%2Fmail.google.com%2F",
             "auth%2Fcalendar",
             "auth%2Fcarddav",
@@ -719,7 +748,9 @@ mod tests {
             "https://x/cb",
             "s",
             "c",
+            None,
         );
+        assert!(!m.contains("login_hint"));
         assert!(m.contains("login.microsoftonline.com/common/oauth2/v2.0/authorize"));
         for want in [
             "outlook.office.com%2FIMAP.AccessAsUser.All",
@@ -738,7 +769,7 @@ mod tests {
     #[test]
     fn what_comes_back_is_read_from_an_address_or_a_query() {
         let (c, s, e) =
-            parse_return("https://node.example.ts.net:8796/connect/callback?state=abc&code=4%2F0AX&scope=x#frag");
+            parse_return("https://node.example.org:8796/connect/callback?state=abc&code=4%2F0AX&scope=x#frag");
         assert_eq!((c.as_deref(), s.as_deref(), e), (Some("4/0AX"), Some("abc"), None));
         let (c, s, _) = parse_return("  code=1&state=2 ");
         assert_eq!((c.as_deref(), s.as_deref()), (Some("1"), Some("2")));
@@ -749,17 +780,19 @@ mod tests {
     #[test]
     fn a_flow_is_good_once_for_its_person() {
         let f = Flows::default();
-        let (state, _) = f.start("ann", Provider::Google, None).expect("start");
+        let (state, _) = f.start("ann", Provider::Google, None, "").expect("start");
         assert!(f.take(&state, "bob").is_none(), "not bob's");
         assert!(f.take(&state, "ann").is_some(), "bob's failed try did not use it up");
         assert!(f.take(&state, "ann").is_none(), "good once");
-        let (state, _) = f.start("ann", Provider::Google, None).expect("start");
+        let (state, _) = f.start("ann", Provider::Google, None, "").expect("start");
         assert!(f.take(&state, "ann").is_some());
-        let (state, _) = f.start("ann", Provider::Microsoft, Some("work".into())).expect("start");
+        let (state, _) = f
+            .start("ann", Provider::Microsoft, Some("work".into()), "Work")
+            .expect("start");
         let got = f.take(&state, "ann").expect("flow");
         assert_eq!(
-            (got.provider, got.reconnect.as_deref()),
-            (Provider::Microsoft, Some("work"))
+            (got.provider, got.reconnect.as_deref(), got.label.as_str()),
+            (Provider::Microsoft, Some("work"), "Work")
         );
         assert!(f.take(&state, "ann").is_none());
         assert!(f.take("unknown", "ann").is_none());

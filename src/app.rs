@@ -17,6 +17,8 @@ pub struct App {
     pub consents: Mutex<HashMap<String, Consent>>,
     /// Google and Microsoft sign-ins started on the page and not yet finished.
     pub flows: Flows,
+    /// The lookups the page makes to recognise a provider (DNS, autoconfig); replaced by answers in tests.
+    pub net: crate::provider::Net,
 }
 
 pub struct Consent {
@@ -71,6 +73,7 @@ impl App {
             limits: Limiter::default(),
             consents: Mutex::new(HashMap::new()),
             flows: Flows::default(),
+            net: crate::provider::Net::real(),
         }
     }
 

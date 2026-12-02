@@ -74,7 +74,7 @@ impl std::fmt::Debug for OAuthLink {
 
 /// What a connection may do. `areas` is a subset of mail, send, calendar, contacts; a read-only connection
 /// can read what its areas cover and change nothing, and can never send.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Rights {
     pub areas: Vec<String>,
     pub read_only: bool,
@@ -85,14 +85,27 @@ pub struct Rights {
 
 pub const AREAS: [&str; 4] = ["mail", "send", "calendar", "contacts"];
 
-#[cfg(test)]
 impl Rights {
+    /// Full access: every area, not read only, every mailbox of the person (those added later included). This is what a
+    /// new connection or key has unless its owner restricts it in the advanced settings; the assistant then allows or
+    /// refuses each tool on its side. A stored connection keeps the rights it was given.
     pub fn all() -> Rights {
         Rights {
             areas: AREAS.iter().map(|a| a.to_string()).collect(),
             read_only: false,
             accounts: vec![],
         }
+    }
+
+    /// True for exactly the rights of `all()`.
+    pub fn is_full(&self) -> bool {
+        *self == Rights::all()
+    }
+}
+
+impl Default for Rights {
+    fn default() -> Rights {
+        Rights::all()
     }
 }
 
