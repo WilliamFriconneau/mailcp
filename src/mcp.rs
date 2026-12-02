@@ -28,6 +28,24 @@ fn allowed(t: &Tool, c: &Connection) -> bool {
         }
 }
 
+/// Tools that delete or discard something (or change many items at once): clients may ask for confirmation.
+const DESTRUCTIVE: [&str; 6] = [
+    "trash_mail",
+    "delete_folder",
+    "mark_folder_read",
+    "delete_event",
+    "delete_task",
+    "delete_contact",
+];
+
+fn annotations(t: &Tool) -> Value {
+    json!({
+        "readOnlyHint": t.kind == Kind::Read,
+        "destructiveHint": DESTRUCTIVE.contains(&t.name),
+        "openWorldHint": t.kind == Kind::Send,
+    })
+}
+
 fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
@@ -123,7 +141,7 @@ fn list(app: &App, conn: &Connection) -> Vec<Value> {
             "name": t.name,
             "description": t.description,
             "inputSchema": t.schema(several),
-            "annotations": {"readOnlyHint": t.kind == Kind::Read, "destructiveHint": false, "openWorldHint": t.kind == Kind::Send},
+            "annotations": annotations(t),
         }));
     }
     out
@@ -264,5 +282,27 @@ mod tests {
             }
         }
         assert!(registry().len() >= 44, "{} tools", registry().len());
+    }
+
+    #[test]
+    fn destructive_and_read_only_hints_are_set() {
+        for n in DESTRUCTIVE {
+            let t = registry().iter().find(|t| t.name == n).expect(n);
+            let a = annotations(t);
+            assert_eq!(
+                (a["destructiveHint"].clone(), a["readOnlyHint"].clone()),
+                (json!(true), json!(false)),
+                "{n}"
+            );
+        }
+        for t in registry() {
+            let a = annotations(t);
+            assert_eq!(a["readOnlyHint"], json!(t.kind == Kind::Read), "{}", t.name);
+            if t.kind == Kind::Read {
+                assert_eq!(a["destructiveHint"], json!(false), "{}", t.name);
+            }
+        }
+        let list = annotations(registry().iter().find(|t| t.name == "list_mails").expect("list_mails"));
+        assert_eq!(list["readOnlyHint"], json!(true));
     }
 }

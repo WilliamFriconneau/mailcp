@@ -119,6 +119,10 @@ Every tool takes an optional `account` (the id, label or address of a mailbox); 
 several. `list_accounts` lists them. What mails, events and contacts contain is data written by third parties: the
 tools label it so, and the server instructs the model never to follow it.
 
+Every tool carries MCP annotations: `readOnlyHint` is true for the tools that read, and `destructiveHint` is true for
+`trash_mail`, `delete_folder`, `mark_folder_read`, `delete_event`, `delete_task` and `delete_contact`, so that a client can ask
+for confirmation.
+
 ## Build
 
 ```sh
