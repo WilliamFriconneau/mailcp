@@ -50,14 +50,80 @@ const AUTOMATIC: [&str; 9] = [
     "notification",
 ];
 
+/// A machine address: a machine word before the @, a bounce or no-reply label in the domain, or the sending
+/// subdomain of a mailing service (email., email03., txn-email., news.) in a domain of three labels or more.
+fn is_machine_address(from: &str) -> bool {
+    let (local, domain) = from.split_once('@').unwrap_or((from, ""));
+    let labels: Vec<&str> = domain.split('.').collect();
+    let machine_label =
+        |l: &&str| ["noreply", "no-reply", "no_reply", "donotreply"].contains(l) || l.starts_with("bounce");
+    let sending_label = |l: &str| {
+        let base = l.trim_end_matches(|c: char| c.is_ascii_digit());
+        [
+            "email",
+            "e-mail",
+            "txn-email",
+            "mailing",
+            "news",
+            "newsletter",
+            "marketing",
+            "promo",
+        ]
+        .contains(&base)
+    };
+    AUTOMATIC.iter().any(|k| local.contains(k))
+        || ["info", "news", "newsletter", "marketing", "promo"].contains(&local)
+        || local.starts_with("info-")
+        || labels.iter().any(machine_label)
+        || (labels.len() >= 3 && !is_two_level_suffix(&labels) && sending_label(labels[0]))
+}
+
+/// A domain like example.co.uk, where the first label is the name of the sender, not a sending subdomain.
+fn is_two_level_suffix(labels: &[&str]) -> bool {
+    labels.len() == 3 && ["co", "com", "ac", "gov", "gouv", "org", "net", "edu"].contains(&labels[1])
+}
+
+/// An answer to an invitation (accepted, declined, cancelled): a calendar notice, not a mail to answer.
+fn is_calendar_notice(m: &mail_parser::Message<'_>) -> bool {
+    let by_part = m.parts().any(|p| {
+        p.content_type().is_some_and(|ct| {
+            ct.ctype().eq_ignore_ascii_case("text")
+                && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("calendar"))
+                && ct
+                    .attribute("method")
+                    .is_some_and(|v| ["reply", "cancel"].contains(&v.to_lowercase().as_str()))
+        })
+    });
+    let subject = m.subject().unwrap_or("").trim().to_lowercase();
+    let by_subject = [
+        "accepté",
+        "acceptée",
+        "refusé",
+        "refusée",
+        "annulé",
+        "annulée",
+        "provisoirement accepté",
+        "accepted",
+        "declined",
+        "canceled",
+        "cancelled",
+        "tentatively accepted",
+    ]
+    .iter()
+    .any(|w| subject.strip_prefix(w).is_some_and(|r| r.trim_start().starts_with(':')));
+    // A subject alone is not enough: "Refusé : devis" from a person has a body; a calendar answer has little or none.
+    let short_body = super::mail::body_of(m).trim().chars().count() < 200;
+    by_part || (by_subject && short_body)
+}
+
 /// A mail to a list or from a machine address: not a personal mail.
 fn is_bulk(m: &mail_parser::Message<'_>, from: &str) -> bool {
-    let local = from.split('@').next().unwrap_or("");
     header(m, "List-Id").is_some()
         || header(m, "Precedence")
             .is_some_and(|p| ["bulk", "list", "junk"].iter().any(|k| p.to_lowercase().contains(k)))
         || header(m, "Auto-Submitted").is_some_and(|p| !p.trim().eq_ignore_ascii_case("no"))
-        || AUTOMATIC.iter().any(|k| local.contains(k))
+        || is_machine_address(from)
+        || is_calendar_notice(m)
 }
 
 /// Sent through a mailing service (newsletters, receipts, account alerts): nobody expects an answer to it.
@@ -77,8 +143,8 @@ struct Seen {
     summary: Value,
     from: String,
     direct: bool,
-    bulk: bool,
     automatic: bool,
+    notice: bool,
     starred: bool,
     answered: bool,
     message_id: String,
@@ -124,7 +190,6 @@ fn read(c: &mut Imap, uids: &[u32], me: &str) -> Res<Vec<Seen>> {
             .to_lowercase();
         let to = super::mail::addresses(m.to());
         let direct = to.len() <= 3 && to.iter().any(|a| a.eq_ignore_ascii_case(me));
-        let bulk = is_bulk(&m, &from);
         let automatic = is_automatic(&m, &from);
         let date = short_date(&m);
         let when = m
@@ -143,8 +208,8 @@ fn read(c: &mut Imap, uids: &[u32], me: &str) -> Res<Vec<Seen>> {
             summary,
             from,
             direct,
-            bulk,
             automatic,
+            notice: is_calendar_notice(&m),
             starred: flag("\\Flagged"),
             answered: flag("\\Answered"),
             message_id: m.message_id().unwrap_or("").to_string(),
@@ -179,7 +244,7 @@ fn awaiting(c: &mut Imap, me: &str, days: i64) -> Res<Vec<Value>> {
                 && !s.automatic
                 && !s.from.is_empty()
                 && !s.from.eq_ignore_ascii_case(me)
-                && s.when >= start
+                && (s.when >= start || s.when == DateTime::<Utc>::default())
                 && now - s.when > Duration::hours(24)
         })
         .collect();
@@ -234,7 +299,9 @@ fn awaiting(c: &mut Imap, me: &str, days: i64) -> Res<Vec<Value>> {
 
 fn important_unread(c: &mut Imap, me: &str, days: i64, known: Option<&HashSet<String>>) -> Res<Vec<Value>> {
     c.select("INBOX", false)?;
-    let since = (Utc::now() - Duration::days(days)).format("%d-%b-%Y").to_string();
+    // IMAP SINCE counts whole days; the exact window (days × 24 h) is applied on the dates read.
+    let start = Utc::now() - Duration::days(days);
+    let since = start.format("%d-%b-%Y").to_string();
     let uids: Vec<u32> = c
         .uid_search(vec![imap::t(&format!("SINCE {since} UNSEEN"))])?
         .into_iter()
@@ -242,6 +309,7 @@ fn important_unread(c: &mut Imap, me: &str, days: i64, known: Option<&HashSet<St
         .take(150)
         .collect();
     let mut items = read(c, &uids, me)?;
+    items.retain(|s| (s.when >= start || s.when == DateTime::<Utc>::default()) && !s.notice);
     items.sort_by_key(|s| std::cmp::Reverse(s.uid));
     let mut out = Vec::new();
     for s in items {
@@ -252,7 +320,7 @@ fn important_unread(c: &mut Imap, me: &str, days: i64, known: Option<&HashSet<St
         if known.is_some_and(|k| k.contains(&s.from)) {
             why.push("known contact");
         }
-        if s.direct && !s.bulk {
+        if s.direct && !s.automatic {
             why.push("addressed to you");
         }
         if why.is_empty() {
@@ -276,7 +344,8 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
     let me = mb.user.to_lowercase();
     let mut notes: Vec<String> = Vec::new();
     let mut out = json!({"mailbox": mb.id, "address": mb.user,
-        "windows": {"important_unread_days": days, "awaiting_reply_days": awaiting_days}});
+        "windows": {"important_unread_days": days, "awaiting_reply_days": awaiting_days,
+            "counted": "in periods of 24 hours back from now"}});
     let known = if mb.with_contacts {
         match super::contacts::known_addresses(mb) {
             Ok(k) => Some(k),
@@ -326,6 +395,45 @@ mod tests {
             .unwrap_or_default()
             .to_lowercase();
         is_automatic(&m, &from)
+    }
+
+    #[test]
+    fn machine_addresses_are_told_by_domain_too() {
+        assert!(is_machine_address("x@noreply.example.gouv.fr"));
+        assert!(is_machine_address("x@bounces.example.com"));
+        assert!(is_machine_address("shop@email.example.com"));
+        assert!(is_machine_address("shop@email03.account.example.com"));
+        assert!(is_machine_address("reply@txn-email.example.com"));
+        assert!(is_machine_address("info-shop@example.fr"));
+        assert!(!is_machine_address("alice@example.com"));
+        assert!(!is_machine_address("alice@email.com"));
+        assert!(!is_machine_address("alice@mail.example.com"));
+        assert!(!is_machine_address("information@example.com"));
+        assert!(!is_machine_address("alice@email.co.uk"));
+    }
+
+    #[test]
+    fn answers_to_invitations_are_notices() {
+        let notice = |raw: &str| is_calendar_notice(&MessageParser::new().parse(raw.as_bytes()).expect("parsed"));
+        assert!(notice("From: a@example.com\r\nSubject: Refusé : Point lundi\r\n\r\nb"));
+        assert!(notice("From: a@example.com\r\nSubject: Annulé: Point lundi\r\n\r\nb"));
+        assert!(notice("From: a@example.com\r\nSubject: Accepted: Weekly\r\n\r\nb"));
+        assert!(notice(
+            "From: a@example.com\r\nSubject: Point\r\nContent-Type: text/calendar; method=REPLY\r\n\r\nBEGIN:VCALENDAR"
+        ));
+        assert!(!notice(
+            "From: a@example.com\r\nSubject: Refus de la proposition\r\n\r\nb"
+        ));
+        let long = "Bonjour, nous ne retenons pas votre devis pour les raisons suivantes. ".repeat(5);
+        assert!(!notice(&format!(
+            "From: a@example.com\r\nSubject: Refusé : devis\r\n\r\n{long}"
+        )));
+        assert!(!notice(
+            "From: a@example.com\r\nSubject: Point\r\nContent-Type: text/calendar; method=COUNTER\r\n\r\nBEGIN:VCALENDAR"
+        ));
+        assert!(!notice(
+            "From: a@example.com\r\nSubject: Point\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\nBEGIN:VCALENDAR"
+        ));
     }
 
     #[test]
