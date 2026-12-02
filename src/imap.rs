@@ -15,7 +15,7 @@ const MAX_IDLE: usize = 4;
 const MARK: char = '\u{0}';
 
 /// Where and as whom to connect.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone)]
 pub struct Login {
     pub host: String,
     pub port: u16,
@@ -24,6 +24,26 @@ pub struct Login {
     pub password: String,
     /// Sign in with SASL XOAUTH2 (Google, Microsoft) instead of LOGIN.
     pub xoauth: bool,
+}
+
+impl std::fmt::Debug for Login {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Login")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &"<hidden>")
+            .field("xoauth", &self.xoauth)
+            .finish()
+    }
+}
+
+impl Login {
+    /// What identifies a pooled connection: the server and the user, not the secret. A session that is open stays
+    /// good when the access token that opened it expires, and a new token must not leave a new connection behind.
+    fn key(&self) -> PoolKey {
+        (self.host.clone(), self.port, self.user.clone())
+    }
 }
 
 /// A piece of a command: plain text, or a literal sent after the server's go-ahead.
@@ -658,9 +678,11 @@ fn decode_b64(s: &str) -> Vec<u8> {
 
 // ---- the pool ----
 
+type PoolKey = (String, u16, String);
+
 #[derive(Default)]
 pub struct Pool {
-    idle: Mutex<HashMap<Login, Vec<(Imap, Instant)>>>,
+    idle: Mutex<HashMap<PoolKey, Vec<(Imap, Instant)>>>,
 }
 
 pub struct Lease {
@@ -694,7 +716,7 @@ impl Drop for Lease {
                 return;
             }
             let mut idle = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner());
-            let list = idle.entry(self.login.clone()).or_default();
+            let list = idle.entry(self.login.key()).or_default();
             if list.len() < MAX_IDLE {
                 list.push((c, Instant::now()));
             }
@@ -708,7 +730,7 @@ impl Pool {
         loop {
             let taken = {
                 let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-                let list = idle.entry(login.clone()).or_default();
+                let list = idle.entry(login.key()).or_default();
                 list.retain(|(_, since)| since.elapsed() < IDLE_LIMIT);
                 list.pop()
             };
@@ -755,6 +777,27 @@ mod tests {
         let (n, _) = parse_string("NIL x", &[], &mut 0);
         assert_eq!(n, "");
         assert_eq!(number_after("* 3 FETCH (UID 4521 FLAGS ())", "UID "), Some(4521));
+    }
+
+    #[test]
+    fn a_login_never_prints_its_secret_and_the_pool_ignores_it() {
+        let l = |t: &str| Login {
+            host: "imap.example.org".into(),
+            port: 993,
+            user: "a@example.org".into(),
+            password: t.into(),
+            xoauth: true,
+        };
+        let shown = format!("{:?}", l("ya29.secret-token"));
+        assert!(!shown.contains("secret-token") && shown.contains("<hidden>") && shown.contains("a@example.org"));
+        assert_eq!(
+            l("token-1").key(),
+            l("token-2").key(),
+            "a new token is the same pool entry"
+        );
+        let mut other = l("token-1");
+        other.user = "b@example.org".into();
+        assert_ne!(other.key(), l("token-1").key());
     }
 
     #[test]
