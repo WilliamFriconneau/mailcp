@@ -172,22 +172,39 @@ fn client_ip(peer: &str, headers: &HashMap<String, String>) -> String {
         headers
             .get("x-forwarded-for")
             .and_then(|v| v.rsplit(',').next())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| peer.to_string())
+            .map(str::trim)
+            // Anything that is not an address (garbage, a name, an empty entry) is not believed.
+            .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+            .map_or_else(|| peer.to_string(), str::to_string)
     } else {
         peer.to_string()
     }
 }
 
-fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
-    let mut headers = HashMap::new();
-    for h in rq.headers() {
-        headers.insert(
-            h.field.as_str().as_str().to_ascii_lowercase(),
-            h.value.as_str().to_string(),
-        );
+/// The headers by lowercase name. A field that comes on several lines is one list (RFC 7230, section 3.2.2): the values
+/// are joined with a comma, in order. For X-Forwarded-For this keeps the entry added last, by the proxy, at the right.
+fn collect_headers<'a>(lines: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<String, String> {
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for (name, value) in lines {
+        let name = name.to_ascii_lowercase();
+        if name == "x-forwarded-for"
+            && let Some(old) = headers.get_mut(&name)
+        {
+            old.push_str(", ");
+            old.push_str(value);
+        } else {
+            headers.insert(name, value.to_string());
+        }
     }
+    headers
+}
+
+fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
+    let headers = collect_headers(
+        rq.headers()
+            .iter()
+            .map(|h| (h.field.as_str().as_str(), h.value.as_str())),
+    );
     let url = rq.url().to_string();
     let (path, q) = url.split_once('?').unwrap_or((&url, ""));
     let (path, query) = (util::percent_decode(path), util::form(q));
@@ -313,5 +330,28 @@ mod tests {
         assert_eq!(body_cap("/oauth/token"), 64 * 1024);
         assert_eq!(body_cap("/mcp"), 14 * 1024 * 1024);
         assert_eq!(body_cap("/"), 14 * 1024 * 1024);
+    }
+
+    #[test]
+    fn repeated_forwarded_lines_are_joined_and_the_last_entry_wins() {
+        let h = collect_headers(
+            [
+                ("X-Forwarded-For", "6.6.6.6"),
+                ("Host", "a"),
+                ("x-forwarded-for", "203.0.113.9"),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(h["x-forwarded-for"], "6.6.6.6, 203.0.113.9");
+        assert_eq!(h["host"], "a");
+        assert_eq!(client_ip("172.30.32.2", &h), "203.0.113.9");
+    }
+
+    #[test]
+    fn an_entry_that_is_not_an_address_is_ignored() {
+        for v in ["1.1.1.1, garbage", "1.1.1.1, 2.2.2.2:80", "unknown", "1.1.1.1,"] {
+            assert_eq!(client_ip("172.30.32.2", &xff(v)), "172.30.32.2", "{v}");
+        }
+        assert_eq!(client_ip("172.30.32.2", &xff("x, 2001:db8::1")), "2001:db8::1");
     }
 }
