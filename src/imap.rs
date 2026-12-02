@@ -103,11 +103,46 @@ pub struct Imap {
     pub broken: bool,
 }
 
+/// Certificates of an authority to trust besides the public ones, from the PEM file named by `MAILCP_EXTRA_CA`: for a
+/// mail or calendar server of your own with a certificate you made, and for tests. Unset, nothing changes. A file that
+/// cannot be read is a start-up problem worth seeing: it is reported once and ignored.
+pub fn extra_roots() -> Vec<Vec<u8>> {
+    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    ROOTS
+        .get_or_init(|| {
+            let Some(path) = std::env::var("MAILCP_EXTRA_CA").ok().filter(|p| !p.is_empty()) else {
+                return Vec::new();
+            };
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("MAILCP_EXTRA_CA: cannot read {path}: {e}");
+                    return Vec::new();
+                }
+            };
+            use base64::Engine;
+            let mut out = Vec::new();
+            for block in text.split("-----BEGIN CERTIFICATE-----").skip(1) {
+                let body = block.split("-----END CERTIFICATE-----").next().unwrap_or("");
+                let clean: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+                match base64::engine::general_purpose::STANDARD.decode(clean) {
+                    Ok(der) => out.push(der),
+                    Err(e) => eprintln!("MAILCP_EXTRA_CA: a certificate in {path} is not valid: {e}"),
+                }
+            }
+            out
+        })
+        .clone()
+}
+
 pub fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            for der in extra_roots() {
+                let _ = roots.add(rustls::pki_types::CertificateDer::from(der));
+            }
             let provider = Arc::new(rustls::crypto::ring::default_provider());
             let cfg = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

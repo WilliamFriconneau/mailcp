@@ -622,8 +622,21 @@ fn transport(mb: &Mailbox) -> Res<SmtpTransport> {
             .timeout(Some(Duration::from_secs(60)))
             .build());
     }
-    Ok(SmtpTransport::relay(&mb.smtp_host)
-        .map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?
+    let mut relay =
+        SmtpTransport::relay(&mb.smtp_host).map_err(|e| format!("bad SMTP server {}: {e}", mb.smtp_host))?;
+    let extra = crate::imap::extra_roots();
+    if !extra.is_empty() {
+        // A server with a certificate of its own authority (MAILCP_EXTRA_CA): trusted in addition to the public ones.
+        use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
+        let mut tls = TlsParameters::builder(mb.smtp_host.clone());
+        for der in extra {
+            if let Ok(c) = Certificate::from_der(der) {
+                tls = tls.add_root_certificate(c);
+            }
+        }
+        relay = relay.tls(Tls::Wrapper(tls.build().map_err(|e| format!("TLS: {e}"))?));
+    }
+    Ok(relay
         .port(mb.smtp_port)
         .credentials(Credentials::new(login.user, login.password))
         .timeout(Some(Duration::from_secs(60)))
