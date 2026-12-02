@@ -57,6 +57,7 @@ details.adv{margin-top:1rem;border-top:1px solid var(--line);padding-top:.35rem}
 code,.code{font:1rem ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere}\
 .code{display:block;padding:.6rem;border:1px dashed var(--field);border-radius:8px;margin:.5rem 0}\
 .sub{margin-left:1.8rem}\
+table.log{width:100%;border-collapse:collapse;font-size:.9rem}table.log th,table.log td{text-align:left;padding:.2rem .5rem .2rem 0;border-bottom:1px solid var(--line);vertical-align:top}\
 fieldset{border:0;margin:1.1rem 0 0;padding:0;min-width:0}legend{font-weight:650;padding:0;margin-bottom:.2rem}\
 label.opt{display:flex;gap:.7rem;align-items:flex-start;font-weight:400;border:1px solid var(--line);border-radius:10px;padding:.65rem .8rem;margin:.4rem 0;cursor:pointer}\
 label.opt:has(input:checked){border-color:var(--acc);box-shadow:inset 0 0 0 1px var(--acc)}label.opt .mute{display:block}\
@@ -700,8 +701,65 @@ fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
     )
 }
 
-fn audit_block(_app: &App, _l: Lang, _c: &Connection) -> String {
-    String::new()
+/// The journal of a connection, folded: when, which tool, which mailbox, and whether it worked. No mail content.
+fn audit_block(app: &App, l: Lang, c: &Connection) -> String {
+    let all = app.store.journal_of(&c.id, &c.client_id);
+    let shown = 50;
+    let mut rows = String::new();
+    for e in all.iter().take(shown) {
+        let outcome = if e.ok {
+            format!("<span class=ok>{}</span>", l.t("OK", "OK"))
+        } else {
+            format!(
+                "<span class=bad>{}{}</span>",
+                l.t("Erreur", "Error"),
+                if e.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", html_escape(&e.detail))
+                }
+            )
+        };
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td></tr>",
+            datetime_s(e.ts),
+            html_escape(&e.tool),
+            html_escape(&e.account),
+            outcome
+        ));
+    }
+    let body = if rows.is_empty() {
+        format!(
+            "<p class=hint>{}</p>",
+            l.t("Aucune activité enregistrée.", "No activity recorded.")
+        )
+    } else {
+        format!(
+            "<table class=log><thead><tr><th>{}</th><th>{}</th><th>{}</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=hint>{}</p>",
+            l.t("Date (UTC)", "Date (UTC)"),
+            l.t("Outil", "Tool"),
+            l.t("Boîte", "Mailbox"),
+            tr!(
+                l,
+                "Les {} dernières actions, sans le contenu des mails.",
+                "The last {} actions, without the content of any mail.",
+                all.len().min(shown)
+            ),
+        )
+    };
+    format!(
+        "<details class=adv><summary>{} ({})</summary>{body}</details>",
+        l.t("Journal d'activité", "Activity log"),
+        all.len()
+    )
+}
+
+fn datetime_s(ts: i64) -> String {
+    chrono::Utc
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
 }
 
 /// The address of the page as the browser sees it: Home Assistant ingress serves it under a prefix it names in a header.

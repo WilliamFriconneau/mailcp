@@ -3,7 +3,7 @@
 
 use crate::app::App;
 use crate::http::{Req, Resp};
-use crate::state::{Account, Connection, Level};
+use crate::state::{Account, AuditEntry, Connection, Level};
 use crate::tools::{self, Args, Kind, Tool};
 use crate::util::Res;
 use serde_json::{Value, json};
@@ -170,6 +170,23 @@ fn pick(app: &App, conn: &Connection, wanted: Option<&str>) -> Res<Account> {
     }
 }
 
+/// Notes one call in the journal of the connection: the tool, the mailbox and the outcome, never the arguments or what
+/// came back. A tool name the server does not have is written as `?`.
+fn journal(app: &App, conn: &Connection, tool: &str, account: &str, result: Value, detail: &str) -> Value {
+    let ok = result["isError"] != json!(true);
+    app.store.record_call(AuditEntry {
+        ts: crate::state::now(),
+        conn: conn.id.clone(),
+        client: crate::util::clean_name(&conn.client_name, 80),
+        client_id: conn.client_id.clone(),
+        tool: tool.to_string(),
+        account: account.to_string(),
+        ok,
+        detail: if ok { String::new() } else { detail.to_string() },
+    });
+    result
+}
+
 fn call(app: &App, conn: &Connection, params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -178,32 +195,39 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
             .iter()
             .map(|a| json!({"id": a.id, "label": a.label, "address": a.user}))
             .collect();
-        return text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
+        let r = text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false);
+        return journal(app, conn, name, "", r, "");
     }
     let Some(tool) = registry().iter().find(|t| t.name == name) else {
-        return text_result(format!("unknown tool: {name}"), true);
+        let r = text_result(format!("unknown tool: {name}"), true);
+        return journal(app, conn, "?", "", r, "unknown-tool");
     };
     if !allowed(tool, conn) {
-        return text_result(
+        let r = text_result(
             format!("this connection may not use {name}: its owner did not grant it"),
             true,
         );
+        return journal(app, conn, name, "", r, "not-granted");
     }
     let a = Args(&args);
     let account = match pick(app, conn, a.str("account")) {
         Ok(x) => x,
-        Err(e) => return text_result(e, true),
+        Err(e) => return journal(app, conn, name, "", text_result(e, true), "no-mailbox"),
     };
     eprintln!("tool {name} by {} on {}", conn.person, account.id);
     let mb = app.mailbox(&account);
     if let Some(e) = &mb.setup_error {
-        return text_result(e.clone(), true);
+        return journal(app, conn, name, &account.id, text_result(e.clone(), true), "setup");
     }
-    match (tool.run)(&mb, &a) {
-        Ok(Value::String(s)) => text_result(s, false),
-        Ok(v) => text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
-        Err(e) => text_result(e, true),
-    }
+    let (r, detail) = match (tool.run)(&mb, &a) {
+        Ok(Value::String(s)) => (text_result(s, false), ""),
+        Ok(v) => (
+            text_result(serde_json::to_string_pretty(&v).unwrap_or_default(), false),
+            "",
+        ),
+        Err(e) => (text_result(e, true), "failed"),
+    };
+    journal(app, conn, name, &account.id, r, detail)
 }
 
 #[cfg(test)]
@@ -290,6 +314,35 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap_or("").to_string())
             .collect();
         assert!(!listed.iter().any(|t| t == "send_draft" || t == "invite"));
+        // The refusal is in the journal: the tool and the outcome, nothing of the arguments.
+        let j = app.store.journal_of("c", "x");
+        assert_eq!(
+            (j[0].tool.as_str(), j[0].ok, j[0].detail.as_str()),
+            ("send_mail", false, "not-granted")
+        );
+        assert!(!format!("{j:?}").contains("bob@example.com"));
+    }
+
+    #[test]
+    fn every_call_is_journalled_without_its_content_and_the_journal_is_bounded() {
+        let app = crate::app::App::new(
+            crate::config::Config::load(None).expect("config"),
+            crate::state::Store::open(None).expect("store"),
+        );
+        let c = conn(&["mail"], false);
+        for _ in 0..(crate::state::AUDIT_MAX + 5) {
+            call(&app, &c, &json!({"name": "list_accounts"}));
+        }
+        call(&app, &c, &json!({"name": "nonexistent_tool_with_secret_name"}));
+        let j = app.store.journal_of("c", "x");
+        assert_eq!(j.len(), crate::state::AUDIT_MAX);
+        assert_eq!(
+            (j[0].tool.as_str(), j[0].ok),
+            ("?", false),
+            "an unknown name is not stored"
+        );
+        assert!(!format!("{j:?}").contains("secret_name"));
+        assert_eq!((app.store.health().0, app.store.health().1), (0, 0));
     }
 
     #[test]

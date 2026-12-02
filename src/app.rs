@@ -96,6 +96,21 @@ impl App {
     }
 }
 
+/// The health check: counts and a time, nothing about a person (no address, no name).
+fn health(app: &App) -> Resp {
+    let (accounts, oauth_errors_24h, last_ok_provider_call) = app.store.health();
+    Resp::json(
+        200,
+        &serde_json::json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "accounts": accounts,
+            "oauth_errors_24h": oauth_errors_24h,
+            "last_ok_provider_call": last_ok_provider_call,
+        }),
+    )
+}
+
 pub fn route(app: &App, req: Req) -> Resp {
     let path = req.path.trim_end_matches('/');
     // Each person has an address of their own: /mcp/<person>.
@@ -106,10 +121,7 @@ pub fn route(app: &App, req: Req) -> Resp {
         return oauth::protected_resource(app, Some(name));
     }
     match path {
-        "/health" => Resp::json(
-            200,
-            &serde_json::json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
-        ),
+        "/health" => health(app),
         "/mcp" => mcp::handle(app, &req, None),
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
             oauth::protected_resource(app, None)
@@ -121,5 +133,72 @@ pub fn route(app: &App, req: Req) -> Resp {
         "/oauth/token" => oauth::token(app, &req),
         "/oauth/authorize" => oauth::authorize(app, &req),
         _ => web::handle(app, &req),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Origin;
+    use crate::state::{Account, AuditEntry, Store};
+
+    fn get(app: &App, origin: Origin) -> serde_json::Value {
+        let req = Req {
+            method: "GET".into(),
+            path: "/health".into(),
+            query: Default::default(),
+            headers: Default::default(),
+            body: vec![],
+            ip: "203.0.113.1".into(),
+            origin,
+        };
+        let r = route(app, req);
+        assert_eq!(r.status, 200);
+        serde_json::from_slice(&r.body).expect("json")
+    }
+
+    #[test]
+    fn health_counts_and_says_nothing_about_anyone() {
+        let app = App::new(
+            crate::config::Config::load(None).expect("config"),
+            Store::open(None).expect("store"),
+        );
+        let v = get(&app, Origin::Public);
+        assert_eq!(
+            (v["ok"].clone(), v["accounts"].clone(), v["oauth_errors_24h"].clone()),
+            (true.into(), 0.into(), 0.into())
+        );
+        assert!(v["last_ok_provider_call"].is_null() && v["version"].is_string());
+        app.store
+            .put_account(Account {
+                person: "ann".into(),
+                label: "Home".into(),
+                user: "ann@example.com".into(),
+                ..Account::default()
+            })
+            .expect("account");
+        let entry = |ok: bool, tool: &str, ts: i64| AuditEntry {
+            ts,
+            conn: "c".into(),
+            client: "Claude".into(),
+            tool: tool.into(),
+            ok,
+            ..AuditEntry::default()
+        };
+        let now = crate::state::now();
+        app.store.record_oauth(entry(false, "oauth:code", now));
+        app.store.record_oauth(entry(false, "oauth:code", now - 2 * 86_400));
+        app.store.record_call(entry(true, "list_mails", now - 5));
+        let v = get(&app, Origin::Tailnet(None));
+        assert_eq!(
+            (v["accounts"].clone(), v["oauth_errors_24h"].clone()),
+            (1.into(), 1.into())
+        );
+        assert_eq!(v["last_ok_provider_call"], serde_json::json!(now - 5));
+        let text = v.to_string();
+        assert!(
+            !text.contains("ann") && !text.contains("Home") && !text.contains("example.com"),
+            "{text}"
+        );
     }
 }

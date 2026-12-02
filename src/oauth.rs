@@ -13,7 +13,7 @@
 use crate::app::{App, Consent};
 use crate::http::{Origin, Req, Resp};
 use crate::i18n::Lang;
-use crate::state::{ACCESS_TTL, CODE_TTL, Code, now};
+use crate::state::{ACCESS_TTL, AuditEntry, CODE_TTL, Code, now};
 use crate::util::{self, html_escape, percent_encode, sha256_hex};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -592,12 +592,22 @@ fn exchange(app: &App, req: &Req) -> Resp {
     } else {
         get("client_id").to_string()
     };
-    if app.store.client(&client_id).is_none() {
+    let Some(client) = app.store.client(&client_id) else {
+        note_exchange(app, "", "", "?", "", false, "invalid_client");
         return oauth_error(401, "invalid_client", "unknown client");
-    }
-    let tokens = match get("grant_type") {
+    };
+    // What the journal gets: the client, the kind of exchange and the outcome. Never a code, a token or a verifier.
+    let name = util::clean_name(&client.name, 80);
+    let (grant, fail) = match get("grant_type") {
+        "authorization_code" => ("code", "invalid_grant"),
+        "refresh_token" => ("refresh", "invalid_grant"),
+        _ => ("?", "unsupported_grant_type"),
+    };
+    let failed = |why: &str| note_exchange(app, "", &client_id, grant, &name, false, why);
+    let (tokens, conn) = match get("grant_type") {
         "authorization_code" => {
             let Ok(Some(code)) = app.store.take_code(get("code")) else {
+                failed("unknown-or-used-code");
                 return oauth_error(400, "invalid_grant", "unknown or used code");
             };
             let computed = URL_SAFE_NO_PAD.encode(Sha256::digest(get("code_verifier").as_bytes()));
@@ -606,23 +616,55 @@ fn exchange(app: &App, req: &Req) -> Resp {
                 || code.expires < now()
                 || computed != code.challenge
             {
+                failed("code-expired-or-mismatch");
                 return oauth_error(400, "invalid_grant", "code expired or not for this client");
             }
-            app.store.issue(&code.person, &client_id, code.rights)
+            let conn = format!(
+                "{}-{}",
+                crate::state::slug(&code.person),
+                crate::state::slug(&client_id)
+            );
+            (app.store.issue(&code.person, &client_id, code.rights), conn)
         }
         "refresh_token" => match app.store.refresh(get("refresh_token"), &client_id) {
-            Ok(Some(t)) => Ok(t),
-            _ => return oauth_error(400, "invalid_grant", "unknown, used or revoked refresh token"),
+            Ok(Some(t)) => (Ok(t), String::new()),
+            _ => {
+                failed("unknown-used-or-revoked-refresh");
+                return oauth_error(400, "invalid_grant", "unknown, used or revoked refresh token");
+            }
         },
-        _ => return oauth_error(400, "unsupported_grant_type", "authorization_code or refresh_token"),
+        _ => {
+            failed(fail);
+            return oauth_error(400, "unsupported_grant_type", "authorization_code or refresh_token");
+        }
     };
     match tokens {
-        Ok((access, refresh)) => Resp::json(
-            200,
-            &json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "mail"}),
-        ),
-        Err(_) => oauth_error(500, "server_error", "storage failed"),
+        Ok((access, refresh)) => {
+            note_exchange(app, &conn, &client_id, grant, &name, true, "");
+            Resp::json(
+                200,
+                &json!({"access_token": access, "token_type": "Bearer", "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": "mail"}),
+            )
+        }
+        Err(_) => {
+            failed("storage");
+            oauth_error(500, "server_error", "storage failed")
+        }
     }
+}
+
+/// One line in the journal for an exchange of tokens.
+fn note_exchange(app: &App, conn: &str, client_id: &str, grant: &str, client: &str, ok: bool, detail: &str) {
+    app.store.record_oauth(AuditEntry {
+        ts: now(),
+        conn: conn.to_string(),
+        client: client.to_string(),
+        client_id: client_id.to_string(),
+        tool: format!("oauth:{grant}"),
+        account: String::new(),
+        ok,
+        detail: detail.to_string(),
+    });
 }
 
 #[cfg(test)]
@@ -762,6 +804,19 @@ mod tests {
                 accounts: vec!["home".into()]
             }
         );
+        // The exchange is in the journal of the connection; a failed one (wrong code) is too, and neither holds a secret.
+        let j = a.store.journal_of(&conn.id, &conn.client_id);
+        assert_eq!((j[0].tool.as_str(), j[0].ok), ("oauth:code", true));
+        let bad = format!(
+            "grant_type=authorization_code&client_id={}&code=nope&code_verifier=nope",
+            conn.client_id
+        );
+        assert_eq!(token(&a, &post("/oauth/token", &bad, Origin::Public)).status, 400);
+        let j = a.store.journal_of(&conn.id, &conn.client_id);
+        assert_eq!((j[0].tool.as_str(), j[0].ok), ("oauth:code", false));
+        let text = format!("{j:?}");
+        assert!(!text.contains("nope") && !text.contains(t["access_token"].as_str().expect("access")));
+        assert_eq!(a.store.health().1, 1, "one failed exchange in the last 24 hours");
         assert_eq!(
             token(&a, &post("/oauth/token", &body, Origin::Public)).status,
             400,

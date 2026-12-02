@@ -233,6 +233,29 @@ pub struct Connection {
     pub label: String,
 }
 
+/// One line of the journal of a connection: a tool call or an exchange of tokens. Never a mail, an argument or a secret:
+/// what was done, on which mailbox, and whether it worked (`detail` is a short fixed word on failure).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub ts: i64,
+    /// The connection (empty when the request did not reach one).
+    pub conn: String,
+    /// The client, by name.
+    pub client: String,
+    #[serde(default)]
+    pub client_id: String,
+    /// A tool name, or `oauth:code` / `oauth:refresh` for an exchange of tokens.
+    pub tool: String,
+    /// The mailbox it aimed at, by id.
+    pub account: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// How many lines are kept: per connection for tool calls, in all for exchanges of tokens.
+pub const AUDIT_MAX: usize = 200;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Token {
     conn: String,
@@ -255,6 +278,12 @@ struct Data {
     refresh: HashMap<String, Token>,
     /// Hash of an invitation code -> (person, expires).
     invites: HashMap<String, (String, i64)>,
+    /// Connection id -> its last tool calls, oldest first.
+    #[serde(default)]
+    audit: HashMap<String, Vec<AuditEntry>>,
+    /// The last exchanges of tokens (and their failures), oldest first.
+    #[serde(default)]
+    oauth_log: Vec<AuditEntry>,
 }
 
 pub struct Store {
@@ -702,11 +731,69 @@ impl Store {
         })
     }
 
+    /// Adds a line to the journal of a connection. A journal that cannot be written never stops a call.
+    pub fn record_call(&self, e: AuditEntry) {
+        let _ = self.write(|d| {
+            let v = d.audit.entry(e.conn.clone()).or_default();
+            v.push(e);
+            if v.len() > AUDIT_MAX {
+                v.drain(..v.len() - AUDIT_MAX);
+            }
+        });
+    }
+
+    /// Adds an exchange of tokens (a failure included) to the journal.
+    pub fn record_oauth(&self, e: AuditEntry) {
+        let _ = self.write(|d| {
+            d.oauth_log.push(e);
+            if d.oauth_log.len() > AUDIT_MAX {
+                let n = d.oauth_log.len() - AUDIT_MAX;
+                d.oauth_log.drain(..n);
+            }
+        });
+    }
+
+    /// What the page shows under a connection: its tool calls and the exchanges of its client, newest first.
+    pub fn journal_of(&self, conn_id: &str, client_id: &str) -> Vec<AuditEntry> {
+        let d = self.lock();
+        let mut v: Vec<AuditEntry> = d.audit.get(conn_id).cloned().unwrap_or_default();
+        v.extend(
+            d.oauth_log
+                .iter()
+                .filter(|e| {
+                    e.conn == conn_id || (e.conn.is_empty() && !e.client_id.is_empty() && e.client_id == client_id)
+                })
+                .cloned(),
+        );
+        // Newest first; of two lines in the same second, the one written later.
+        let mut indexed: Vec<(usize, AuditEntry)> = v.into_iter().enumerate().collect();
+        indexed.sort_by_key(|(i, e)| std::cmp::Reverse((e.ts, *i)));
+        indexed.truncate(AUDIT_MAX);
+        indexed.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// For the health check, with nothing personal: how many mailboxes, how many failed exchanges of tokens in the
+    /// last 24 hours, and when a tool last worked (a call that reached a mailbox).
+    pub fn health(&self) -> (usize, usize, Option<i64>) {
+        let d = self.lock();
+        let since = now() - 86_400;
+        let errors = d.oauth_log.iter().filter(|e| !e.ok && e.ts >= since).count();
+        let last = d
+            .audit
+            .values()
+            .flatten()
+            .filter(|e| e.ok && e.tool != "list_accounts")
+            .map(|e| e.ts)
+            .max();
+        (d.accounts.len(), errors, last)
+    }
+
     pub fn revoke(&self, conn_id: &str, person: &str, all: bool) -> Res<bool> {
         self.write(|d| {
             let ok = d.connections.get(conn_id).is_some_and(|c| all || c.person == person);
             if ok {
                 d.connections.remove(conn_id);
+                d.audit.remove(conn_id);
                 d.access.retain(|_, k| k.conn != conn_id);
                 d.refresh.retain(|_, k| k.conn != conn_id);
             }
