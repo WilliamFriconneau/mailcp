@@ -695,9 +695,7 @@ fn uploaded(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>)> {
 
 fn attachment_upload_link(mb: &Mailbox, _: &Args) -> Res<Value> {
     if mb.public_url.is_empty() {
-        return Err(
-            "this server does not know its own address (public_url): upload with an access key instead".into(),
-        );
+        return Err("this server does not know its own address (public_url): upload with an access key instead".into());
     }
     let (t, expires) = uploads::new_ticket(&mb.uploads, &mb.person)?;
     let url = format!("{}/attachments?ticket={t}", mb.public_url.trim_end_matches('/'));

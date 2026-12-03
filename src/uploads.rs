@@ -31,6 +31,11 @@ struct Ticket {
     expires: i64,
 }
 
+/// The shape of an upload link secret, checked before a body is read.
+pub fn looks_like_ticket(t: &str) -> bool {
+    valid_id(t)
+}
+
 fn ticket_path(dir: &Path, t: &str) -> PathBuf {
     dir.join(format!("{t}.ticket"))
 }
@@ -240,7 +245,16 @@ pub fn sweep(dir: &Path) {
             }
             continue;
         }
-        let _ = std::fs::remove_file(dir.join(format!("{id}.ticket.used")));
+        // A link being taken right now is left alone: only a leftover of some minutes goes.
+        let used = dir.join(format!("{id}.ticket.used"));
+        let old = std::fs::metadata(&used)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age.as_secs() > 300);
+        if old {
+            let _ = std::fs::remove_file(&used);
+        }
     }
     for id in ids {
         if ticket_path(dir, &id).exists() {

@@ -218,7 +218,9 @@ fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
             return Err(Box::new((rq, Resp::text(403, crate::uploads::PRIVATE_ONLY))));
         }
         if !headers.get("authorization").is_some_and(|h| h.trim().len() > 7)
-            && !query.get("ticket").is_some_and(|t| !t.is_empty())
+            && !query
+                .get("ticket")
+                .is_some_and(|t| crate::uploads::looks_like_ticket(t))
         {
             return Err(Box::new((rq, Resp::text(401, "unauthorized"))));
         }
@@ -452,6 +454,13 @@ mod tests {
         assert!(st.contains("413"), "{st}");
         let funnel = "Authorization: Bearer abc\r\nTailscale-Funnel-Request: ?1\r\n";
         assert!(status_of(port, head(funnel, 30 * 1024 * 1024).as_bytes()).contains("403"));
+        let link = |t: &str| {
+            format!(
+                "POST /attachments?ticket={t} HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+            )
+        };
+        assert!(status_of(port, link(&"a".repeat(48)).as_bytes()).contains("200"));
+        assert!(status_of(port, link("abc").as_bytes()).contains("401"));
         let mut small = head(bearer, 5).into_bytes();
         small.extend_from_slice(b"hello");
         assert!(status_of(port, &small).contains("200"));
