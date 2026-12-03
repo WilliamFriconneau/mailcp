@@ -269,7 +269,7 @@ impl Config {
     }
 
     pub fn backups_dir(&self) -> PathBuf {
-        self.data_dir.join("backups")
+        crate::backups::root_of(&self.data_dir)
     }
 }
 

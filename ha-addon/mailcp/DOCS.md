@@ -42,7 +42,7 @@ To use your own proxy instead, turn **Own Tailscale node** off, enable the ports
 | Redirect address | optional: replaces the default `<private address of the page>/connect/callback` |
 | Default servers | IMAP, SMTP, CalDAV/CardDAV used by a mailbox that names none (mailbox.org by default). The CalDAV/CardDAV address (`dav_url`, here or on a mailbox) **must start with `https://`**: a plain `http://` address, even `localhost`, now stops the add-on from starting |
 | Mailboxes | mailboxes set here; `person` is the Home Assistant user name that owns it |
-| Reset stored secrets (emergency) | `reset_secrets`, **false** by default. Only for a restore on another machine where the encryption key is missing (see *Backups*). It is set back to false after the start that used it |
+| Reset stored secrets (emergency) | `reset_secrets`, **false** by default. Only for a restore on another machine where the encryption key is missing or cannot open the stored secrets (see *Backups*); it does not resolve a state with two different key files. It is set back to false after the start that used it |
 
 People add their own mailboxes on the page: each Home Assistant user sees only their own mailboxes and connections.
 
@@ -314,33 +314,41 @@ server). If it answers "cannot read the key file", give the key explicitly:
 `/share/mailcp/state.key`, read back and compared, and only then removed from `/data`; the safety copies still in clear are
 encrypted in place and the ones older than 30 days are removed; journal lines older than 30 days are removed; each access key
 without expiry receives 180 days (see *Access keys expire*). If both key files exist and differ, the add-on refuses to start and
-touches nothing: its message says which of the two opens the secrets of `state.json` (keep that one) and which to delete. If
+touches nothing: its message says what each of the two opens (the secrets of `state.json`, a safety copy), which to keep and which to delete. **`reset_secrets` does not resolve this state**: one of the two files has to be deleted first. If
 the file at `/share/mailcp/state.key` is not 32 bytes (what a crash leaves) while `/data/state.key` holds a valid key, the add-on keeps
 it as `state.key.old-<date>-<time>` (mode 0600) in the same folder and goes on with the move.
 
 **Going back** to an earlier version of the add-on is possible only by also putting the key back at `/data/state.key` (copy
 `/share/mailcp/state.key` there): an earlier version looks only there, and would otherwise refuse to start (or, with nothing stored, make its own key: first point below). Its safety copies stay encrypted and unreadable by it, which does not stop it from working, and the access keys keep
-the expiry date they were given. Two things to know:
+the expiry date they were given. Three things to know:
 
 - *If you went back with no mailbox password or token stored* (so there was nothing to protect and you did not copy the key),
   the earlier version made its own key in `/data/state.key`, and any mailbox you added then was encrypted with it. On the update
-  the add-on stops with "two different encryption keys" and names the one that opens `state.json`, which is that `/data/state.key`.
-  Keep it and delete the other: remove `/share/mailcp/state.key` (from the Share folder, the Terminal add-on or Samba), then start
-  the add-on again; it moves `/data/state.key` to `/share/mailcp/state.key` by itself. If the message says that neither key opens
-  every secret (mailboxes were added under both keys), keep the key you prefer, turn on **Reset stored secrets** for one start and
-  add or reconnect the mailboxes again (see *Restore on another machine*).
+  the add-on stops with "two different encryption keys" and says what each key opens; the one that opens `state.json` is that
+  `/data/state.key`. **First read the third point below about the safety copies**, then keep it and delete the other: remove
+  `/share/mailcp/state.key` (from the Share folder, the Terminal add-on or Samba), then start the add-on again; it moves
+  `/data/state.key` to `/share/mailcp/state.key` by itself. If the message says that neither key opens everything, delete one of
+  the two files anyway (`reset_secrets` cannot be used while both exist); if the one you kept cannot open the secrets, the add-on
+  then stops with the usual message for a wrong key and `reset_secrets` becomes the way out (see *Restore on another machine*).
 - *An access key that expires while the earlier version runs is lost.* The earlier version knows nothing of renewing: whenever
   it issues a token it deletes the tokens whose date has passed, and that includes an expired access key. After the update that
   key can no longer be renewed (nothing is left to renew): create it again on the page and give the new key to your tools. Renew
   the keys that are close to their date before going back.
+- *The safety copies depend on the key of the Share folder.* The copies made by the current version before you went back are
+  encrypted with `/share/mailcp/state.key`; the earlier version cannot read them and, in the case of the first point, its own
+  key cannot either. **Before deleting `/share/mailcp/state.key`, copy it somewhere apart**: the copies stay useful for 30 days,
+  and you read them with `MAILCP_KEY_FILE=<that copy> mailcp backup-show /data/backups/<person>/<mailbox>/<file>`. Without
+  that copy they are lost once the other key is kept. Likewise, a key file that is lost or cut while only safety copies are
+  encrypted (no password or token stored) also stops the start, with a message that names the safety copies; the add-on does
+  not make a new key over them by itself, only `reset_secrets` does, and the old file is then kept as `state.key.old-...`.
 
 **Restore on another machine.** Restore the add-on backup, then put the key back at `/share/mailcp/state.key` (from your
-separate backup of the key) before starting the add-on. If the key is missing while `state.json` holds encrypted secrets, the add-on
-**refuses to start** (it never starts empty, and never makes a new key over secrets it cannot read) and says what to do. If the key
+separate backup of the key) before starting the add-on. If the key is missing while `state.json` holds encrypted secrets, or while encrypted safety copies exist, the add-on
+**refuses to start** (it never starts empty, and never makes a new key over secrets or copies it cannot read) and says what to do, and names the `state.key.old-...` files next to the key if there are any. If the key
 is really lost: turn on **Reset stored secrets** (`reset_secrets: true`) and start. The add-on makes a new key, **empties every
 encrypted secret** (mailbox passwords and refresh tokens), marks the Google and Microsoft mailboxes as *To reconnect* and the
 password mailboxes as to add again (the mailboxes set in the add-on options come back by themselves), and logs the operation
 without any secret. The key file that could not open the secrets (unreadable, cut, or another key) is **not overwritten without a trace**: it is renamed `state.key.old-<date>-<time>` (mode 0600, in the same folder as the key) before the new key is written. Delete it when you no longer need it; if it was only damaged or restored too late, put it back under its name to read the old secrets and copies again. Safety copies made with the lost key cannot be read any more. **Then set the option back to false** (it
-does nothing harmful if you forget, since it only acts when the key cannot open the secrets, but it should not stay on).
+does nothing harmful if you forget, since it only acts when the key file is missing or unreadable or cannot open the secrets, but it should not stay on).
 
 A `state.json` from a still older version, with passwords in clear, is encrypted automatically at the first start.

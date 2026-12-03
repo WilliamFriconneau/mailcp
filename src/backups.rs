@@ -14,6 +14,11 @@ pub const KEEP_DAYS: i64 = 30;
 const KEEP: i64 = KEEP_DAYS * 86_400;
 const PREFIX: &str = "enc:v2:";
 
+/// The folder of the copies in a data directory.
+pub fn root_of(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("backups")
+}
+
 /// One writer at a time, and a sweep handles one file at a time under the same lock: a sweep never meets the temporary file
 /// of a copy being written (a `.tmp` it finds while it holds the lock is a leftover of a crash), nor reads a file while it is
 /// replaced. The lock is never held for the whole sweep, only for one file, so that a copy being written waits for a file
@@ -65,21 +70,79 @@ pub fn write(dir: &Path, person: &str, account: &str, key: &SealKey, file: &str,
     Ok(())
 }
 
+/// The folders of `p`, links not followed: `DirEntry::file_type` does not follow a link, so a link to a folder is not a
+/// folder here.
+fn subdirs(p: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(p)
+        .map(|d| {
+            d.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One sealed copy, to tell whether a key opens the copies without trying them all.
+pub struct Sample {
+    person: String,
+    account: String,
+    file: String,
+    text: String,
+}
+
+impl Sample {
+    /// Whether `key` opens this copy (bound to its place, like the copy itself).
+    pub fn opens(&self, key: &SealKey) -> bool {
+        seal::unseal(
+            key,
+            &place(&self.person, &self.account, &self.file),
+            self.text.trim_end(),
+        )
+        .is_ok()
+    }
+}
+
+/// The first sealed copy found under `root` (`<person>/<account>/<file>`, no link followed, no temporary file), or none
+/// when there is no sealed copy: then no key depends on the copies. One sample is enough to tell which key made them.
+pub fn sealed_sample(root: &Path) -> Option<Sample> {
+    for person in subdirs(root) {
+        for account in subdirs(&person) {
+            let Ok(entries) = std::fs::read_dir(&account) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".tmp") || !e.file_type().is_ok_and(|t| t.is_file()) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(e.path()) else {
+                    continue;
+                };
+                if text.trim_end().starts_with(PREFIX) {
+                    let last = |p: &Path| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    };
+                    return Some(Sample {
+                        person: last(&person),
+                        account: last(&account),
+                        file: name,
+                        text,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Seals the copies in clear and removes the ones older than 30 days, for every account under `root`. No symbolic link is
 /// followed (not a person, not an account, not a file): nothing outside the folder of the copies is ever read or removed.
 pub fn sweep(root: &Path, key: &SealKey, now: i64) -> Report {
     let mut total = Report::default();
-    // `DirEntry::file_type` does not follow a link: a link to a folder is not a folder here.
-    let dirs = |p: &Path| -> Vec<std::path::PathBuf> {
-        std::fs::read_dir(p)
-            .map(|d| {
-                d.flatten()
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.path())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let dirs = subdirs;
     for person in dirs(root) {
         for account in dirs(&person) {
             let name = |p: &Path| {
@@ -377,6 +440,35 @@ mod tests {
             assert_eq!(show(&d.join(f), &key).expect("opens"), "BEGIN:VEVENT");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_sealed_sample_is_found_among_clear_copies_and_ignores_links_and_temporary_files() {
+        let root = dir("sample");
+        let outside = dir("sample-outside");
+        let key = util::random_bytes::<32>();
+        assert!(sealed_sample(&root).is_none(), "no copy");
+        let d = root.join("ann").join("home");
+        std::fs::create_dir_all(&d).expect("dir");
+        std::fs::write(d.join("20261203-101500-clear.ics"), "SUMMARY:clear").expect("write");
+        assert!(sealed_sample(&root).is_none(), "only copies in clear");
+        // A sealed file outside, reached by links, and a leftover that looks sealed: neither counts.
+        std::fs::create_dir_all(outside.join("home")).expect("dir");
+        let name = "20261203-101500-event-1.ics";
+        let sealed = seal::seal(&key, &place("ann", "home", name), "x").expect("seal");
+        std::fs::write(outside.join("home").join(name), &sealed).expect("write");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("home"), root.join("ann").join("linked")).expect("link");
+            std::os::unix::fs::symlink(outside.join("home").join(name), d.join("link.ics")).expect("link");
+        }
+        std::fs::write(d.join("x.ics.tmp"), &sealed).expect("write");
+        assert!(sealed_sample(&root).is_none());
+        std::fs::write(d.join(name), &sealed).expect("write");
+        let sample = sealed_sample(&root).expect("found");
+        assert!(sample.opens(&key) && !sample.opens(&util::random_bytes::<32>()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]
