@@ -54,6 +54,8 @@ pub struct Mailbox {
     /// The person the mailbox belongs to, and the folder of the files they uploaded to attach to a mail.
     pub person: String,
     pub uploads: PathBuf,
+    /// The address this server is reached at, for the upload links it gives.
+    pub public_url: String,
     /// Calendar subscriptions (published calendars) the calendar reads add to this mailbox's own calendars.
     pub ics: Vec<crate::ics::Source>,
     /// A calendar subscription itself: no mail, no CalDAV, only its own events.
@@ -91,6 +93,7 @@ impl Mailbox {
             max_attachment: 0,
             person: "ann".into(),
             uploads: PathBuf::new(),
+            public_url: "https://mail.example.org".into(),
             ics: vec![],
             ics_only: false,
             with_events: false,
@@ -133,6 +136,7 @@ impl Mailbox {
             max_attachment: cfg.max_attachment,
             person: a.person.clone(),
             uploads: crate::uploads::dir_of(&cfg.data_dir),
+            public_url: cfg.public_url(),
             ics: vec![],
             ics_only: a.is_ics(),
             with_events: false,
