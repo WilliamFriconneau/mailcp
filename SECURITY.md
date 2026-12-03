@@ -41,9 +41,10 @@ in a folder created with mode 0700.
   protect against a compromise of the running add-on or of the machine, because the program itself must decrypt the secrets
   to present them to the mail server. The key must be backed up separately (and kept apart from the add-on backup) if you
   want to restore on another machine without reconnecting.
-- **A missing or wrong key stops the start.** If the key file is lost, damaged or does not match `state.json`, the program
+- **A missing or wrong key stops the start.** If the key file is lost, damaged or does not match `state.json`, or is lost
+  while sealed safety copies exist (even with no secret in `state.json`), the program
   refuses to start with an explicit message: it never starts empty over secrets it cannot read, and never makes a new key
-  over them. Restore the key file that goes with the state.
+  over them or over the copies. Restore the key file that goes with the state.
 - **The way out, on purpose.** `reset_secrets` (add-on option, or `MAILCP_RESET_SECRETS=1`) makes a new key, **empties every
   encrypted secret** (mailbox passwords and refresh tokens) and marks the Google and Microsoft mailboxes as to reconnect; a
   mailbox with a password has to be added again. It is logged without any secret. It does nothing when the key does open
@@ -51,7 +52,7 @@ in a folder created with mode 0700.
 - **Migration is automatic.** A `state.json` from an earlier version, with passwords in clear, is read at the first start and
   rewritten encrypted, and the key is made then. A key left in `<data_dir>/state.key` by an earlier version is moved to the
   configured place when that is elsewhere: copied, synced, read back and compared, and only then removed. If both files exist
-  and differ, the start fails, nothing is overwritten, and the message says which of the two opens `state.json`. Two names for the same file (a `..` alias, a symbolic link, a hard link) are recognised and nothing is removed. A file at the configured place that is not 32 bytes (a leftover of a crash) while a valid old key exists is kept as `.old-<date>-<time>` and the move goes on.
+  and differ, the start fails, nothing is overwritten, and the message says what each of the two opens (the secrets of `state.json`, a safety copy) and which to keep; `reset_secrets` does not resolve that state, one of the two files has to be deleted. Two names for the same file (a `..` alias, a symbolic link, a hard link) are recognised and nothing is removed. A file at the configured place that is not 32 bytes (a leftover of a crash) while a valid old key exists is kept as `.old-<date>-<time>` and the move goes on.
 
 The refresh token is never shown, logged or returned by a tool. Access tokens live in memory only. A Google or Microsoft
 access can be withdrawn at any time in the account's security page. Sign-ins in progress (state and PKCE verifier) are kept

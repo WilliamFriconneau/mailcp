@@ -159,7 +159,7 @@ fn write_new_key(path: &Path) -> Res<SealKey> {
 
 /// Whether two paths lead to ONE file on disk: the same canonical path (`..`, symlinks resolved), or the same device and
 /// inode (hard links). A path that does not exist is the same as nothing.
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
         && x == y
     {
@@ -176,7 +176,8 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Renames a file that must not be overwritten without a trace to `<name>.old-<date>-<time>` (mode 0600), in the same
-/// folder; a name already taken gets `-2`, `-3`... Returns the new name.
+/// folder; a name already taken gets `-2`, `-3`... Returns the new name. The mode is set on the file BEFORE the rename,
+/// so that the key is never readable by others under its new name; a mode that cannot be set is said on the error output.
 fn set_aside(path: &Path) -> Res<PathBuf> {
     let name = path
         .file_name()
@@ -189,50 +190,108 @@ fn set_aside(path: &Path) -> Res<PathBuf> {
         target = path.with_file_name(format!("{name}.old-{stamp}-{n}"));
         n += 1;
     }
-    std::fs::rename(path, &target)
-        .map_err(|e| format!("cannot rename {} to {}: {e}", path.display(), target.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         // A symlink is renamed as it is; the permissions of what it points to are not ours to change.
-        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
-            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+            && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!(
+                "warning: cannot set the mode 0600 on {} before keeping it as {}: {e}",
+                path.display(),
+                target.display()
+            );
         }
     }
+    std::fs::rename(path, &target)
+        .map_err(|e| format!("cannot rename {} to {}: {e}", path.display(), target.display()))?;
     sync_dir(path);
     Ok(target)
 }
 
-/// What to say when the two key files differ: which one goes with `state.json` (the one that opens its secrets) and what
-/// to delete.
-fn two_keys_error(
-    plan: &KeyPlan,
-    old: &Path,
-    old_key: &SealKey,
-    new_key: &SealKey,
-    sealed: bool,
-    opens: &dyn Fn(&SealKey) -> bool,
-) -> String {
+/// What is encrypted with a key, and whether a key opens it: the secrets of `state.json` and the safety copies. A copy
+/// is checked on one sample, which bounds the cost; a key that opens it is taken to open them all.
+pub struct Probe<'a> {
+    /// `state.json` holds at least one sealed secret.
+    pub secrets: bool,
+    /// At least one sealed safety copy exists.
+    pub copies: bool,
+    /// Whether a key opens every sealed secret of `state.json`.
+    pub opens_secrets: &'a dyn Fn(&SealKey) -> bool,
+    /// Whether a key opens the sample sealed copy.
+    pub opens_copy: &'a dyn Fn(&SealKey) -> bool,
+}
+
+impl Probe<'_> {
+    /// Anything is encrypted: a new key would make it unreadable for good.
+    pub fn sealed(&self) -> bool {
+        self.secrets || self.copies
+    }
+
+    /// The key opens everything that is encrypted.
+    fn opens(&self, k: &SealKey) -> bool {
+        (!self.secrets || (self.opens_secrets)(k)) && (!self.copies || (self.opens_copy)(k))
+    }
+
+    /// For the messages: "the stored secrets", "the safety copies" or both.
+    fn what(&self) -> &'static str {
+        match (self.secrets, self.copies) {
+            (true, true) => "the stored secrets and the safety copies",
+            (false, true) => "the safety copies",
+            _ => "the stored secrets",
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> Probe<'a> {
+    /// Only the secrets of `state.json` (no safety copy), as the first tests of the key had it.
+    pub fn secrets(sealed: bool, opens: &'a dyn Fn(&SealKey) -> bool) -> Probe<'a> {
+        Probe {
+            secrets: sealed,
+            copies: false,
+            opens_secrets: opens,
+            opens_copy: &|_| true,
+        }
+    }
+}
+
+/// What to say when the two key files differ: what each key opens (checked, not guessed), which one to keep and what to
+/// delete.
+fn two_keys_error(plan: &KeyPlan, old: &Path, old_key: &SealKey, new_key: &SealKey, probe: &Probe) -> String {
     let (file, old) = (plan.file.display(), old.display());
     let head = format!("two different encryption keys exist, {file} and {old}: nothing was changed.");
-    let (old_opens, new_opens) = if sealed {
-        (opens(old_key), opens(new_key))
-    } else {
-        (false, false)
+    let tail = "Note that reset_secrets does not resolve this state: one of the two files has to be deleted.";
+    if !probe.sealed() {
+        return format!(
+            "{head} Nothing is encrypted yet (no secret in state.json, no sealed safety copy), so neither key is in use: delete {old} to keep {file}. {tail}"
+        );
+    }
+    let opens_of = |k: &SealKey| {
+        let word = |ok: bool| if ok { "opens" } else { "does not open" };
+        let mut parts = Vec::new();
+        if probe.secrets {
+            parts.push(format!("{} the stored secrets", word((probe.opens_secrets)(k))));
+        }
+        if probe.copies {
+            parts.push(format!("{} a safety copy", word((probe.opens_copy)(k))));
+        }
+        parts.join(" and ")
     };
-    match (sealed, old_opens, new_opens) {
-        (true, true, false) => format!(
-            "{head} {old} is the one that opens the stored secrets: keep it and delete {file}; the next start moves {old} to {file}"
+    let facts = format!("{old} {}; {file} {}.", opens_of(old_key), opens_of(new_key));
+    let all = format!("opens everything that is encrypted ({})", probe.what());
+    match (probe.opens(old_key), probe.opens(new_key)) {
+        (true, false) => format!(
+            "{head} {facts} {old} is the one that {all}: keep it and delete {file}; the next start moves {old} to {file}. {tail}"
         ),
-        (true, false, true) => {
-            format!("{head} {file} is the one that opens the stored secrets: keep it and delete {old}")
-        }
-        (true, _, _) => format!(
-            "{head} Neither opens every stored secret: keep the key that goes with state.json (the one of the oldest backup of the key) and delete the other; if none is left, see reset_secrets in the documentation"
+        (false, true) => format!("{head} {facts} {file} is the one that {all}: keep it and delete {old}. {tail}"),
+        _ if probe.secrets => format!(
+            "{head} {facts} Neither opens everything. Keep the key that opens the stored secrets and delete the other; what the other one encrypted (the safety copies, for example) can then no longer be read, so keep a copy of that file apart to read them with `MAILCP_KEY_FILE=<that file> mailcp backup-show <copy>` until they are removed (30 days). If neither opens the secrets, restore the key that goes with state.json. {tail}"
         ),
-        (false, _, _) => {
-            format!("{head} No secret is encrypted yet, so neither is in use: delete {old} to keep {file}")
-        }
+        _ => format!(
+            "{head} {facts} Neither opens the safety copy that was checked, so those copies cannot be read whichever you keep: keep one and delete the other. {tail}"
+        ),
     }
 }
 
@@ -241,7 +300,7 @@ fn two_keys_error(
 /// finishes the removal. Two different keys are an error and nothing is touched. The same file under two spellings is
 /// left alone. A file at the new place that is not 32 bytes is the leftover of a crash: it is set aside as
 /// `.old-<date>-<time>` and the migration goes on.
-fn migrate_legacy(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) -> Res<()> {
+fn migrate_legacy(plan: &KeyPlan, probe: &Probe) -> Res<()> {
     let Some(old) = plan.legacy.as_ref().filter(|o| o.exists()) else {
         return Ok(());
     };
@@ -263,7 +322,7 @@ fn migrate_legacy(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool
         let new_raw = read(&plan.file)?;
         if let Ok(new_key) = SealKey::try_from(new_raw.as_slice()) {
             if new_raw != old_raw {
-                return Err(two_keys_error(plan, old, &old_key, &new_key, sealed, opens));
+                return Err(two_keys_error(plan, old, &old_key, &new_key, probe));
             }
             std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
             sync_dir(old);
@@ -310,25 +369,26 @@ pub enum KeyOutcome {
     Reset,
 }
 
-/// The key to use at the start: the earlier place is migrated, then the key file is read (or made when nothing is sealed
-/// yet). If the secrets cannot be opened (the key is missing, damaged or another one) it is an error that says what to do,
-/// unless `plan.reset`: then a new key is made and `Reset` says every sealed secret must be emptied. `opens` tells whether a
-/// key opens the sealed secrets; a reset is not done when the key does, so that an option left on does not empty the
-/// secrets at every start.
-pub fn open_key(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) -> Res<(SealKey, KeyOutcome)> {
-    migrate_legacy(plan, sealed, opens)?;
-    if plan.reset && sealed {
+/// The key to use at the start: the earlier place is migrated, then the key file is read (or made when nothing at all is
+/// encrypted yet: no secret in `state.json`, no sealed safety copy). If what is encrypted cannot be opened (the key is
+/// missing, damaged or another one) it is an error that says what to do, unless `plan.reset`: then a new key is made, the
+/// old file is kept aside, and `Reset` says every sealed secret must be emptied (the safety copies made with the lost key
+/// cannot be read any more). A reset is not done when the key file holds a valid key that opens the stored secrets (or
+/// there are none), so that an option left on does not empty them at every start.
+pub fn open_key(plan: &KeyPlan, probe: &Probe) -> Res<(SealKey, KeyOutcome)> {
+    migrate_legacy(plan, probe)?;
+    if plan.reset && probe.sealed() {
         if let Ok(raw) = std::fs::read(&plan.file)
             && let Ok(k) = SealKey::try_from(raw.as_slice())
-            && opens(&k)
+            && (!probe.secrets || (probe.opens_secrets)(&k))
         {
             eprintln!(
-                "reset_secrets is on but the key opens the stored secrets: nothing was emptied. Set it back to false"
+                "reset_secrets is on but the key file holds a valid key that opens the stored secrets: nothing was emptied. Set it back to false"
             );
             return Ok((k, KeyOutcome::Ready));
         }
-        // The file that could not open the secrets is not overwritten without a trace: it may be the right key, damaged
-        // or restored late.
+        // The file that could not open what is encrypted is not overwritten without a trace: it may be the right key,
+        // damaged or restored late.
         if std::fs::symlink_metadata(&plan.file).is_ok() {
             let aside = set_aside(&plan.file)?;
             eprintln!(
@@ -340,32 +400,81 @@ pub fn open_key(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) 
         let key = write_new_key(&plan.file)?;
         return Ok((key, KeyOutcome::Reset));
     }
-    Ok((load_key(&plan.file, sealed)?, KeyOutcome::Ready))
+    Ok((
+        load_key_for(&plan.file, probe.sealed().then(|| probe.what()))?,
+        KeyOutcome::Ready,
+    ))
+}
+
+/// The key files that were set aside next to `path` (`<name>.old-...`), for the messages.
+fn kept_next_to(path: &Path) -> Vec<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(dir) = path
+        .parent()
+        .map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d })
+    else {
+        return Vec::new();
+    };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{name}.old-")))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
 }
 
 /// The key of `path`. If there is none yet it is made, unless `must_exist`: the state already holds sealed values, and a
 /// new key would make them unreadable for good, so that is an error and not a silent new start.
 ///
-/// A key file that is not 32 bytes (an empty one left by a crash, say) protects nothing if no secret is sealed yet, and
-/// is then made again; if secrets are sealed it is an explicit error, since they cannot be read without the real key.
+/// A key file that is not 32 bytes (an empty one left by a crash, say) protects nothing if nothing is sealed yet, and
+/// is then made again; if something is sealed it is an explicit error, since it cannot be read without the real key.
+#[cfg(test)]
 pub fn load_key(path: &Path, must_exist: bool) -> Res<SealKey> {
-    let how = "restore the key file from where it was kept (the add-on keeps it at /share/mailcp/state.key), or, to start over without those secrets, turn on reset_secrets (MAILCP_RESET_SECRETS=1): that makes a new key, empties every stored password and token and marks the mailboxes to reconnect; turn it off again after the start";
+    load_key_for(path, must_exist.then_some("the stored secrets"))
+}
+
+/// The same, with `sealed` telling what is encrypted (for the message), or `None` when nothing is.
+fn load_key_for(path: &Path, sealed: Option<&str>) -> Res<SealKey> {
+    let how = |kept: &[PathBuf]| {
+        let mut t = "restore the key file from where it was kept (the add-on keeps it at /share/mailcp/state.key), or, to start over without what it protects, turn on reset_secrets (MAILCP_RESET_SECRETS=1): that makes a new key (the old file is kept as state.key.old-<date>-<time>), empties every stored password and token and marks the mailboxes to reconnect, and the safety copies made with the lost key can no longer be read; turn it off again after the start".to_string();
+        if !kept.is_empty() {
+            let list: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+            t.push_str(&format!(
+                ". A key file kept earlier is next to it: {} (it may be the right one: put it back under the name {} to try it)",
+                list.join(", "),
+                path.display()
+            ));
+        }
+        t
+    };
     if path.exists() {
         let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         if let Ok(k) = <SealKey>::try_from(raw.as_slice()) {
             return Ok(k);
         }
-        if must_exist {
+        if let Some(what) = sealed {
             return Err(format!(
-                "{} must hold exactly 32 bytes ({} found) and the state holds encrypted secrets: {how}",
+                "{} must hold exactly 32 bytes ({} found) and {what} are encrypted: {}",
                 path.display(),
-                raw.len()
+                raw.len(),
+                how(&kept_next_to(path))
             ));
         }
-    } else if must_exist {
+    } else if let Some(what) = sealed {
         return Err(format!(
-            "{} is missing but the state holds encrypted secrets: {how}",
-            path.display()
+            "{} is missing but {what} are encrypted: {}",
+            path.display(),
+            how(&kept_next_to(path))
         ));
     }
     write_new_key(path)
@@ -495,8 +604,11 @@ mod tests {
             let key = util::random_bytes::<32>();
             std::fs::write(d.join("data/state.key"), key).expect("key");
             let (file, legacy) = make(&d);
-            let got = open_key(&plan_of(file.clone(), legacy.clone()), true, &|k| *k == key)
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let got = open_key(
+                &plan_of(file.clone(), legacy.clone()),
+                &Probe::secrets(true, &|k| *k == key),
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(got.0, key, "{what}");
             assert_eq!(std::fs::read(&file).expect("the key is still there"), key, "{what}");
             assert_eq!(std::fs::read(&legacy).expect("the old name too"), key, "{what}");
@@ -527,7 +639,7 @@ mod tests {
             std::fs::write(data.join("state.key"), key).expect("old");
             std::fs::write(share.join("state.key"), junk).expect("junk");
             let plan = plan_of(share.join("state.key"), data.join("state.key"));
-            let (got, outcome) = open_key(&plan, true, &|k| *k == key).expect("migrates");
+            let (got, outcome) = open_key(&plan, &Probe::secrets(true, &|k| *k == key)).expect("migrates");
             assert_eq!((got, outcome), (key, KeyOutcome::Ready), "{} byte(s)", junk.len());
             assert_eq!(std::fs::read(share.join("state.key")).expect("new"), key);
             assert!(!data.join("state.key").exists(), "the old place is emptied");
@@ -554,14 +666,17 @@ mod tests {
         std::fs::write(share.join("state.key"), key).expect("new");
         std::fs::write(data.join("state.key"), b"junk").expect("old");
         let plan = plan_of(share.join("state.key"), data.join("state.key"));
-        assert_eq!(open_key(&plan, true, &|k| *k == key).expect("opens").0, key);
+        assert_eq!(
+            open_key(&plan, &Probe::secrets(true, &|k| *k == key)).expect("opens").0,
+            key
+        );
         assert_eq!(std::fs::read(data.join("state.key")).expect("old"), b"junk");
         assert!(set_aside_files(&share, "state.key").is_empty() && set_aside_files(&data, "state.key").is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn two_different_keys_say_which_one_opens_the_secrets_and_what_to_delete() {
+    fn two_different_keys_say_what_each_one_opens_which_to_keep_and_what_to_delete() {
         let d = temp("two-keys");
         let (data, share) = (d.join("data"), d.join("share"));
         std::fs::create_dir_all(&data).expect("dir");
@@ -571,27 +686,74 @@ mod tests {
         std::fs::write(share.join("state.key"), new).expect("new");
         let (o, n) = (data.join("state.key"), share.join("state.key"));
         let plan = plan_of(n.clone(), o.clone());
-        // The state was sealed with the old key (the case of a way back to an earlier version, where that version made
-        // and used its own key in the data folder).
-        let e = open_key(&plan, true, &|k| *k == old).expect_err("two keys");
+        let ask = |secrets: bool, copies: bool, s: SealKey, c: SealKey| {
+            let (os, oc) = (move |k: &SealKey| *k == s, move |k: &SealKey| *k == c);
+            open_key(
+                &plan,
+                &Probe {
+                    secrets,
+                    copies,
+                    opens_secrets: &os,
+                    opens_copy: &oc,
+                },
+            )
+            .expect_err("two keys")
+        };
+        let (keep_n, keep_o) = (
+            format!("keep it and delete {}", n.display()),
+            format!("keep it and delete {}", o.display()),
+        );
+        let reset_note = "reset_secrets does not resolve this state";
+        // Secrets sealed with the old key (a way back to an earlier version that made its own key in the data folder).
+        let e = ask(true, false, old, old);
         assert!(
-            e.contains(&format!("keep it and delete {}", n.display())) && e.contains("opens the stored secrets"),
+            e.contains(&format!("{} is the one that opens everything", o.display())) && e.contains(&keep_n),
             "{e}"
         );
-        assert!(e.contains(&format!("{} is the one", o.display())), "{e}");
+        assert!(
+            e.contains("the stored secrets") && !e.contains("safety copy") && e.contains(reset_note),
+            "{e}"
+        );
         // The other way round.
-        let e = open_key(&plan, true, &|k| *k == new).expect_err("two keys");
+        let e = ask(true, false, new, new);
         assert!(
-            e.contains(&format!("{} is the one", n.display()))
-                && e.contains(&format!("keep it and delete {}", o.display())),
+            e.contains(&format!("{} is the one that opens everything", n.display())) && e.contains(&keep_o),
             "{e}"
         );
-        // Neither opens them all, or nothing is sealed yet.
-        let e = open_key(&plan, true, &|_| false).expect_err("two keys");
-        assert!(e.contains("Neither opens") && e.contains("reset_secrets"), "{e}");
-        let e = open_key(&plan, false, &|_| true).expect_err("two keys");
+        // Only a safety copy is encrypted (no secret in state.json): the key that opens it is the one in use. This is the
+        // case that was told "no secret is encrypted yet, neither is in use".
+        let e = ask(false, true, old, old);
         assert!(
-            e.contains("No secret is encrypted yet") && e.contains(&format!("delete {}", o.display())),
+            !e.contains("Nothing is encrypted") && !e.contains("neither key is in use"),
+            "{e}"
+        );
+        assert!(
+            e.contains(&keep_n) && e.contains("a safety copy") && e.contains("the safety copies"),
+            "{e}"
+        );
+        let e = ask(false, true, new, new);
+        assert!(e.contains(&keep_o), "{e}");
+        // Secrets with one key, a safety copy with the other: neither opens everything, and each fact is said.
+        let e = ask(true, true, old, new);
+        assert!(
+            e.contains("Neither opens everything")
+                && e.contains("opens the stored secrets and does not open a safety copy"),
+            "{e}"
+        );
+        assert!(e.contains("backup-show") && e.contains(reset_note), "{e}");
+        // Neither opens anything that is encrypted.
+        let e = ask(true, false, [1; 32], [1; 32]);
+        assert!(
+            e.contains("Neither opens everything") && e.contains("restore the key that goes with state.json"),
+            "{e}"
+        );
+        let e = ask(false, true, [1; 32], [1; 32]);
+        assert!(e.contains("Neither opens the safety copy"), "{e}");
+        // Nothing encrypted at all (checked): the only case where neither is in use.
+        let e = ask(false, false, old, old);
+        assert!(
+            e.contains("Nothing is encrypted yet")
+                && e.contains(&format!("delete {} to keep {}", o.display(), n.display())),
             "{e}"
         );
         // Nothing was touched by any of them.
@@ -599,6 +761,72 @@ mod tests {
             (std::fs::read(&o).expect("o"), std::fs::read(&n).expect("n")),
             (old.to_vec(), new.to_vec())
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_missing_or_cut_key_with_only_sealed_copies_stops_the_start_and_names_the_key_files_kept_earlier() {
+        let d = temp("copies-only");
+        let file = d.join("state.key");
+        let kept = d.join("state.key.old-20261201-101500");
+        std::fs::write(&kept, [3u8; 32]).expect("kept");
+        let plan = KeyPlan {
+            file: file.clone(),
+            legacy: None,
+            reset: false,
+        };
+        let probe = |secrets, copies| Probe {
+            secrets,
+            copies,
+            opens_secrets: &|_| false,
+            opens_copy: &|_| false,
+        };
+        // Missing, then cut: an error that says the safety copies depend on the key, and where the old file is.
+        for junk in [None, Some(&b""[..]), Some(&b"abc"[..])] {
+            if let Some(j) = junk {
+                std::fs::write(&file, j).expect("junk");
+            }
+            let e = open_key(&plan, &probe(false, true)).expect_err("stops");
+            assert!(
+                e.contains("the safety copies are encrypted") && !e.contains("stored secrets"),
+                "{e}"
+            );
+            assert!(
+                e.contains(&kept.display().to_string()) && e.contains("reset_secrets"),
+                "{e}"
+            );
+        }
+        let e = open_key(&plan, &probe(true, true)).expect_err("stops");
+        assert!(
+            e.contains("the stored secrets and the safety copies are encrypted"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&file).expect("untouched"), b"abc");
+        // Nothing encrypted: a new key is made, as for a first start.
+        std::fs::remove_file(&file).expect("rm");
+        assert!(open_key(&plan, &probe(false, false)).is_ok());
+        assert_eq!(std::fs::read(&file).expect("new").len(), 32);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_set_aside_is_private_when_it_is_renamed_not_after() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("aside-mode");
+        let file = d.join("state.key");
+        std::fs::write(&file, [1u8; 32]).expect("key");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        let kept = set_aside(&file).expect("aside");
+        assert_eq!(mode_of(&kept), 0o600);
+        // A link is renamed as it is, and what it points to keeps its mode.
+        let target = d.join("target");
+        std::fs::write(&target, [2u8; 32]).expect("target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("mode");
+        std::os::unix::fs::symlink(&target, &file).expect("link");
+        let kept = set_aside(&file).expect("aside link");
+        assert!(std::fs::symlink_metadata(&kept).expect("meta").file_type().is_symlink());
+        assert_eq!(mode_of(&target), 0o644);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -619,7 +847,7 @@ mod tests {
                 legacy: None,
                 reset: true,
             };
-            let (key, outcome) = open_key(&plan, true, &|k| k != &[5u8; 32]).expect("reset");
+            let (key, outcome) = open_key(&plan, &Probe::secrets(true, &|k| k != &[5u8; 32])).expect("reset");
             assert_eq!(outcome, KeyOutcome::Reset, "{what}");
             assert_eq!(std::fs::read(&file).expect("new"), key, "{what}");
             assert_ne!(key.to_vec(), junk, "{what}");
@@ -650,12 +878,17 @@ mod tests {
             reset: true,
         };
         assert_eq!(
-            open_key(&plan, true, &|k| *k == key).expect("left on").1,
+            open_key(&plan, &Probe::secrets(true, &|k| *k == key))
+                .expect("left on")
+                .1,
             KeyOutcome::Ready
         );
         assert_eq!(std::fs::read(&file).expect("same"), key);
         std::fs::remove_file(&file).expect("lost");
-        assert_eq!(open_key(&plan, true, &|_| false).expect("reset").1, KeyOutcome::Reset);
+        assert_eq!(
+            open_key(&plan, &Probe::secrets(true, &|_| false)).expect("reset").1,
+            KeyOutcome::Reset
+        );
         assert!(set_aside_files(&d, "state.key").is_empty(), "no file, nothing to keep");
         let _ = std::fs::remove_dir_all(&d);
     }

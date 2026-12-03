@@ -223,7 +223,39 @@ fn backup_text_with(cfg: &Config, file: &str, addon_key: &std::path::Path) -> Re
             )
         }
     })?;
-    backups::show(std::path::Path::new(file), &key)
+    backups::show(std::path::Path::new(file), &key).map_err(|e| {
+        match other_key_hint(cfg, &key_file, &key, addon_key, file) {
+            Some(hint) => format!("{e}. {hint}"),
+            None => e,
+        }
+    })
+}
+
+/// When the copy does not open, and another key file that differs from the one used exists (the key of the data folder
+/// next to the one of the add-on, after a way back to an earlier version), say which command to try.
+fn other_key_hint(
+    cfg: &Config,
+    used: &std::path::Path,
+    key: &seal::SealKey,
+    addon_key: &std::path::Path,
+    file: &str,
+) -> Option<String> {
+    let mut candidates = vec![cfg.key_file.clone(), cfg.data_dir.join("state.key")];
+    if !cfg.key_file_set {
+        candidates.push(addon_key.to_path_buf());
+    }
+    candidates
+        .into_iter()
+        .filter(|c| c.exists() && !seal::same_file(c, used))
+        .find(|c| seal::read_key(c).is_ok_and(|k| k != *key))
+        .map(|c| {
+            format!(
+                "Another key file exists, {}, and it differs from {} that was used: the copy may have been sealed with it. Try `MAILCP_KEY_FILE={} mailcp backup-show {file}`",
+                c.display(),
+                used.display(),
+                c.display()
+            )
+        })
 }
 
 /// The name of the threads that accept connections.
@@ -346,6 +378,59 @@ mod tests {
         assert!(
             backup_text_with(&cfg, copy, &addon_key).is_err(),
             "the key of the data folder is used first"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_show_hints_at_the_other_key_file_when_a_copy_does_not_open_and_two_keys_differ() {
+        let root = std::env::temp_dir().join(format!("mailcp-show-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, share) = (root.join("data"), root.join("share"));
+        std::fs::create_dir_all(&data).expect("dir");
+        std::fs::create_dir_all(&share).expect("dir");
+        let (addon_key, a, b) = (
+            share.join("state.key"),
+            util::random_bytes::<32>(),
+            util::random_bytes::<32>(),
+        );
+        std::fs::write(&addon_key, a).expect("a");
+        std::fs::write(data.join("state.key"), b).expect("b");
+        let dir = data.join("backups").join("ann").join("home");
+        backups::write(
+            &dir,
+            "ann",
+            "home",
+            &a,
+            "20261203-101500-contact-bob.vcf",
+            "FN:Bob Example",
+        )
+        .expect("copy");
+        let copy = dir.join("20261203-101500-contact-bob.vcf");
+        let copy = copy.to_str().expect("path");
+        let options = root.join("options.json");
+        std::fs::write(&options, serde_json::json!({"data_dir": data}).to_string()).expect("options");
+        let cfg = Config::load(options.to_str()).expect("config");
+        // The key of the data folder is used first and is not the one of the copy: the hint names the other one.
+        let e = backup_text_with(&cfg, copy, &addon_key).expect_err("wrong key");
+        assert!(
+            e.contains("cannot be decrypted")
+                && e.contains(&format!("MAILCP_KEY_FILE={} mailcp backup-show", addon_key.display())),
+            "{e}"
+        );
+        // And with that key, it opens.
+        std::fs::remove_file(data.join("state.key")).expect("rm");
+        assert_eq!(
+            backup_text_with(&cfg, copy, &addon_key).expect("opens"),
+            "FN:Bob Example"
+        );
+        // Only one key file: no hint, the plain error.
+        std::fs::write(data.join("state.key"), b).expect("b");
+        std::fs::remove_file(&addon_key).expect("rm");
+        let e = backup_text_with(&cfg, copy, &addon_key).expect_err("wrong key");
+        assert!(
+            e.contains("cannot be decrypted") && !e.contains("Another key file"),
+            "{e}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

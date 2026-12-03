@@ -58,4 +58,4 @@ configuration:
     description: Mailboxes set here (the people can also add their own on the page). person is the Home Assistant user name that owns it.
   reset_secrets:
     name: Reset stored secrets (emergency)
-    description: Only after a restore on another machine, when the encryption key (/share/mailcp/state.key) is missing. On the next start a new key is made, every stored mailbox password and sign-in token is emptied and the mailboxes are to be reconnected. Set it back to false after that start.
+    description: Only when the encryption key (/share/mailcp/state.key) is missing or unreadable, or cannot open the stored secrets (for example after a restore on another machine). On the next start a new key is made (the old file is kept as state.key.old-date-time), every stored mailbox password and sign-in token is emptied, the mailboxes are to be reconnected, and the safety copies made with the lost key can no longer be read. It does nothing if the key opens the secrets, and it does not resolve a state with two different key files (delete one of them). Set it back to false after that start.

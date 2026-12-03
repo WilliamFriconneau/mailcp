@@ -451,7 +451,17 @@ impl Store {
                         })
                 })
             };
-            let (k, outcome) = seal::open_key(plan, sealed_in_file, &opens)?;
+            // The safety copies are encrypted with the same key: one of them tells which key made them. A key that is
+            // lost while only copies are sealed must not be made again in silence.
+            let sample = crate::backups::sealed_sample(&crate::backups::root_of(dir));
+            let opens_copy = |k: &SealKey| sample.as_ref().is_none_or(|s| s.opens(k));
+            let probe = seal::Probe {
+                secrets: sealed_in_file,
+                copies: sample.is_some(),
+                opens_secrets: &opens,
+                opens_copy: &opens_copy,
+            };
+            let (k, outcome) = seal::open_key(plan, &probe)?;
             if outcome == seal::KeyOutcome::Reset {
                 // The old key is gone: what it sealed cannot be read. Every sealed secret is emptied and the
                 // mailboxes are marked to reconnect. Nothing secret is written to the log.
@@ -471,7 +481,7 @@ impl Store {
                     }
                 }
                 eprintln!(
-                    "reset_secrets: a new encryption key was made; {emptied} stored secret(s) were emptied ({reconnect} mailbox(es) to reconnect on the page, the others to add again). Set reset_secrets back to false"
+                    "reset_secrets: a new encryption key was made; {emptied} stored secret(s) were emptied ({reconnect} mailbox(es) to reconnect on the page, the others to add again; the safety copies made with the old key can no longer be read). Set reset_secrets back to false"
                 );
                 migrate = true;
             }
@@ -1573,7 +1583,7 @@ mod tests {
             .expect("stops");
         assert!(
             e.contains(&format!(
-                "{} is the one that opens the stored secrets",
+                "{} is the one that opens everything that is encrypted",
                 dir.join("state.key").display()
             )) && e.contains(&format!("keep it and delete {}", newkey.display())),
             "{e}"
@@ -1589,6 +1599,147 @@ mod tests {
         );
         assert_eq!(std::fs::read(&newkey).expect("moved"), own);
         assert!(!dir.join("state.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    /// A state with no secret in `state.json` (a mailbox without password nor token) and one safety copy sealed by the key
+    /// of `plan_in(dir, key)`.
+    fn state_with_only_a_sealed_copy(dir: &std::path::Path, key: &std::path::Path) -> (String, String) {
+        let s = Store::open_with(Some(dir.to_path_buf()), Some(plan_in(dir, key, false))).expect("open");
+        let mut a = acct("ann", "Work");
+        a.id = "work".into();
+        a.password = String::new();
+        s.put_account(a).expect("put");
+        let stamp = chrono::DateTime::from_timestamp(now() - 86_400, 0)
+            .expect("time")
+            .format("%Y%m%d-%H%M%S")
+            .to_string();
+        let file = format!("{stamp}-event-1.ics");
+        let copy = crate::backups::root_of(dir).join("ann").join("work");
+        crate::backups::write(
+            &copy,
+            "ann",
+            "work",
+            &s.seal_key().expect("key"),
+            &file,
+            "SUMMARY:Dentist",
+        )
+        .expect("copy");
+        (copy.join(&file).to_string_lossy().into_owned(), file)
+    }
+
+    #[test]
+    fn a_lost_or_cut_key_is_not_made_again_in_silence_while_sealed_safety_copies_exist() {
+        // No secret in state.json, so only the copies depend on the key. For each state of the key file that is lost,
+        // the start stops and says so; nothing is replaced, and the copy stays readable once the key is back.
+        for junk in [None, Some(&b""[..]), Some(&b"short"[..])] {
+            let dir = temp("keycopies");
+            let key = dir.join("k").join("state.key");
+            let (copy, _) = state_with_only_a_sealed_copy(&dir, &key);
+            let good = std::fs::read(&key).expect("key");
+            match junk {
+                None => std::fs::remove_file(&key).expect("lost"),
+                Some(j) => std::fs::write(&key, j).expect("cut"),
+            }
+            let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, false)))
+                .err()
+                .unwrap_or_else(|| panic!("{junk:?}: the start made a new key in silence"));
+            assert!(
+                e.contains("safety copies") && e.contains("reset_secrets") && e.contains("restore"),
+                "{e}"
+            );
+            match junk {
+                None => assert!(!key.exists(), "no new key was made"),
+                Some(j) => assert_eq!(std::fs::read(&key).expect("untouched"), j),
+            }
+            // The key back: the start works and the copy opens.
+            std::fs::write(&key, &good).expect("restored");
+            let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, false))).expect("starts");
+            assert_eq!(
+                crate::backups::show(std::path::Path::new(&copy), &s.seal_key().expect("key")).expect("opens"),
+                "SUMMARY:Dentist"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn reset_secrets_may_make_a_new_key_over_sealed_copies_and_keeps_the_old_file() {
+        let dir = temp("keycopies-reset");
+        let key = dir.join("k").join("state.key");
+        let (copy, _) = state_with_only_a_sealed_copy(&dir, &key);
+        std::fs::write(&key, b"cut").expect("cut");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, true))).expect("reset");
+        assert_eq!(std::fs::read(&key).expect("new").len(), 32);
+        let kept: Vec<_> = std::fs::read_dir(key.parent().expect("dir"))
+            .expect("dir")
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("state.key.old-"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read(kept[0].path()).expect("kept"), b"cut");
+        // The copy made with the lost key cannot be read any more: said, not hidden.
+        assert!(crate::backups::show(std::path::Path::new(&copy), &s.seal_key().expect("key")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn going_back_after_safety_copies_were_sealed_says_that_neither_key_opens_everything_and_names_the_facts() {
+        let dir = temp("keyback-copies");
+        let share = temp("keyback-copies-share").join("mailcp");
+        let newkey = share.join("state.key");
+        // The current version: a sealed copy, made with the key of the share folder.
+        let (copy, _) = state_with_only_a_sealed_copy(&dir, &newkey);
+        let shared = std::fs::read(&newkey).expect("key");
+        // Back to the earlier version, which knows nothing of copies: its own key in the data folder, a mailbox sealed.
+        let own = util::random_bytes::<32>();
+        std::fs::write(dir.join("state.key"), own).expect("its key");
+        let s = Store::open(Some(dir.clone())).expect("earlier version");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false)))
+            .err()
+            .expect("stops");
+        let (o, n) = (dir.join("state.key"), newkey.clone());
+        assert!(
+            !e.contains("Nothing is encrypted") && !e.contains("neither key is in use"),
+            "no false claim: {e}"
+        );
+        assert!(
+            e.contains(&format!(
+                "{} opens the stored secrets and does not open a safety copy",
+                o.display()
+            )) && e.contains(&format!(
+                "{} does not open the stored secrets and opens a safety copy",
+                n.display()
+            )),
+            "{e}"
+        );
+        assert!(
+            e.contains("Neither opens everything") && e.contains("reset_secrets does not resolve"),
+            "{e}"
+        );
+        assert_eq!(
+            (std::fs::read(&n).expect("n"), std::fs::read(&o).expect("o")),
+            (shared.clone(), own.to_vec())
+        );
+        // The advice: keep the key of the secrets, and keep the other file apart to read the copies by hand.
+        let apart = dir.join("apart.key");
+        std::fs::copy(&newkey, &apart).expect("apart");
+        std::fs::remove_file(&newkey).expect("rm");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("starts");
+        assert_eq!(
+            s.account("ann", "gmail").expect("account").password,
+            "app-password-fake"
+        );
+        // The copy is not readable with the key that stayed, and is with the one kept apart.
+        assert!(crate::backups::show(std::path::Path::new(&copy), &s.seal_key().expect("key")).is_err());
+        let kept = seal::read_key(&apart).expect("kept");
+        assert_eq!(
+            crate::backups::show(std::path::Path::new(&copy), &kept).expect("opens"),
+            "SUMMARY:Dentist"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
     }
