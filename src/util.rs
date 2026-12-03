@@ -348,11 +348,16 @@ pub fn fields(obj: &str, name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The relations of a card (vCard RELATED): (type, kind, value) where kind is "name" for a text value, "uid" for a
-/// `urn:uuid:` reference (the value is the bare uid) and "uri" for any other URI. A line without a type is `other`.
+/// The relations of a card (vCard RELATED or X-RELATED): (type, kind, value) where kind is "name" for a text value,
+/// "uid" for a `urn:uuid:` reference (the value is the bare uid) and "uri" for any other URI. A line without a type
+/// is `other`. The writers use X-RELATED: mailbox.org (Open-Xchange) drops the standard RELATED property when it
+/// stores a card, but keeps X- properties.
 pub fn related_of(obj: &str) -> Vec<(String, &'static str, String)> {
     let mut out = Vec::new();
-    for l in obj.split('\n').filter(|l| prop_name(l) == "RELATED") {
+    for l in obj.split('\n').filter(|l| {
+        let n = prop_name(l);
+        n == "RELATED" || n == "X-RELATED"
+    }) {
         let Some((head, value)) = l.split_once(':') else {
             continue;
         };
