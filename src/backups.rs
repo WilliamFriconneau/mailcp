@@ -166,8 +166,10 @@ pub fn sweep_dir(dir: &Path, person: &str, account: &str, key: &SealKey, now: i6
     let Ok(entries) = std::fs::read_dir(dir) else {
         return r;
     };
-    // The list is taken without the lock; each file is looked at again under it.
-    for e in entries.flatten() {
+    // The list is taken whole before anything is removed (what a directory iterator returns once entries are removed
+    // under it is unspecified: a copy could be skipped) and without the lock; each file is looked at again under it.
+    let entries: Vec<_> = entries.flatten().collect();
+    for e in entries {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
         let _guard = lock();
@@ -336,7 +338,10 @@ mod tests {
         // The leftover of a crash in the middle of a sealing.
         std::fs::write(d.join(format!("{recent}.tmp")), "FN:Bob Exa").expect("write");
         let r = sweep(&root, &key, now);
-        assert_eq!((r.sealed, r.purged, r.failed), (1, 2, 0));
+        // The leftover goes either by the purge or, when the copy is sealed first, because sealing writes through the
+        // same temporary name: the order of a directory listing decides, so only the end state is checked.
+        assert_eq!((r.sealed, r.failed), (1, 0));
+        assert!((1..=2).contains(&r.purged), "{r:?}");
         let raw = std::fs::read_to_string(d.join(&recent)).expect("file");
         assert!(raw.starts_with("enc:v2:") && !raw.contains("Bob"));
         assert_eq!(show(&d.join(&recent), &key).expect("shown"), "FN:Bob Example");
