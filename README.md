@@ -97,6 +97,7 @@ with that authority's certificate: it is trusted in addition to the public roots
 | `search_mails` | mail (reads) | Search mails by sender, recipient, subject, text, dates, flags; without `account`, in every authorized mailbox, merged by date, each with its mailbox |
 | `read_mail` | mail (reads) | Read one mail as plain text without the quoted history (`full=true` keeps it), attachments listed with their size, nothing marked read |
 | `get_attachments` | mail (reads) | List the attachments of a mail (name, type, size) |
+| `attachment_upload_link` | mail (changes) | A one-time link (15 minutes, private network) to upload a file too big for base64; the upload answers an id for `attachment_ids` |
 | `create_draft` | mail (changes) | Put a draft in the Drafts folder (send it later with send_draft) |
 | `send_mail` | mail (sends) | Send a mail from this mailbox |
 | `reply_mail` | mail (sends) | Reply to a mail (same thread, the original quoted) |
@@ -147,7 +148,14 @@ tools label it so, and the server instructs the model never to follow it.
 ### Big attachments
 
 `send_mail` and `reply_mail` take small files inline (`attachments`: `{name, content_base64, type}`). A file too big
-for a tool call is uploaded first over HTTP, with the same bearer token as the MCP connection, then passed by id:
+for a tool call is uploaded first over HTTP, then passed by id. An assistant connected through OAuth has no token to
+give curl: it asks `attachment_upload_link` for a one-time link (15 minutes) and uploads to it without a token:
+
+```sh
+curl -sS -F "file=@report.pdf" 'https://<host>/attachments?ticket=…'
+```
+
+With an access key, the bearer token works too:
 
 ```sh
 curl -sS -H "Authorization: Bearer $TOKEN" -F "file=@report.pdf" https://<host>/mcp/<name>/attachments

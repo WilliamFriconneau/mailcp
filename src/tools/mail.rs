@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 
 /// How an assistant attaches a big file: base64 in a tool call does not fit, so the file goes over HTTP first.
-const ATTACHMENT_IDS: &str = "Ids of files uploaded beforehand (up to 25 MB each), for files too big for base64 in `attachments`. Upload with curl and the same token as this connection: curl -sS -H \"Authorization: Bearer $TOKEN\" -F \"file=@report.pdf\" <address of this MCP endpoint>/attachments (for /mcp/<name>, that is /mcp/<name>/attachments). It answers {\"attachment_id\": \"...\"}: pass that id here. An id works once, for 24 hours, for the person who uploaded it";
+const ATTACHMENT_IDS: &str = "Ids of files uploaded beforehand (up to 25 MB each), for files too big for base64 in `attachments`. Get a one-time link with attachment_upload_link, upload with curl -sS -F \"file=@report.pdf\" '<upload_url>' (or with the bearer token of this connection to <address of this MCP endpoint>/attachments); it answers {\"attachment_id\": \"...\"}: pass that id here. An id works once, for 24 hours, for the person who uploaded it";
 
 pub fn tools() -> Vec<Tool> {
     use Kind::*;
@@ -92,6 +92,13 @@ pub fn tools() -> Vec<Tool> {
                 opt("folder", "string", "Folder name, INBOX by default")
             ],
             get_attachments
+        ),
+        tool!(
+            "attachment_upload_link",
+            Write,
+            "One-time link (15 min, private network) to upload a file of up to 25 MB; the upload answers an id for `attachment_ids`.",
+            [],
+            attachment_upload_link
         ),
         tool!(
             "create_draft",
@@ -643,6 +650,15 @@ fn uploaded(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>)> {
     let ids = match a.0.get("attachment_ids") {
         None | Some(Value::Null) => vec![],
         Some(Value::Array(v)) if v.iter().all(Value::is_string) => a.strings("attachment_ids").unwrap_or_default(),
+        // Some clients send a list as its JSON text.
+        Some(Value::String(s)) if s.trim_start().starts_with('[') => match serde_json::from_str::<Vec<String>>(s) {
+            Ok(v) => v
+                .into_iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            Err(_) => return Err("attachment_ids must be a list of ids (strings)".into()),
+        },
         Some(Value::String(_)) => a.strings("attachment_ids").unwrap_or_default(),
         Some(_) => return Err("attachment_ids must be a list of ids (strings)".into()),
     };
@@ -675,6 +691,25 @@ fn uploaded(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>)> {
         })
         .collect();
     Ok((atts, claims))
+}
+
+fn attachment_upload_link(mb: &Mailbox, _: &Args) -> Res<Value> {
+    if mb.public_url.is_empty() {
+        return Err(
+            "this server does not know its own address (public_url): upload with an access key instead".into(),
+        );
+    }
+    let (t, expires) = uploads::new_ticket(&mb.uploads, &mb.person)?;
+    let url = format!("{}/attachments?ticket={t}", mb.public_url.trim_end_matches('/'));
+    let expires = chrono::DateTime::from_timestamp(expires, 0)
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    Ok(json!({
+        "upload_url": url,
+        "expires_at": expires,
+        "curl": format!("curl -sS -F \"file=@<path of the file>\" '{url}'"),
+        "then": "pass the attachment_id it answers in attachment_ids of send_mail, reply_mail, forward_mail or create_draft. The link works once, from the private network only, no token needed."
+    }))
 }
 
 /// Every file of a call: those in `attachments` (base64) and those uploaded.
@@ -1624,6 +1659,23 @@ mod tests {
         // The mail fails to go out (no SMTP server here): the file is still there to try again.
         assert!(send(vec![mine.id.as_str()]).is_err());
         assert!(uploads::claim(&dir, "ann", &mine.id).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_upload_link_points_at_this_server_and_ids_may_come_as_json_text() {
+        let (mb, dir) = mailbox_with_uploads();
+        let v = attachment_upload_link(&mb, &Args(&json!({}))).expect("link");
+        let url = v["upload_url"].as_str().expect("url");
+        assert!(url.starts_with("https://mail.example.org/attachments?ticket="), "{url}");
+        assert!(v["curl"].as_str().expect("curl").contains(url));
+        let st = uploads::save(&dir, "ann", "a.txt", b"x").expect("saved");
+        let args = json!({"attachment_ids": format!("[\"{}\"]", st.id)});
+        let (atts, _claims) = all_attachments(&mb, &Args(&args)).expect("json text");
+        assert_eq!(atts.len(), 1);
+        let mut nourl = mb;
+        nourl.public_url = String::new();
+        assert!(attachment_upload_link(&nourl, &Args(&json!({}))).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

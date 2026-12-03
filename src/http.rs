@@ -217,7 +217,9 @@ fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
         if crate::uploads::from_funnel(&headers) {
             return Err(Box::new((rq, Resp::text(403, crate::uploads::PRIVATE_ONLY))));
         }
-        if !headers.get("authorization").is_some_and(|h| h.trim().len() > 7) {
+        if !headers.get("authorization").is_some_and(|h| h.trim().len() > 7)
+            && !query.get("ticket").is_some_and(|t| !t.is_empty())
+        {
             return Err(Box::new((rq, Resp::text(401, "unauthorized"))));
         }
     }

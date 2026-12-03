@@ -21,6 +21,47 @@ pub const TTL: i64 = 24 * 3600;
 const MAX_PENDING: usize = 20;
 /// Ids one call may use.
 pub const MAX_IDS: usize = 10;
+/// How long an upload link stays valid, in seconds.
+pub const LINK_TTL: i64 = 15 * 60;
+
+/// A one-time upload link: for an assistant that reaches the MCP endpoint through OAuth and so has no token to give curl.
+#[derive(Serialize, Deserialize)]
+struct Ticket {
+    person: String,
+    expires: i64,
+}
+
+fn ticket_path(dir: &Path, t: &str) -> PathBuf {
+    dir.join(format!("{t}.ticket"))
+}
+
+/// A new upload link secret for `person`, and when it expires.
+pub fn new_ticket(dir: &Path, person: &str) -> Res<(String, i64)> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot keep the link: {e}"))?;
+    sweep(dir);
+    let t = new_id();
+    let expires = now() + LINK_TTL;
+    let body = serde_json::to_vec(&Ticket {
+        person: person.to_string(),
+        expires,
+    })
+    .map_err(|e| e.to_string())?;
+    util::write_private_atomic(&ticket_path(dir, &t), &body)?;
+    Ok((t, expires))
+}
+
+/// The person of a valid link, which is used up whatever happens next. None when unknown, expired or used.
+fn take_ticket(dir: &Path, t: &str) -> Option<String> {
+    if !valid_id(t) {
+        return None;
+    }
+    let taken = dir.join(format!("{t}.ticket.used"));
+    // Only one taker wins the rename.
+    std::fs::rename(ticket_path(dir, t), &taken).ok()?;
+    let ticket: Option<Ticket> = std::fs::read(&taken).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let _ = std::fs::remove_file(&taken);
+    ticket.filter(|k| k.expires > now()).map(|k| k.person)
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Meta {
@@ -187,7 +228,24 @@ pub fn sweep(dir: &Path) {
             ids.insert(id.to_string());
         }
     }
+    for id in &ids {
+        let ticket = ticket_path(dir, id);
+        if ticket.exists() {
+            let expired = std::fs::read(&ticket)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Ticket>(&b).ok())
+                .is_none_or(|k| k.expires <= t);
+            if expired {
+                let _ = std::fs::remove_file(&ticket);
+            }
+            continue;
+        }
+        let _ = std::fs::remove_file(dir.join(format!("{id}.ticket.used")));
+    }
     for id in ids {
+        if ticket_path(dir, &id).exists() {
+            continue;
+        }
         let meta = read_meta(&meta_path(dir, &id)).or_else(|| read_meta(&claim_path(dir, &id)));
         let stale = match meta {
             Some(m) => m.expires <= t,
@@ -421,25 +479,45 @@ pub fn handle(app: &App, req: &Req, person: Option<&str>) -> Resp {
     if from_funnel(&req.headers) {
         return error(403, PRIVATE_ONLY);
     }
-    let Some(conn) = req.bearer().and_then(|t| app.store.authenticate(&t)) else {
-        return error(401, "unauthorized").with("WWW-Authenticate", &crate::mcp::challenge(app, person.as_deref()));
-    };
-    if person.as_ref().is_some_and(|p| *p != conn.person) {
-        return error(403, "this connection belongs to another person");
-    }
     if req.method != "POST" {
         return Resp::empty(405).with("Allow", "POST");
     }
-    let r = &conn.rights;
-    if !r.areas.iter().any(|a| a == "mail") || r.level() == crate::state::Level::ReadOnly {
-        return error(
-            403,
-            "this connection may not write or send mail: its owner did not grant it",
-        );
-    }
-    if !app.limits.hit(&format!("upload:{}", conn.id), 120, 3600) {
-        return error(429, "too many uploads: try again later");
-    }
+    let dir = uploads_dir(app);
+    // A one-time link given by the attachment_upload_link tool, or the bearer token of a connection.
+    let ticket = req.query.get("ticket").map(String::as_str).unwrap_or("");
+    let owner = if !ticket.is_empty() {
+        let Some(owner) = take_ticket(&dir, ticket) else {
+            return error(
+                401,
+                "this upload link is unknown, expired or already used: ask attachment_upload_link for a new one",
+            );
+        };
+        if person.as_ref().is_some_and(|p| *p != owner) {
+            return error(403, "this link belongs to another person");
+        }
+        if !app.limits.hit(&format!("upload-link:{owner}"), 120, 3600) {
+            return error(429, "too many uploads: try again later");
+        }
+        owner
+    } else {
+        let Some(conn) = req.bearer().and_then(|t| app.store.authenticate(&t)) else {
+            return error(401, "unauthorized").with("WWW-Authenticate", &crate::mcp::challenge(app, person.as_deref()));
+        };
+        if person.as_ref().is_some_and(|p| *p != conn.person) {
+            return error(403, "this connection belongs to another person");
+        }
+        let r = &conn.rights;
+        if !r.areas.iter().any(|a| a == "mail") || r.level() == crate::state::Level::ReadOnly {
+            return error(
+                403,
+                "this connection may not write or send mail: its owner did not grant it",
+            );
+        }
+        if !app.limits.hit(&format!("upload:{}", conn.id), 120, 3600) {
+            return error(429, "too many uploads: try again later");
+        }
+        conn.person
+    };
     let ctype = req.header("content-type");
     let (name, data): (Option<String>, &[u8]) = if ctype.to_ascii_lowercase().starts_with("multipart/form-data") {
         match multipart_file(ctype, &req.body) {
@@ -457,10 +535,9 @@ pub fn handle(app: &App, req: &Req, person: Option<&str>) -> Resp {
         // Percent-encoded, as a header can only carry ASCII; a `+` stays a `+`.
         (Some(util::percent_decode(&n.replace('+', "%2B"))), &req.body)
     };
-    let dir = uploads_dir(app);
-    match save(&dir, &conn.person, name.as_deref().unwrap_or(""), data) {
+    match save(&dir, &owner, name.as_deref().unwrap_or(""), data) {
         Ok(s) => {
-            eprintln!("upload by {}: {} bytes", conn.person, s.size);
+            eprintln!("upload by {owner}: {} bytes", s.size);
             let expires = chrono::DateTime::from_timestamp(s.expires, 0)
                 .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
                 .unwrap_or_default();
@@ -624,6 +701,67 @@ mod tests {
         assert_eq!(r.status, 403);
         assert!(String::from_utf8_lossy(&r.body).contains("private network"));
         assert!(!dir_of(&dir).exists() || std::fs::read_dir(dir_of(&dir)).expect("dir").count() == 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_upload_link_works_once_for_its_person_only_and_not_after_it_expires() {
+        let dir = temp();
+        let app = app_in(&dir);
+        let up = dir_of(&dir);
+        let send = |path: &str, data: &[u8]| {
+            let body = multipart("XbX", "file", "a.pdf", data);
+            let mut req = post(path, None, "multipart/form-data; boundary=XbX", body, &[]);
+            if let Some((p, q)) = path.split_once('?') {
+                req.path = p.into();
+                req.query = util::form(q);
+            }
+            crate::app::route(&app, req)
+        };
+        let (t, exp) = new_ticket(&up, "ann").expect("link");
+        assert!(valid_id(&t) && (LINK_TTL - 5..=LINK_TTL).contains(&(exp - now())));
+        let r = send(&format!("/attachments?ticket={t}"), b"%PDF-1 data");
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        let id = json_of(&r)["attachment_id"].as_str().expect("id").to_string();
+        assert!(claim(&up, "ann", &id).is_ok());
+        // Used once: refused after.
+        assert_eq!(send(&format!("/attachments?ticket={t}"), b"x").status, 401);
+        // Another person's address, a made-up link, an expired one, a path in place of a link.
+        let (t2, _) = new_ticket(&up, "ann").expect("link");
+        assert_eq!(send(&format!("/mcp/bob/attachments?ticket={t2}"), b"x").status, 403);
+        assert_eq!(
+            send(&format!("/attachments?ticket={}", "a".repeat(48)), b"x").status,
+            401
+        );
+        assert_eq!(send("/attachments?ticket=../../etc/passwd", b"x").status, 401);
+        let (t3, _) = new_ticket(&up, "ann").expect("link");
+        let k = Ticket {
+            person: "ann".into(),
+            expires: now() - 1,
+        };
+        std::fs::write(ticket_path(&up, &t3), serde_json::to_vec(&k).expect("json")).expect("write");
+        assert_eq!(send(&format!("/attachments?ticket={t3}"), b"x").status, 401);
+        // Through the public address, even a good link is refused.
+        let (t4, _) = new_ticket(&up, "ann").expect("link");
+        let body = multipart("XbX", "file", "a.pdf", b"x");
+        let mut req = post(
+            "/attachments",
+            None,
+            "multipart/form-data; boundary=XbX",
+            body,
+            &[("tailscale-funnel-request", "?1")],
+        );
+        req.query = util::form(&format!("ticket={t4}"));
+        assert_eq!(crate::app::route(&app, req).status, 403);
+        // The sweep removes an expired link and leaves a valid one.
+        let k = Ticket {
+            person: "ann".into(),
+            expires: now() - 1,
+        };
+        let (t5, _) = new_ticket(&up, "ann").expect("link");
+        std::fs::write(ticket_path(&up, &t5), serde_json::to_vec(&k).expect("json")).expect("write");
+        sweep(&up);
+        assert!(!ticket_path(&up, &t5).exists() && ticket_path(&up, &t4).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

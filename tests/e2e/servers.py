@@ -561,7 +561,16 @@ def uploads_scenario(call, check, public, key, imaps, ctx):
     check(st == 403, "an upload through the public Funnel address is refused", st)
     st, _ = upload(f"{base}/mcp/ann/attachments", key, "big.bin", b"\0" * (25 * 1024 * 1024 + 1))
     check(st in (0, 413), "an upload over 25 MB is refused", st)
-    err, text = call("send_mail", to="bob@example.com", subject="e2e upload", body="With a big file.", attachment_ids=[aid], idempotency_key=str(uuid.uuid4()))
+    err, text = call("attachment_upload_link")
+    link = (jload(text) or {}).get("upload_url", "") if not err else ""
+    check(not err and "/attachments?ticket=" in link, "attachment_upload_link gives a link", text)
+    local = f"{base}/attachments?" + link.split("?", 1)[-1]
+    st, v2 = upload(local, None, "linked.txt", b"by link")
+    check(st == 200 and isinstance(v2, dict) and v2.get("attachment_id"), "an upload by link needs no token", (st, v2))
+    st, _ = upload(local, None, "again.txt", b"x")
+    check(st == 401, "a link works once", st)
+    lid = v2.get("attachment_id", "") if isinstance(v2, dict) else ""
+    err, text = call("send_mail", to="bob@example.com", subject="e2e upload", body="With a big file.", attachment_ids=[aid, lid], idempotency_key=str(uuid.uuid4()))
     check(not err, "send_mail with attachment_ids", text)
     got = []
     for _ in range(30):
@@ -569,6 +578,8 @@ def uploads_scenario(call, check, public, key, imaps, ctx):
         if got:
             break
         time.sleep(1)
+    check(len(got) == 2 and got[1] == ("linked.txt", b"by link"), "the file uploaded by link is attached too", [(n, len(b or b"")) for n, b in got])
+    got = got[:1]
     check(len(got) == 1 and got[0][0] == "e2e report.pdf" and hashlib.sha256(got[0][1] or b"").digest() == hashlib.sha256(data).digest(),
           "bob received the file, byte for byte", [(n, len(b or b"")) for n, b in got])
     err, text = call("send_mail", to="bob@example.com", subject="e2e upload again", body="x", attachment_ids=[aid], idempotency_key=str(uuid.uuid4()))
@@ -646,7 +657,7 @@ def main():
         check(s in (200, 201), "the address book is made on the test server", (s, t))
 
         opts = {
-            "listen": f"127.0.0.1:{public}", "consent_listen": f"127.0.0.1:{consent}", "ingress_listen": f"127.0.0.1:{ingress}",
+            "listen": f"127.0.0.1:{public}", "public_url": f"http://127.0.0.1:{public}", "consent_listen": f"127.0.0.1:{consent}", "ingress_listen": f"127.0.0.1:{ingress}",
             "ingress_trust": "127.0.0.1", "data_dir": os.path.join(work, "data"), "timezone": "Europe/Paris",
             "accounts": [{"person": "ann", "name": "Home", "user": "ann@example.com", "password": PW,
                           "imap_host": "127.0.0.1", "imap_port": imaps, "smtp_host": "127.0.0.1", "smtp_port": smtps,
