@@ -47,11 +47,11 @@ in a folder created with mode 0700.
 - **The way out, on purpose.** `reset_secrets` (add-on option, or `MAILCP_RESET_SECRETS=1`) makes a new key, **empties every
   encrypted secret** (mailbox passwords and refresh tokens) and marks the Google and Microsoft mailboxes as to reconnect; a
   mailbox with a password has to be added again. It is logged without any secret. It does nothing when the key does open
-  the secrets, so leaving it on cannot empty them again; set it back to false after the start.
+  the secrets, so leaving it on cannot empty them again; set it back to false after the start. The key file it replaces is not overwritten without a trace: it is renamed `state.key.old-<date>-<time>` (mode 0600) next to the new one.
 - **Migration is automatic.** A `state.json` from an earlier version, with passwords in clear, is read at the first start and
   rewritten encrypted, and the key is made then. A key left in `<data_dir>/state.key` by an earlier version is moved to the
   configured place when that is elsewhere: copied, synced, read back and compared, and only then removed. If both files exist
-  and differ, the start fails and nothing is overwritten.
+  and differ, the start fails, nothing is overwritten, and the message says which of the two opens `state.json`. Two names for the same file (a `..` alias, a symbolic link, a hard link) are recognised and nothing is removed. A file at the configured place that is not 32 bytes (a leftover of a crash) while a valid old key exists is kept as `.old-<date>-<time>` and the move goes on.
 
 The refresh token is never shown, logged or returned by a tool. Access tokens live in memory only. A Google or Microsoft
 access can be withdrawn at any time in the account's security page. Sign-ins in progress (state and PKCE verifier) are kept
