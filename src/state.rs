@@ -11,6 +11,13 @@ use std::sync::Mutex;
 
 pub const ACCESS_TTL: i64 = 3600;
 pub const REFRESH_TTL: i64 = 90 * 86_400;
+/// The lifetimes, in days, offered for an access key; the default is the third.
+pub const KEY_DAYS: [i64; 4] = [30, 90, 180, 365];
+pub const KEY_DAYS_DEFAULT: i64 = 180;
+/// The `client_id` of the connection of an access key.
+pub const KEY_CLIENT: &str = "key";
+/// A key made before keys expired holds a token that lasts "forever": anything past this is such a token.
+const NEVER: i64 = i64::MAX / 4;
 pub const CODE_TTL: i64 = 300;
 pub const INVITE_TTL: i64 = 3600;
 const MAX_CLIENTS: usize = 200;
@@ -254,6 +261,17 @@ pub struct Connection {
     /// A name the owner gave it; the name of the client when empty.
     #[serde(default)]
     pub label: String,
+    /// For an access key: the lifetime, in days, chosen when it was made or last renewed (offered again when it is
+    /// renewed). 0 for any other connection.
+    #[serde(default)]
+    pub key_days: i64,
+}
+
+impl Connection {
+    /// Whether this is the connection of an access key (a key made on the page) and not of an assistant that signed in.
+    pub fn is_key(&self) -> bool {
+        self.client_id == KEY_CLIENT
+    }
 }
 
 /// One line of the journal of a connection: a tool call or an exchange of tokens. Never a mail, an argument or a secret:
@@ -316,6 +334,9 @@ const MAX_CONSENTS: usize = 500;
 /// How many lines are kept: per connection for tool calls, in all for exchanges of tokens.
 pub const AUDIT_MAX: usize = 200;
 
+/// How long a line of the journal is kept, whatever the number of lines: 30 days.
+pub const AUDIT_KEEP: i64 = 30 * 86_400;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Token {
     conn: String,
@@ -352,6 +373,27 @@ struct Data {
     sends: HashMap<String, SendRecord>,
 }
 
+/// Drops the lines of the journal (tool calls and exchanges of tokens) older than 30 days; how many were dropped.
+fn prune_journal(d: &mut Data, now: i64) -> usize {
+    let oldest = now - AUDIT_KEEP;
+    let before = d.audit.values().map(Vec::len).sum::<usize>() + d.oauth_log.len();
+    for v in d.audit.values_mut() {
+        v.retain(|e| e.ts >= oldest);
+    }
+    d.audit.retain(|_, v| !v.is_empty());
+    d.oauth_log.retain(|e| e.ts >= oldest);
+    before - (d.audit.values().map(Vec::len).sum::<usize>() + d.oauth_log.len())
+}
+
+/// Whether a line of the journal is older than 30 days, without reading the whole journal: every list is kept oldest first,
+/// so its first line is its oldest, and a line that has just been added is its last. Called at every line written; the
+/// full pass of `prune_journal` runs only when this says yes (and at the start and once a day, whatever this says).
+fn journal_has_old(d: &Data, now: i64) -> bool {
+    let oldest = now - AUDIT_KEEP;
+    let old = |v: &[AuditEntry]| v.first().is_some_and(|e| e.ts < oldest) || v.last().is_some_and(|e| e.ts < oldest);
+    d.audit.values().any(|v| old(v)) || old(&d.oauth_log)
+}
+
 pub struct Store {
     path: Option<PathBuf>,
     /// Seals the passwords and refresh tokens in the file; none for a store kept in memory.
@@ -373,12 +415,20 @@ pub fn slug(s: &str) -> String {
 }
 
 impl Store {
+    /// The state in `dir` (none: kept in memory only), the key next to it.
+    #[cfg(test)]
     pub fn open(dir: Option<PathBuf>) -> Res<Store> {
+        let plan = dir.as_deref().map(seal::KeyPlan::beside);
+        Self::open_with(dir, plan)
+    }
+
+    /// The state in `dir`, the key where `plan` says.
+    pub fn open_with(dir: Option<PathBuf>, plan: Option<seal::KeyPlan>) -> Res<Store> {
         let path = dir.as_ref().map(|d| d.join("state.json"));
         let mut key = None;
         let mut data = Data::default();
         let mut migrate = false;
-        if let (Some(dir), Some(p)) = (&dir, &path) {
+        if let (Some(dir), Some(p), Some(plan)) = (&dir, &path, &plan) {
             let raw = if p.exists() {
                 Some(std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?)
             } else {
@@ -393,7 +443,38 @@ impl Store {
             let sealed_in_file = data.accounts.iter().any(|a| {
                 seal::is_sealed(&a.password) || a.oauth.as_ref().is_some_and(|l| seal::is_sealed(&l.refresh_token))
             });
-            let k = seal::load_key(&dir.join("state.key"), sealed_in_file)?;
+            let opens = |k: &SealKey| {
+                data.accounts.iter().all(|a| {
+                    seal::unseal(k, &place(&a.person, &a.id, "password"), &a.password).is_ok()
+                        && a.oauth.as_ref().is_none_or(|l| {
+                            seal::unseal(k, &place(&a.person, &a.id, "refresh_token"), &l.refresh_token).is_ok()
+                        })
+                })
+            };
+            let (k, outcome) = seal::open_key(plan, sealed_in_file, &opens)?;
+            if outcome == seal::KeyOutcome::Reset {
+                // The old key is gone: what it sealed cannot be read. Every sealed secret is emptied and the
+                // mailboxes are marked to reconnect. Nothing secret is written to the log.
+                let (mut emptied, mut reconnect) = (0, 0);
+                for a in &mut data.accounts {
+                    if seal::is_sealed(&a.password) {
+                        a.password = String::new();
+                        emptied += 1;
+                    }
+                    if let Some(l) = a.oauth.as_mut()
+                        && seal::is_sealed(&l.refresh_token)
+                    {
+                        l.refresh_token = String::new();
+                        l.needs_reconnect = true;
+                        emptied += 1;
+                        reconnect += 1;
+                    }
+                }
+                eprintln!(
+                    "reset_secrets: a new encryption key was made; {emptied} stored secret(s) were emptied ({reconnect} mailbox(es) to reconnect on the page, the others to add again). Set reset_secrets back to false"
+                );
+                migrate = true;
+            }
             // Secrets are clear in memory; one still in clear in the file (an earlier version) is sealed by
             // the rewrite that follows.
             for a in &mut data.accounts {
@@ -406,6 +487,18 @@ impl Store {
                 }
             }
             key = Some(k);
+            // A key made before keys expired (a token that lasts forever) now lasts 180 days from this start; it has to be
+            // renewed once on the page before then, and the value of the key does not change.
+            let t = now();
+            for k in data.access.values_mut().filter(|k| k.expires >= NEVER) {
+                if let Some(c) = data.connections.get_mut(&k.conn).filter(|c| c.is_key()) {
+                    k.expires = t + KEY_DAYS_DEFAULT * 86_400;
+                    c.key_days = KEY_DAYS_DEFAULT;
+                    migrate = true;
+                }
+            }
+            // A line older than 30 days is dropped at the start; the file is rewritten without it.
+            migrate |= prune_journal(&mut data, now()) > 0;
         }
         let store = Store {
             path,
@@ -416,6 +509,11 @@ impl Store {
             store.write(|_| ())?;
         }
         Ok(store)
+    }
+
+    /// The key that seals secrets and safety copies; none for a store kept in memory.
+    pub fn seal_key(&self) -> Option<SealKey> {
+        self.key
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
@@ -673,6 +771,7 @@ impl Store {
                     last_used: t,
                     approved: t,
                     label: existing.map(|e| e.1).unwrap_or_default(),
+                    key_days: 0,
                 },
             );
             // A new approval replaces the tokens of the same connection.
@@ -682,9 +781,13 @@ impl Store {
         })
     }
 
-    /// A key for a tool that does not sign in (a script, a local assistant): a connection with a token that does
-    /// not expire, shown once. It is revoked like any other connection.
-    pub fn issue_key(&self, person: &str, name: &str, rights: Rights) -> Res<String> {
+    /// A key for a tool that does not sign in (a script, a local assistant): a connection with a token that lasts `days`
+    /// (one of `KEY_DAYS`), shown once. The page can renew it, with the same value, and it is revoked like any other
+    /// connection. Once expired it is refused like any expired token, and its connection stays to be renewed or revoked.
+    pub fn issue_key(&self, person: &str, name: &str, rights: Rights, days: i64) -> Res<String> {
+        if !KEY_DAYS.contains(&days) {
+            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})"));
+        }
         self.write(|d| {
             let t = now();
             let base = format!("key-{}-{}", slug(person), slug(name));
@@ -697,13 +800,14 @@ impl Store {
                 Connection {
                     id: id.clone(),
                     person: person.to_string(),
-                    client_id: "key".into(),
+                    client_id: KEY_CLIENT.into(),
                     client_name: format!("Key: {}", util::clean_name(name, 60)),
                     rights,
                     created: t,
                     last_used: 0,
                     approved: t,
                     label: String::new(),
+                    key_days: days,
                 },
             );
             let k = util::token();
@@ -711,16 +815,67 @@ impl Store {
                 sha256_hex(&k),
                 Token {
                     conn: id,
-                    expires: i64::MAX / 2,
+                    expires: t + days * 86_400,
                 },
             );
             k
         })
     }
 
+    /// Moves the expiry of the key of a connection, to test an expired key or one that is about to expire.
+    #[cfg(test)]
+    pub fn set_key_expiry_for_test(&self, conn_id: &str, expires: i64) {
+        let mut d = self.lock();
+        for k in d.access.values_mut().filter(|k| k.conn == conn_id) {
+            k.expires = expires;
+        }
+    }
+
+    /// When the key of this connection expires (none for a connection that is not a key).
+    pub fn key_expires(&self, conn_id: &str) -> Option<i64> {
+        let d = self.lock();
+        if !d.connections.get(conn_id)?.is_key() {
+            return None;
+        }
+        d.access.values().find(|k| k.conn == conn_id).map(|k| k.expires)
+    }
+
+    /// Pushes the expiry of a key to `days` from now (one of `KEY_DAYS`). The value of the key does not change. Only the
+    /// owner of the connection, or an administrator (`all`), may; `None` when there is no such key for this person.
+    /// Returns the new expiry.
+    pub fn renew_key(&self, conn_id: &str, person: &str, all: bool, days: i64) -> Res<Option<i64>> {
+        if !KEY_DAYS.contains(&days) {
+            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})"));
+        }
+        self.write(|d| {
+            let c = d.connections.get_mut(conn_id)?;
+            if !c.is_key() || !(all || c.person == person) {
+                return None;
+            }
+            let expires = now() + days * 86_400;
+            let mut found = false;
+            for k in d.access.values_mut().filter(|k| k.conn == conn_id) {
+                k.expires = expires;
+                found = true;
+            }
+            if !found {
+                return None;
+            }
+            c.key_days = days;
+            Some(expires)
+        })
+    }
+
     fn mint(d: &mut Data, conn: &str) -> (String, String) {
         let t = now();
-        d.access.retain(|_, k| k.expires > t);
+        // An expired token is dropped, except that of an access key: it stays so that the key can be renewed.
+        let keep: Vec<String> = d
+            .connections
+            .values()
+            .filter(|c| c.is_key())
+            .map(|c| c.id.clone())
+            .collect();
+        d.access.retain(|_, k| k.expires > t || keep.contains(&k.conn));
         d.refresh.retain(|_, k| k.expires > t);
         let (a, r) = (util::token(), util::token());
         d.access.insert(
@@ -901,6 +1056,9 @@ impl Store {
             if v.len() > AUDIT_MAX {
                 v.drain(..v.len() - AUDIT_MAX);
             }
+            if journal_has_old(d, now()) {
+                prune_journal(d, now());
+            }
         });
     }
 
@@ -912,12 +1070,31 @@ impl Store {
                 let n = d.oauth_log.len() - AUDIT_MAX;
                 d.oauth_log.drain(..n);
             }
+            if journal_has_old(d, now()) {
+                prune_journal(d, now());
+            }
         });
     }
 
-    /// What the page shows under a connection: its tool calls and the exchanges of its client, newest first.
+    /// Drops the lines of the journal older than 30 days (done once a day while the program runs); how many.
+    pub fn purge_journal(&self) -> Res<usize> {
+        self.purge_journal_at(now())
+    }
+
+    fn purge_journal_at(&self, now: i64) -> Res<usize> {
+        let mut d = self.lock();
+        let n = prune_journal(&mut d, now);
+        if n > 0 {
+            self.save(&d)?;
+        }
+        Ok(n)
+    }
+
+    /// What the page shows under a connection: its tool calls and the exchanges of its client, newest first. A line older
+    /// than 30 days is not shown, even if it has not been removed yet.
     pub fn journal_of(&self, conn_id: &str, client_id: &str) -> Vec<AuditEntry> {
         let d = self.lock();
+        let oldest = now() - AUDIT_KEEP;
         let mut v: Vec<AuditEntry> = d.audit.get(conn_id).cloned().unwrap_or_default();
         v.extend(
             d.oauth_log
@@ -927,6 +1104,7 @@ impl Store {
                 })
                 .cloned(),
         );
+        v.retain(|e| e.ts >= oldest);
         // Newest first; of two lines in the same second, the one written later.
         let mut indexed: Vec<(usize, AuditEntry)> = v.into_iter().enumerate().collect();
         indexed.sort_by_key(|(i, e)| std::cmp::Reverse((e.ts, *i)));
@@ -1265,5 +1443,516 @@ mod tests {
         let typed = format!(" {}-{} ", code[..5].to_lowercase(), &code[5..]);
         assert_eq!(s.invite_take(&typed).expect("take").as_deref(), Some("ann"));
         assert!(s.invite_take(&code).expect("take").is_none(), "once only");
+    }
+    // ---- where the key lives ----
+
+    fn plan_in(dir: &std::path::Path, key: &std::path::Path, reset: bool) -> seal::KeyPlan {
+        seal::KeyPlan {
+            file: key.to_path_buf(),
+            legacy: Some(dir.join("state.key")),
+            reset,
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_key_of_an_earlier_version_moves_out_of_the_data_directory_and_the_old_state_still_opens() {
+        let dir = temp("keymove");
+        let share = temp("keymove-share").join("mailcp");
+        let newkey = share.join("state.key");
+        // State and key as the current version writes them: the key next to the state.
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let before = std::fs::read(dir.join("state.key")).expect("key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("moves");
+        let a = s.account("ann", "gmail").expect("account");
+        assert_eq!(a.password, "app-password-fake");
+        assert_eq!(a.oauth.expect("link").refresh_token, "1//refresh-fake");
+        assert_eq!(std::fs::read(&newkey).expect("new key"), before, "the same 32 bytes");
+        assert!(
+            !dir.join("state.key").exists(),
+            "the old key is gone from the data directory"
+        );
+        #[cfg(unix)]
+        assert_eq!((mode_of(&share), mode_of(&newkey)), (0o700, 0o600));
+        drop(s);
+        // Idempotent: a second start changes nothing and a third one too.
+        for _ in 0..2 {
+            let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("again");
+            assert_eq!(s.account("ann", "gmail").expect("a").password, "app-password-fake");
+            assert_eq!(std::fs::read(&newkey).expect("key"), before);
+            assert!(!dir.join("state.key").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_move_interrupted_after_the_copy_is_finished_by_the_next_start() {
+        let dir = temp("keyhalf");
+        let share = temp("keyhalf-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        // The crash happened between the copy and the removal: both files exist and are equal.
+        std::fs::create_dir_all(&share).expect("dir");
+        std::fs::copy(dir.join("state.key"), &newkey).expect("copy");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("finishes");
+        assert_eq!(s.account("ann", "gmail").expect("a").password, "app-password-fake");
+        assert!(newkey.exists() && !dir.join("state.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn two_different_keys_are_an_explicit_error_and_nothing_is_overwritten() {
+        let dir = temp("keytwo");
+        let share = temp("keytwo-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let old = std::fs::read(dir.join("state.key")).expect("key");
+        std::fs::create_dir_all(&share).expect("dir");
+        std::fs::write(&newkey, vec![9u8; 32]).expect("other key");
+        for reset in [false, true] {
+            let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, reset)))
+                .err()
+                .expect("refused");
+            assert!(e.contains("two different") && e.contains("nothing was changed"), "{e}");
+            assert_eq!(std::fs::read(&newkey).expect("new"), vec![9u8; 32]);
+            assert_eq!(std::fs::read(dir.join("state.key")).expect("old"), old);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_first_start_makes_the_key_at_the_configured_place_with_private_modes() {
+        let dir = temp("keyfirst");
+        let share = temp("keyfirst-share").join("a").join("b");
+        let newkey = share.join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open");
+        s.put_account(secret_account()).expect("put");
+        assert_eq!(std::fs::read(&newkey).expect("key").len(), 32);
+        assert!(!dir.join("state.key").exists(), "nothing next to the state");
+        #[cfg(unix)]
+        assert_eq!((mode_of(&share), mode_of(&newkey)), (0o700, 0o600));
+        assert_eq!(
+            s.seal_key().expect("key").to_vec(),
+            std::fs::read(&newkey).expect("key")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().and_then(|p| p.parent()).expect("parent"));
+    }
+
+    #[test]
+    fn going_back_then_forward_with_a_mailbox_added_in_between_stops_with_the_way_out_and_the_way_out_works() {
+        let dir = temp("keyback");
+        let share = temp("keyback-share").join("mailcp");
+        let newkey = share.join("state.key");
+        // The current version, no secret yet: it makes its key in the share folder.
+        drop(Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open"));
+        let shared = std::fs::read(&newkey).expect("key");
+        // Back to the earlier version: it looks only in the data folder, makes its own key there and seals a mailbox.
+        let s = Store::open(Some(dir.clone())).expect("earlier version");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let own = std::fs::read(dir.join("state.key")).expect("its key");
+        assert_ne!(own, shared);
+        // Forward again: two keys; the message names the one that opens state.json and what to delete.
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false)))
+            .err()
+            .expect("stops");
+        assert!(
+            e.contains(&format!(
+                "{} is the one that opens the stored secrets",
+                dir.join("state.key").display()
+            )) && e.contains(&format!("keep it and delete {}", newkey.display())),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&newkey).expect("untouched"), shared);
+        assert_eq!(std::fs::read(dir.join("state.key")).expect("untouched"), own);
+        // What it says to do: delete the other one. The start then moves the key and the mailbox opens.
+        std::fs::remove_file(&newkey).expect("rm");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("starts");
+        assert_eq!(
+            s.account("ann", "gmail").expect("account").password,
+            "app-password-fake"
+        );
+        assert_eq!(std::fs::read(&newkey).expect("moved"), own);
+        assert!(!dir.join("state.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_restore_without_the_key_stops_the_start_and_says_what_to_do() {
+        let dir = temp("keymissing");
+        let share = temp("keymissing-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        // The add-on backup holds state.json only: the key stayed in the share folder of the other machine.
+        std::fs::remove_dir_all(&share).expect("rm");
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false)))
+            .err()
+            .expect("stops");
+        assert!(
+            e.contains("missing") && e.contains("reset_secrets") && e.contains("MAILCP_RESET_SECRETS=1"),
+            "{e}"
+        );
+        assert!(e.contains("/share/mailcp/state.key"), "{e}");
+        assert!(!newkey.exists(), "no new key was made over sealed secrets");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn reset_secrets_starts_over_with_a_new_key_and_empty_secrets_and_is_harmless_when_left_on() {
+        let dir = temp("keyreset");
+        let share = temp("keyreset-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open");
+        let mut mailbox = secret_account();
+        mailbox.id = "gmail".into();
+        s.put_account(mailbox).expect("put");
+        let mut plain = acct("ann", "Work");
+        plain.id = "work".into();
+        plain.password = "work-password-fake".into();
+        s.put_account(plain).expect("put");
+        let conn = s.issue_key("ann", "k", Rights::all(), 180).expect("key");
+        drop(s);
+        let old_key = std::fs::read(&newkey).expect("key");
+        std::fs::remove_file(&newkey).expect("lost");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, true))).expect("reset");
+        let new_key = std::fs::read(&newkey).expect("new key");
+        assert_eq!(new_key.len(), 32);
+        assert_ne!(new_key, old_key);
+        let g = s.account("ann", "gmail").expect("a");
+        assert_eq!(g.password, "");
+        let link = g.oauth.expect("link");
+        assert_eq!(link.refresh_token, "");
+        assert!(link.needs_reconnect, "marked to reconnect");
+        assert_eq!(s.account("ann", "work").expect("w").password, "");
+        assert!(
+            s.authenticate(&conn).is_some(),
+            "what is not a secret is kept: keys, connections"
+        );
+        // The file holds no sealed value of the old key any more.
+        let raw = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!raw.contains("work-password-fake") && !raw.contains("1//refresh-fake"));
+        #[cfg(unix)]
+        assert_eq!((mode_of(&share), mode_of(&newkey)), (0o700, 0o600));
+        // A secret entered again is sealed with the new key; the option left on does not empty it at the next start.
+        s.set_refresh_token("ann", "gmail", "1//entered-again").expect("token");
+        s.set_reconnect("ann", "gmail", false).expect("flag");
+        drop(s);
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, true))).expect("left on");
+        assert_eq!(
+            s.account("ann", "gmail").expect("a").oauth.expect("l").refresh_token,
+            "1//entered-again"
+        );
+        assert_eq!(
+            std::fs::read(&newkey).expect("key"),
+            new_key,
+            "the key was not replaced"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn reset_secrets_also_covers_a_key_that_is_there_but_wrong() {
+        let dir = temp("keywrong");
+        let key = dir.join("k").join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, false))).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        std::fs::write(&key, vec![5u8; 32]).expect("wrong key");
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, false)))
+            .err()
+            .expect("stops");
+        assert!(e.contains("cannot be decrypted") && e.contains("reset_secrets"), "{e}");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, true))).expect("reset");
+        assert_eq!(s.account("ann", "gmail").expect("a").password, "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- the journal keeps 30 days ----
+
+    fn line(conn: &str, ts: i64, tool: &str) -> AuditEntry {
+        AuditEntry {
+            ts,
+            conn: conn.into(),
+            client: "Claude".into(),
+            client_id: "mcp_x".into(),
+            tool: tool.into(),
+            account: "home".into(),
+            ok: true,
+            ..AuditEntry::default()
+        }
+    }
+
+    #[test]
+    fn a_journal_line_of_31_days_is_dropped_and_one_of_29_days_is_kept_and_shown() {
+        let s = Store::open(None).expect("store");
+        let t = now();
+        let day = 86_400;
+        s.record_call(line("c1", t - 31 * day, "old_call"));
+        s.record_call(line("c1", t - 29 * day, "recent_call"));
+        let mut old_oauth = line("", t - 31 * day, "oauth:refresh");
+        old_oauth.conn = String::new();
+        s.record_oauth(old_oauth);
+        s.record_oauth(line("", t - 29 * day, "oauth:code"));
+        let shown: Vec<String> = s.journal_of("c1", "mcp_x").into_iter().map(|e| e.tool).collect();
+        assert_eq!(shown, ["oauth:code", "recent_call"], "newest first, nothing of 31 days");
+        let d = s.lock();
+        assert_eq!(d.audit["c1"].len(), 1, "removed when written, not only hidden");
+        assert_eq!(d.oauth_log.len(), 1);
+    }
+
+    #[test]
+    fn journal_lines_older_than_30_days_are_removed_at_the_start_and_an_old_state_stays_readable() {
+        let dir = temp("journal");
+        let t = now();
+        let day = 86_400;
+        // A state as the current version writes it: lines of every age, the line cap not reached.
+        let entry = |ts: i64, tool: &str| serde_json::json!({"ts": ts, "conn": "c1", "client": "Claude", "tool": tool, "account": "home", "ok": true});
+        let raw = serde_json::json!({
+            "accounts": [], "clients": {}, "codes": {}, "connections": {}, "access": {}, "refresh": {}, "invites": {},
+            "audit": {"c1": [entry(t - 90 * day, "ancient"), entry(t - 31 * day, "old"), entry(t - 29 * day, "recent")],
+                      "c2": [entry(t - 40 * day, "only_old")]},
+            "oauth_log": [entry(t - 31 * day, "oauth_old"), entry(t - 1, "oauth_new")]
+        });
+        std::fs::write(dir.join("state.json"), raw.to_string()).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("opens");
+        let tools = |c: &str| -> Vec<String> { s.journal_of(c, "").into_iter().map(|e| e.tool).collect() };
+        assert_eq!(tools("c1"), ["oauth_new", "recent"]);
+        assert!(tools("c2").is_empty());
+        drop(s);
+        // The file itself was rewritten without them.
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        for gone in ["ancient", "\"old\"", "only_old", "oauth_old"] {
+            assert!(!file.contains(gone), "{gone} is still in the file");
+        }
+        assert!(file.contains("recent") && file.contains("oauth_new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_daily_purge_removes_what_aged_and_writes_nothing_when_there_is_nothing() {
+        let dir = temp("journal-daily");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        let t = now();
+        s.record_call(line("c1", t - 29 * 86_400, "a"));
+        s.record_call(line("c1", t - 100, "b"));
+        s.record_oauth(line("", t - 29 * 86_400, "oauth:code"));
+        assert_eq!(s.purge_journal().expect("purge"), 0);
+        // Two days later: the 29 day old lines are 31 days old.
+        assert_eq!(s.purge_journal_at(t + 2 * 86_400).expect("purge"), 2);
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!file.contains("oauth:code") && file.contains("\"tool\": \"b\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_journal_is_scanned_only_when_its_first_or_last_line_is_old() {
+        let t = now();
+        let day = 86_400;
+        let mut d = Data::default();
+        assert!(!journal_has_old(&d, t), "an empty journal");
+        d.audit
+            .insert("c1".into(), vec![line("c1", t - 29 * day, "a"), line("c1", t, "b")]);
+        d.oauth_log = vec![line("", t - 5, "oauth:code")];
+        assert!(!journal_has_old(&d, t), "nothing older than 30 days");
+        // The oldest line of one connection among several, then the line just added, then the exchanges of tokens.
+        d.audit
+            .insert("c2".into(), vec![line("c2", t - 31 * day, "old"), line("c2", t, "new")]);
+        assert!(journal_has_old(&d, t));
+        d.audit.remove("c2");
+        d.audit.insert(
+            "c3".into(),
+            vec![line("c3", t, "new"), line("c3", t - 31 * day, "added late")],
+        );
+        assert!(journal_has_old(&d, t));
+        d.audit.remove("c3");
+        d.oauth_log.insert(0, line("", t - 31 * day, "oauth:old"));
+        assert!(journal_has_old(&d, t));
+        // Two days on, the 29 day old line of c1 has become 31 days old.
+        d.oauth_log.clear();
+        assert!(journal_has_old(&d, t + 2 * day) && !journal_has_old(&d, t));
+    }
+
+    #[test]
+    fn a_line_written_removes_the_old_lines_of_every_connection_as_before() {
+        let s = Store::open(None).expect("store");
+        let t = now();
+        let day = 86_400;
+        s.lock().audit.insert(
+            "c2".into(),
+            vec![line("c2", t - 40 * day, "old"), line("c2", t - 2 * day, "kept")],
+        );
+        s.lock().oauth_log = vec![line("", t - 35 * day, "oauth:old"), line("", t - 1, "oauth:new")];
+        // A line for ANOTHER connection: the journal of c2 and the exchanges are cleaned all the same.
+        s.record_call(line("c1", t, "now"));
+        let d = s.lock();
+        assert_eq!(d.audit["c2"].len(), 1);
+        assert_eq!(d.audit["c2"][0].tool, "kept");
+        assert_eq!(d.oauth_log.len(), 1);
+        assert_eq!(d.audit["c1"].len(), 1);
+    }
+
+    #[test]
+    fn the_cap_of_lines_still_holds_next_to_the_age() {
+        let s = Store::open(None).expect("store");
+        let t = now();
+        for i in 0..(AUDIT_MAX as i64 + 20) {
+            s.record_call(line("c1", t - i, "call"));
+        }
+        assert_eq!(s.lock().audit["c1"].len(), AUDIT_MAX);
+    }
+    // ---- access keys expire ----
+
+    fn near(a: i64, b: i64) -> bool {
+        (a - b).abs() <= 5
+    }
+
+    #[test]
+    fn a_key_lasts_the_chosen_number_of_days_and_only_those_are_offered() {
+        let s = Store::open(None).expect("store");
+        for days in KEY_DAYS {
+            let k = s
+                .issue_key("ann", &format!("k{days}"), Rights::all(), days)
+                .expect("key");
+            let c = s.authenticate(&k).expect("valid");
+            assert!(c.is_key() && c.key_days == days);
+            let exp = s.key_expires(&c.id).expect("expiry");
+            assert!(near(exp, now() + days * 86_400), "{days}");
+        }
+        assert_eq!(KEY_DAYS, [30, 90, 180, 365]);
+        assert_eq!(KEY_DAYS_DEFAULT, 180);
+        for bad in [0, -1, 7, 45, 366, i64::MAX] {
+            assert!(s.issue_key("ann", "bad", Rights::all(), bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            s.connections_of("ann", false).len(),
+            4,
+            "a refused duration makes nothing"
+        );
+        // Not a key: no expiry to show.
+        let cid = s.register_client("Claude", vec![]).expect("client");
+        s.issue("ann", &cid, Rights::all()).expect("issue");
+        let signed = s
+            .connections_of("ann", false)
+            .into_iter()
+            .find(|c| !c.is_key())
+            .expect("conn");
+        assert_eq!(s.key_expires(&signed.id), None);
+    }
+
+    #[test]
+    fn an_expired_key_is_refused_but_its_connection_stays_and_a_renewal_brings_the_same_key_back() {
+        let s = Store::open(None).expect("store");
+        let key = s.issue_key("ann", "script", Rights::all(), 30).expect("key");
+        let id = s.authenticate(&key).expect("works").id;
+        let before = s.key_expires(&id).expect("expiry");
+        s.set_key_expiry_for_test(&id, now() - 10);
+        assert!(
+            s.authenticate(&key).is_none(),
+            "an expired key is refused like any expired token"
+        );
+        // The connection is still there to be renewed or revoked, and other sign-ins do not sweep its token away.
+        assert!(s.connections_of("ann", false).iter().any(|c| c.id == id));
+        let cid = s.register_client("Claude", vec![]).expect("client");
+        s.issue("ann", &cid, Rights::all()).expect("issue");
+        let (_, r) = s.issue("ann", &cid, Rights::all()).expect("issue again");
+        assert!(s.refresh(&r, &cid).expect("refresh").is_some());
+        assert!(s.authenticate(&key).is_none() && s.key_expires(&id).is_some());
+        // Renewed: the very same value works again, with the lifetime chosen, counted from now.
+        let until = s.renew_key(&id, "ann", false, 365).expect("renew").expect("found");
+        assert!(near(until, now() + 365 * 86_400) && until > before);
+        assert_eq!(s.key_expires(&id), Some(until));
+        assert_eq!(s.authenticate(&key).expect("works again").id, id);
+        assert_eq!(
+            s.connections_of("ann", false)
+                .iter()
+                .find(|c| c.id == id)
+                .expect("c")
+                .key_days,
+            365
+        );
+    }
+
+    #[test]
+    fn a_key_is_renewed_by_its_owner_or_an_administrator_only_and_for_an_offered_lifetime() {
+        let s = Store::open(None).expect("store");
+        let key = s.issue_key("ann", "script", Rights::all(), 90).expect("key");
+        let id = s.authenticate(&key).expect("works").id;
+        let at = s.key_expires(&id).expect("expiry");
+        assert_eq!(
+            s.renew_key(&id, "bob", false, 365).expect("refused"),
+            None,
+            "another person"
+        );
+        assert_eq!(s.key_expires(&id), Some(at));
+        assert!(s.renew_key(&id, "ann", false, 45).is_err(), "not an offered lifetime");
+        assert_eq!(s.renew_key("no-such", "ann", false, 90).expect("none"), None);
+        assert!(s.renew_key(&id, "root", true, 365).expect("admin").is_some());
+        // The connection of an assistant that signed in is not a key and is not renewed.
+        let cid = s.register_client("Claude", vec![]).expect("client");
+        s.issue("ann", &cid, Rights::all()).expect("issue");
+        let other = s
+            .connections_of("ann", false)
+            .into_iter()
+            .find(|c| !c.is_key())
+            .expect("c");
+        assert_eq!(s.renew_key(&other.id, "ann", false, 90).expect("none"), None);
+    }
+
+    #[test]
+    fn a_key_without_expiry_from_the_current_version_gets_180_days_once_and_keeps_its_value() {
+        let dir = temp("keys-migrate");
+        let t = now();
+        let hash = sha256_hex("key-value-fake");
+        // A state as the current version writes it: the key has a token that lasts "forever", the connection has no
+        // `key_days`; an assistant that signed in has its own tokens, which must stay as they are.
+        let raw = serde_json::json!({
+            "accounts": [], "clients": {}, "codes": {}, "invites": {},
+            "connections": {
+                "key-ann-script": {"id": "key-ann-script", "person": "ann", "client_id": "key", "client_name": "Key: script",
+                    "rights": {"areas": ["mail"], "read_only": false}, "created": t - 1000, "last_used": 0, "approved": t - 1000},
+                "ann-mcp": {"id": "ann-mcp", "person": "ann", "client_id": "mcp_x", "client_name": "Claude",
+                    "rights": {"areas": ["mail"], "read_only": false}, "created": t - 1000}
+            },
+            "access": {hash.clone(): {"conn": "key-ann-script", "expires": i64::MAX / 2},
+                       "othertoken": {"conn": "ann-mcp", "expires": t + 1800}},
+            "refresh": {"refreshhash": {"conn": "ann-mcp", "expires": t + 80 * 86_400}}
+        });
+        std::fs::write(dir.join("state.json"), raw.to_string()).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("the current format loads");
+        let c = s.authenticate("key-value-fake").expect("the same key still works");
+        assert_eq!((c.id.as_str(), c.key_days), ("key-ann-script", 180));
+        let exp = s.key_expires("key-ann-script").expect("expiry");
+        assert!(near(exp, t + 180 * 86_400), "{exp}");
+        assert_eq!(s.key_expires("ann-mcp"), None);
+        drop(s);
+        // Written to the file, and not pushed again by the next start.
+        let again = Store::open(Some(dir.clone())).expect("again");
+        assert_eq!(again.key_expires("key-ann-script"), Some(exp));
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!file.contains(&(i64::MAX / 2).to_string()));
+        assert!(
+            file.contains("othertoken") && file.contains("refreshhash"),
+            "OAuth tokens are untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

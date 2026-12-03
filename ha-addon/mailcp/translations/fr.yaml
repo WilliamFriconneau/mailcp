@@ -56,3 +56,6 @@ configuration:
   accounts:
     name: Boîtes
     description: Les boîtes définies ici (chacun peut aussi ajouter les siennes sur la page). person est le nom d'utilisateur Home Assistant qui la possède.
+  reset_secrets:
+    name: Réinitialiser les secrets enregistrés (secours)
+    description: Seulement après une restauration sur une autre machine, quand la clé de chiffrement (/share/mailcp/state.key) manque. Au démarrage suivant une nouvelle clé est créée, tous les mots de passe de boîtes et jetons de connexion enregistrés sont vidés et les boîtes sont à reconnecter. Remettez l'option à false après ce démarrage.

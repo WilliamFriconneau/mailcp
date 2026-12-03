@@ -2,9 +2,11 @@
 """End-to-end test against real mail and calendar servers, in containers of this test only.
 
 It starts GreenMail (IMAP/SMTP over TLS) and Radicale (CalDAV/CardDAV over TLS) as containers named
-`mailcp-e2e-*`, labelled `mailcp-e2e=1`, limited to 2 CPUs, with a throw-away certificate authority. It starts mailCP
+`mailcp-e2e-<kind>-<random suffix>` (a new suffix at every run, so that two runs can go on at the same time), labelled
+`mailcp-e2e=1`, limited to 2 CPUs, with a throw-away certificate authority. It starts mailCP
 on loopback with a password account on them (MAILCP_EXTRA_CA trusts that authority), then calls EVERY MCP tool once
-over JSON-RPC and checks the outcome on the servers themselves. Containers are stopped and removed by name only.
+over JSON-RPC and checks the outcome on the servers themselves. The ports of the containers are chosen by docker. Containers
+are stopped and removed by their own name only: never a filter, never the name of another run.
 Nothing leaves the machine; the addresses are example.com.
 
     cargo build && python3 tests/e2e/servers.py [--bin target/debug/mailcp] [--dump-schemas]
@@ -32,17 +34,33 @@ import urllib.request
 import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-MAIL = "mailcp-e2e-mail"
-DAV = "mailcp-e2e-dav"
+# Names unique to this run: a second run on the same machine must not stop or remove the containers of this one.
+RUN = uuid.uuid4().hex[:8]
+MAIL = f"mailcp-e2e-mail-{RUN}"
+DAV = f"mailcp-e2e-dav-{RUN}"
 LABEL = "mailcp-e2e=1"
 PW = "secret"
 failures = []
 
 
+_handed_out = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port the system found free, never the same twice in this run (for what mailCP itself listens on)."""
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in _handed_out:
+            _handed_out.add(port)
+            return port
+
+
+def published(name, port):
+    """The host port docker chose for `port` of the container `name` (published with `-p 127.0.0.1::<port>`)."""
+    out = sh(["docker", "port", name, f"{port}/tcp"]).split()[0]
+    return int(out.rsplit(":", 1)[1])
 
 
 def sh(cmd, **kw):
@@ -75,7 +93,7 @@ def make_certs(d):
 
 
 def remove_containers():
-    # By name only: never a filter that could match someone else's container.
+    # By name only, and only the names of this run: never a filter that could match someone else's container.
     for name in (MAIL, DAV):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
@@ -747,6 +765,41 @@ def non_google_notes_scenario(call, check, imaps, ctx):
           "the Claude mails of a non-Google mailbox are still listed", text[:300])
 
 
+def keys_scenario(ing, mcp, key):
+    """The key made above expires (180 days by default), the page shows when, and Renew keeps the same key working."""
+    import re
+    hdr = {"X-Remote-User-Name": "ann", "Origin": ing, "Sec-Fetch-Site": "same-origin"}
+    page = urllib.request.urlopen(urllib.request.Request(f"{ing}/", headers=hdr), timeout=20).read().decode()
+    check("Expire le" in page and "dans 180 jours" in page, "the page shows the expiry date of the key (180 days by default)")
+    check('<option value=180 selected>' in page, "the key form offers 180 days by default")
+    m = re.search(r'name=id value="(key-ann-e2e[^"]*)"', page)
+    check(m is not None, "the key is listed on the page")
+    if not m:
+        return
+    r = urllib.request.Request(f"{ing}/connections/renew", method="POST",
+                               headers={**hdr, "Content-Type": "application/x-www-form-urlencoded"},
+                               data=urllib.parse.urlencode({"id": m.group(1), "days": "365"}).encode())
+    after = urllib.request.urlopen(r, timeout=20).read().decode()
+    check("Clé renouvelée jusqu&#39;au" in after or "Clé renouvelée jusqu'au" in after, "Renew answers with the new date")
+    check("dans 365 jours" in after, "the page shows 365 days after the renewal")
+    check(len(mcp.rpc("tools/list")["result"]["tools"]) > 0, "the same key still works after the renewal")
+
+
+def backups_scenario(args, work):
+    """The safety copies kept before the changes and deletions above are sealed, and `backup-show` reads them."""
+    root = os.path.join(work, "data", "backups")
+    files = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs]
+    check(len(files) >= 2, "safety copies were kept before the changes and deletions", files)
+    raw = [open(f).read() for f in files]
+    check(all(t.startswith("enc:v2:") for t in raw), "every safety copy is sealed (enc:v2:)")
+    check(not any("BEGIN:" in t or "example.com" in t for t in raw), "no safety copy holds clear text")
+    for f in files[:3]:
+        out = subprocess.run([args.bin, "backup-show", f, "--options", os.path.join(work, "options.json")],
+                             capture_output=True, text=True)
+        check(out.returncode == 0 and ("BEGIN:" in out.stdout or "{" in out.stdout),
+              "backup-show prints the clear text of " + os.path.basename(f), (out.returncode, out.stderr[:200]))
+
+
 def notes_scenario(args, work, certs, ctx, imaps, smtps):
     """meeting_notes on Google mailboxes: a second mailCP, with a fake Google (token and Drive) and fake mails."""
     print("meeting notes: Google mailboxes, a fake Gemini mail and a fake Doc")
@@ -964,8 +1017,7 @@ def main():
     os.makedirs(certs)
     make_certs(certs)
     ctx = ssl.create_default_context(cafile=os.path.join(certs, "ca.pem"))
-    imaps, smtps, api, davp = free_port(), free_port(), free_port(), free_port()
-    args.api = api
+    imaps = smtps = api = davp = None  # published by docker, read below
     public, consent, ingress = free_port(), free_port(), free_port()
     # A server that accepts the connection and never says a word.
     import socket
@@ -975,7 +1027,6 @@ def main():
     dead_port = hole.getsockname()[1]
     server = None
     try:
-        remove_containers()
         os.makedirs(os.path.join(work, "radicale"))
         with open(os.path.join(work, "radicale", "config"), "w") as f:
             f.write("[server]\nhosts = 0.0.0.0:5232\nssl = True\ncertificate = /certs/cert.pem\nkey = /certs/key.pem\n"
@@ -987,13 +1038,17 @@ def main():
             os.chmod(os.path.join(work, "radicale", p), 0o644)
         os.chmod(os.path.join(work, "radicale"), 0o755)
         common = ["docker", "run", "-d", "--label", LABEL, "--cpus=2"]
-        sh(common + ["--name", MAIL, "-p", f"127.0.0.1:{imaps}:3993", "-p", f"127.0.0.1:{smtps}:3465", "-p", f"127.0.0.1:{api}:8080",
+        sh(common + ["--name", MAIL, "-p", "127.0.0.1::3993", "-p", "127.0.0.1::3465", "-p", "127.0.0.1::8080",
                      "-v", f"{certs}:/certs:ro", "-e",
                      "GREENMAIL_OPTS=-Dgreenmail.setup.test.imaps -Dgreenmail.setup.test.smtps -Dgreenmail.hostname=0.0.0.0 "
                      "-Dgreenmail.tls.keystore.file=/certs/keystore.p12 -Dgreenmail.tls.keystore.password=changeit",
                      "greenmail/standalone:latest"])
-        sh(common + ["--name", DAV, "-p", f"127.0.0.1:{davp}:5232", "-v", f"{certs}:/certs:ro", "-v",
+        sh(common + ["--name", DAV, "-p", "127.0.0.1::5232", "-v", f"{certs}:/certs:ro", "-v",
                      f"{os.path.join(work, 'radicale')}:/config:ro", "--tmpfs", "/data:rw,mode=1777", "tomsquest/docker-radicale:latest"])
+
+        imaps, smtps, api = published(MAIL, 3993), published(MAIL, 3465), published(MAIL, 8080)
+        davp = published(DAV, 5232)
+        args.api = api
 
         def api_ready():
             r = urllib.request.Request(f"http://127.0.0.1:{api}/api/service/readiness")
@@ -1056,6 +1111,7 @@ def main():
             for t in tools:
                 print(t["name"], json.dumps(t["inputSchema"]["properties"] and {k: v.get("type") for k, v in t["inputSchema"]["properties"].items()}), t["inputSchema"].get("required"))
             return
+        keys_scenario(ing, mcp, key)
         ann = imap_box(imaps, ctx, "ann@example.com")
         bob = imap_box(imaps, ctx, "bob@example.com")
         called = set()
@@ -1073,6 +1129,7 @@ def main():
             ann.create(folder)
         scenario(call, check, ann, bob, ann_dav, imaps, smtps, ctx)
         extra(call, check, ann, bob, ann_dav, imaps, smtps, ctx, dead_port)
+        backups_scenario(args, work)
         uploads_scenario(call, check, public, key, imaps, ctx)
         non_google_notes_scenario(call, check, imaps, ctx)
         notes_scenario(args, work, certs, ctx, imaps, smtps)

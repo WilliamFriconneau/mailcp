@@ -29,6 +29,13 @@ pub struct Config {
     /// People (lowercase) who see every mailbox and connection, for support. Empty: nobody.
     pub admins: Vec<String>,
     pub data_dir: PathBuf,
+    /// The encryption key (`MAILCP_KEY_FILE`): `<data_dir>/state.key` unless set. The add-on keeps it in `/share/mailcp`,
+    /// which its own backups do not contain.
+    pub key_file: PathBuf,
+    /// Whether `MAILCP_KEY_FILE` (or `key_file` in the options) was given, as opposed to the default next to the state.
+    pub key_file_set: bool,
+    /// The escape hatch for a key that cannot open the stored secrets (`MAILCP_RESET_SECRETS=1` or the add-on option).
+    pub reset_secrets: bool,
     pub extra_redirects: Vec<String>,
     pub max_attachment: usize,
     /// Mailboxes listed in the options: the page shows them read-only.
@@ -115,6 +122,15 @@ impl Config {
                 None => list(&file, key),
             }
         };
+        let flag = |key: &str| -> bool {
+            let on = |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+            match env(key) {
+                Some(s) => on(&s),
+                None => file
+                    .get(key)
+                    .is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str().is_some_and(on))),
+            }
+        };
         let tz = get("timezone").unwrap_or_else(|| "UTC".into());
         let timezone: chrono_tz::Tz = tz
             .parse()
@@ -179,6 +195,11 @@ impl Config {
                 None => (e.trim().to_lowercase(), e.trim().to_lowercase()),
             })
             .collect();
+        let data_dir = PathBuf::from(get("data_dir").unwrap_or_else(|| "/data".into()));
+        let key_file_set = get("key_file").is_some();
+        let key_file = get("key_file")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| data_dir.join("state.key"));
         Ok(Config {
             defaults,
             timezone,
@@ -191,7 +212,10 @@ impl Config {
             identity_trust: get_list("identity_trust"),
             tailnet_users,
             admins: get_list("admins").into_iter().map(|a| a.to_lowercase()).collect(),
-            data_dir: PathBuf::from(get("data_dir").unwrap_or_else(|| "/data".into())),
+            data_dir,
+            key_file,
+            key_file_set,
+            reset_secrets: flag("reset_secrets"),
             extra_redirects: get_list("extra_redirects"),
             max_attachment: 5_000_000,
             seeds,
@@ -235,6 +259,15 @@ impl Config {
         }
     }
 
+    /// Where the key is, and where earlier versions kept it (moved at the start when the two differ).
+    pub fn key_plan(&self) -> crate::seal::KeyPlan {
+        crate::seal::KeyPlan {
+            file: self.key_file.clone(),
+            legacy: Some(self.data_dir.join("state.key")),
+            reset: self.reset_secrets,
+        }
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }
@@ -270,5 +303,34 @@ mod tests {
         }
         assert!(load(&seed("https://dav.example.org"), "ok").is_ok());
         assert!(load(r#"{"dav_url":"http://127.0.0.1:1"}"#, "default").is_err());
+    }
+
+    #[test]
+    fn the_key_file_defaults_next_to_the_state_and_the_reset_flag_is_off() {
+        let c = load(r#"{"data_dir":"/srv/state"}"#, "keydefault").expect("config");
+        assert_eq!(c.key_file, PathBuf::from("/srv/state/state.key"));
+        assert!(!c.reset_secrets);
+        let plan = c.key_plan();
+        assert_eq!(plan.file, PathBuf::from("/srv/state/state.key"));
+        assert_eq!(plan.legacy, Some(PathBuf::from("/srv/state/state.key")));
+    }
+
+    #[test]
+    fn the_key_file_and_the_reset_flag_can_be_set_in_the_options() {
+        let c = load(
+            r#"{"data_dir":"/srv/state","key_file":"/srv/share/mailcp/state.key","reset_secrets":true}"#,
+            "keyset",
+        )
+        .expect("config");
+        assert_eq!(c.key_file, PathBuf::from("/srv/share/mailcp/state.key"));
+        assert!(c.reset_secrets);
+        let plan = c.key_plan();
+        assert_eq!(plan.legacy, Some(PathBuf::from("/srv/state/state.key")));
+        assert!(plan.reset);
+        assert!(
+            !load(r#"{"reset_secrets":false}"#, "keyoff")
+                .expect("config")
+                .reset_secrets
+        );
     }
 }

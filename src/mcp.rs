@@ -564,6 +564,7 @@ mod tests {
             last_used: 0,
             approved: 0,
             label: String::new(),
+            key_days: 0,
         }
     }
 
@@ -844,7 +845,7 @@ mod tests {
             crate::config::Config::load(None).expect("config"),
             crate::state::Store::open(None).expect("store"),
         );
-        let key = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let key = app.store.issue_key("ann", "k", Rights::all(), 180).expect("key");
         let req = |name: Option<&str>| {
             let r = crate::http::Req {
                 method: "POST".into(),

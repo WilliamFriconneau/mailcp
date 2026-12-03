@@ -27,6 +27,10 @@ ports_description:
   8796/tcp: The page for the private network; it answers only the addresses set in identity_trust
 # The state is copied while the add-on is stopped: a consistent backup.
 backup: cold
+# The encryption key is kept in /share/mailcp, outside the data of the add-on, so that a backup of the add-on does not
+# contain it (see DOCS.md, "Backups").
+map:
+  - share:rw
 options:
   tailscale: true
   tailscale_hostname: mailcp
@@ -42,6 +46,7 @@ options:
   microsoft_client_id: ""
   oauth_redirect_uri: ""
   accounts: []
+  reset_secrets: false
 schema:
   tailscale: bool
   tailscale_hostname: str
@@ -78,3 +83,4 @@ schema:
       smtp_port: port?
       dav_url: str?
       timezone: str?
+  reset_secrets: bool

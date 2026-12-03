@@ -2,6 +2,7 @@
 
 mod app;
 mod auth;
+mod backups;
 mod config;
 mod dav;
 mod drive;
@@ -35,9 +36,11 @@ fn run() -> Result<(), String> {
     let mut options = std::env::var("MAILCP_OPTIONS")
         .ok()
         .or_else(|| Some("/data/options.json".to_string()));
+    let mut show: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "backup-show" => show = Some(args.next().ok_or("usage: mailcp backup-show <file>")?),
             "--options" => options = args.next(),
             "--tools" => {
                 // The table of the README.
@@ -57,12 +60,20 @@ fn run() -> Result<(), String> {
                 println!("mailcp {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            other => return Err(format!("unknown argument {other} (usage: mailcp [--options FILE])")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other} (usage: mailcp [--options FILE] | mailcp backup-show <file>)"
+                ));
+            }
         }
     }
     let cfg = Config::load(options.as_deref())?;
+    if let Some(file) = show {
+        return backup_show(&cfg, &file);
+    }
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir.display()))?;
-    let store = Store::open(Some(cfg.data_dir.clone()))?;
+    let store = Store::open_with(Some(cfg.data_dir.clone()), Some(cfg.key_plan()))?;
+    tidy(&cfg, &store);
     uploads::sweep(&uploads::dir_of(&cfg.data_dir));
     let seeds: Vec<Account> = cfg
         .seeds
@@ -119,6 +130,19 @@ fn run() -> Result<(), String> {
         ),
     ];
     let app = Arc::new(App::new(cfg, store));
+    // Once a day while the program runs: the safety copies older than 30 days are removed.
+    {
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("mailcp-daily".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(86_400));
+                    tidy(&app.cfg, &app.store);
+                }
+            })
+            .map_err(|e| format!("cannot start the daily clean-up: {e}"))?;
+    }
     // A listener that stops, by an error or a panic, stops the program with an error: the supervisor then starts it again.
     let (done, stopped) = std::sync::mpsc::channel::<Result<(), String>>();
     for (listen, door) in doors {
@@ -138,6 +162,70 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Removes what has outlived its time (journal lines and safety copies older than 30 days) and seals the safety copies
+/// still in clear. Run at the start and once a day.
+fn tidy(cfg: &Config, store: &Store) {
+    match store.purge_journal() {
+        Ok(0) => {}
+        Ok(n) => eprintln!("journal: {n} line(s) older than 30 days removed"),
+        Err(e) => eprintln!("journal: cannot remove old lines: {e}"),
+    }
+    if let Some(key) = store.seal_key() {
+        let r = backups::sweep(&cfg.backups_dir(), &key, state::now());
+        if r.purged + r.sealed + r.failed > 0 {
+            eprintln!(
+                "safety copies: {} sealed, {} removed (older than {} days), {} could not be handled",
+                r.sealed,
+                r.purged,
+                backups::KEEP_DAYS,
+                r.failed
+            );
+        }
+    }
+}
+
+/// `mailcp backup-show <file>`: the clear text of a safety copy (sealed or not), with the configured key, to restore by hand.
+fn backup_show(cfg: &Config, file: &str) -> Result<(), String> {
+    print!("{}", backup_text(cfg, file)?);
+    Ok(())
+}
+
+fn backup_text(cfg: &Config, file: &str) -> Result<String, String> {
+    backup_text_with(cfg, file, std::path::Path::new(seal::ADDON_KEY_FILE))
+}
+
+/// Which key file `backup-show` reads: the configured one; else the key of an earlier version next to the state (not moved
+/// yet); else, only when no key file is configured, the place of the add-on (`addon_key`). A shell opened in the add-on
+/// container (`docker exec`) has not the `MAILCP_KEY_FILE` that `run.sh` exports to the server, and must still work. The
+/// server itself never looks at the add-on's place: only this command does.
+fn backup_key_file(cfg: &Config, addon_key: &std::path::Path) -> std::path::PathBuf {
+    let legacy = cfg.data_dir.join("state.key");
+    if cfg.key_file.exists() {
+        cfg.key_file.clone()
+    } else if legacy.exists() {
+        legacy
+    } else if !cfg.key_file_set && addon_key.exists() {
+        addon_key.to_path_buf()
+    } else {
+        cfg.key_file.clone()
+    }
+}
+
+fn backup_text_with(cfg: &Config, file: &str, addon_key: &std::path::Path) -> Result<String, String> {
+    let key_file = backup_key_file(cfg, addon_key);
+    let key = seal::read_key(&key_file).map_err(|e| {
+        if key_file.exists() {
+            e
+        } else {
+            format!(
+                "{e}. Point the command at the key file: in the Home Assistant add-on run `MAILCP_KEY_FILE={} mailcp backup-show /data/backups/<person>/<mailbox>/<file>`; elsewhere set MAILCP_KEY_FILE to the key file, or key_file in the options",
+                seal::ADDON_KEY_FILE
+            )
+        }
+    })?;
+    backups::show(std::path::Path::new(file), &key)
+}
+
 /// The name of the threads that accept connections.
 const LISTENER: &str = "mailcp-listener";
 
@@ -155,5 +243,110 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("mailcp: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_show_reads_a_sealed_copy_and_a_copy_in_clear_with_the_configured_key() {
+        let root = std::env::temp_dir().join(format!("mailcp-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, keys) = (root.join("data"), root.join("share"));
+        let key_file = keys.join("state.key");
+        std::fs::create_dir_all(&data).expect("dir");
+        let options = root.join("options.json");
+        std::fs::write(
+            &options,
+            serde_json::json!({"data_dir": data, "key_file": key_file}).to_string(),
+        )
+        .expect("options");
+        let cfg = Config::load(options.to_str()).expect("config");
+        // The key is made by the start, then a tool writes a copy.
+        let store = Store::open_with(Some(cfg.data_dir.clone()), Some(cfg.key_plan())).expect("store");
+        let key = store.seal_key().expect("key");
+        let dir = cfg.backups_dir().join("ann").join("home");
+        backups::write(
+            &dir,
+            "ann",
+            "home",
+            &key,
+            "20261203-101500-contact-bob.vcf",
+            "FN:Bob Example",
+        )
+        .expect("copy");
+        let sealed = dir.join("20261203-101500-contact-bob.vcf");
+        assert!(std::fs::read_to_string(&sealed).expect("file").starts_with("enc:v2:"));
+        assert_eq!(
+            backup_text(&cfg, sealed.to_str().expect("path")).expect("shown"),
+            "FN:Bob Example"
+        );
+        std::fs::write(dir.join("20200101-000000-old.vcf"), "FN:Old").expect("clear");
+        assert_eq!(
+            backup_text(&cfg, dir.join("20200101-000000-old.vcf").to_str().expect("path")).expect("clear"),
+            "FN:Old"
+        );
+        assert!(backup_text(&cfg, dir.join("missing").to_str().expect("path")).is_err());
+        // Without the key file (nor an earlier key) there is nothing to open a sealed copy with.
+        std::fs::remove_file(&key_file).expect("rm");
+        assert!(backup_text(&cfg, sealed.to_str().expect("path")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_show_finds_the_key_of_the_add_on_when_no_key_file_is_configured_and_says_the_command_otherwise() {
+        let root = std::env::temp_dir().join(format!("mailcp-show-addon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, share) = (root.join("data"), root.join("share"));
+        std::fs::create_dir_all(&data).expect("dir");
+        std::fs::create_dir_all(&share).expect("dir");
+        let addon_key = share.join("state.key");
+        let key = util::random_bytes::<32>();
+        std::fs::write(&addon_key, key).expect("key");
+        let dir = data.join("backups").join("ann").join("home");
+        backups::write(
+            &dir,
+            "ann",
+            "home",
+            &key,
+            "20261203-101500-contact-bob.vcf",
+            "FN:Bob Example",
+        )
+        .expect("copy");
+        let copy = dir.join("20261203-101500-contact-bob.vcf");
+        let copy = copy.to_str().expect("path");
+        let load = |json: serde_json::Value| {
+            let options = root.join("options.json");
+            std::fs::write(&options, json.to_string()).expect("options");
+            Config::load(options.to_str()).expect("config")
+        };
+        // As in `docker exec` in the add-on: only the data folder is configured, there is no key next to the state.
+        let cfg = load(serde_json::json!({"data_dir": data}));
+        assert!(!cfg.key_file_set);
+        assert_eq!(
+            backup_text_with(&cfg, copy, &addon_key).expect("shown"),
+            "FN:Bob Example"
+        );
+        // Without the key of the add-on: an error that names the exact command.
+        let e = backup_text_with(&cfg, copy, &share.join("missing")).expect_err("no key");
+        assert!(
+            e.contains("cannot read the key file")
+                && e.contains("MAILCP_KEY_FILE=/share/mailcp/state.key mailcp backup-show /data/backups/"),
+            "{e}"
+        );
+        // A key file that was configured and is missing is not replaced by the add-on's: the choice is respected.
+        let cfg = load(serde_json::json!({"data_dir": data, "key_file": root.join("elsewhere").join("state.key")}));
+        assert!(cfg.key_file_set);
+        assert!(backup_text_with(&cfg, copy, &addon_key).is_err());
+        // The key next to the state, when there is one, comes before the add-on's.
+        std::fs::write(data.join("state.key"), util::random_bytes::<32>()).expect("other key");
+        let cfg = load(serde_json::json!({"data_dir": data}));
+        assert!(
+            backup_text_with(&cfg, copy, &addon_key).is_err(),
+            "the key of the data folder is used first"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
