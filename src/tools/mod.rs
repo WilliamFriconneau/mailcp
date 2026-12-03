@@ -4,12 +4,14 @@
 pub mod calendar;
 pub mod contacts;
 pub mod mail;
+pub mod notes;
 pub mod tasks;
 pub mod today;
 
 use crate::auth::{Provider, Resource, Session};
 use crate::config::{Config, ServerDefaults};
 use crate::dav::{self, Dav};
+use crate::drive::Drive;
 use crate::graph::Graph;
 use crate::imap::{Lease, Login, Pool};
 use crate::state::{Account, Store};
@@ -45,6 +47,8 @@ pub struct Mailbox {
     pub graph: Option<Arc<Graph>>,
     /// Set for a mailbox signed in with Google or Microsoft.
     pub provider: Option<Provider>,
+    /// Google Drive, for the meeting notes: set for a mailbox signed in with Google (see `Drive::granted`).
+    pub drive: Option<Arc<Drive>>,
     session: Option<Arc<Session>>,
     /// Why the mailbox cannot be used at all (sign-in not set up): every tool answers it.
     pub setup_error: Option<String>,
@@ -86,6 +90,7 @@ impl Mailbox {
             card_dav: dav::dav_for("https://dav.example.org", "u", "p"),
             graph: Some(Arc::new(g)),
             provider: Some(Provider::Microsoft),
+            drive: None,
             session: None,
             setup_error: None,
             tz: chrono_tz::Europe::Paris,
@@ -129,6 +134,7 @@ impl Mailbox {
             card_dav: dav::dav_for(&dav_url, &a.user, &a.password),
             graph: None,
             provider: None,
+            drive: None,
             session: None,
             setup_error: None,
             tz: a.timezone.parse().unwrap_or(cfg.timezone),
@@ -177,6 +183,16 @@ impl Mailbox {
         self.provider = Some(p);
         match p {
             Provider::Google => {
+                // Debug builds only: the end-to-end test stands a fake mail server in place of Gmail's.
+                if let Some(hp) = crate::auth::test_override("GOOGLE_IMAP")
+                    && let Some((h, port)) = hp.rsplit_once(':')
+                    && let Ok(port) = port.parse()
+                {
+                    self.login.host = h.into();
+                    self.login.port = port;
+                }
+                let drive_notes = a.oauth.as_ref().is_some_and(|l| l.drive_notes);
+                self.drive = Some(Arc::new(Drive::new(session.clone(), drive_notes)));
                 let who = util_encode(&a.user);
                 self.dav = dav::dav_oauth(
                     "https://apidata.googleusercontent.com",
@@ -412,6 +428,7 @@ impl Args<'_> {
 pub fn all() -> Vec<Tool> {
     let mut v = Vec::new();
     v.extend(mail::tools());
+    v.extend(notes::tools());
     v.extend(today::tools());
     v.extend(calendar::tools());
     v.extend(tasks::tools());

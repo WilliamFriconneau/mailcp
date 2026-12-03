@@ -1195,6 +1195,7 @@ mod tests {
                 provider: "microsoft".into(),
                 refresh_token: "r".into(),
                 needs_reconnect: false,
+                drive_notes: false,
             },
             None,
         );

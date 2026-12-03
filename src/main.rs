@@ -4,6 +4,7 @@ mod app;
 mod auth;
 mod config;
 mod dav;
+mod drive;
 mod graph;
 mod http;
 mod httpc;

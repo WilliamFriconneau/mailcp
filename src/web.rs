@@ -434,6 +434,23 @@ impl Banner {
     }
 }
 
+/// The meeting notes option of a Google sign-in: read access to the Drive files of Google Meet (notes made by Gemini).
+/// Not ticked unless it is already on, so that a reconnection keeps it.
+fn drive_notes_option(l: Lang, on: bool) -> String {
+    format!(
+        "<label class=check><input type=checkbox name=drive_notes value=1{}><span><b>{}</b> <span class=mute>{}</span></span></label>",
+        if on { " checked" } else { "" },
+        l.t(
+            "Notes de réunion (Drive, lecture seule)",
+            "Meeting notes (Drive, read only)"
+        ),
+        l.t(
+            "Facultatif. Autorise la lecture des Google Docs de notes créés par Google Meet (Gemini), rien d'autre dans Drive. Désactivé par défaut.",
+            "Optional. Lets mailCP read the Google Docs of notes made by Google Meet (Gemini), nothing else in Drive. Off by default.",
+        ),
+    )
+}
+
 /// The card of one mailbox: what it is, whether it works, and what can be done with it.
 fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
     let needs_reconnect = a.oauth.as_ref().is_some_and(|o| o.needs_reconnect);
@@ -476,16 +493,44 @@ fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
             l.t("OK", "OK")
         },
     );
+    if a.oauth.as_ref().is_some_and(|k| k.drive_notes) {
+        h.push_str(&format!(
+            "<dl class=facts><dt>{}</dt><dd>{}</dd></dl>",
+            l.t("Notes de réunion", "Meeting notes"),
+            l.t("Activées (Drive, lecture seule)", "On (Drive, read only)"),
+        ));
+    }
     if !with_actions {
         return h;
     }
     h.push_str("<div class=actions>");
+    let google = a
+        .oauth
+        .as_ref()
+        .is_some_and(|k| Provider::parse(&k.provider) == Some(Provider::Google));
+    let drive_on = a.oauth.as_ref().is_some_and(|k| k.drive_notes);
     if needs_reconnect && let Some(link) = &a.oauth {
+        // The option is carried over: a reconnection does not drop it.
         h.push_str(&format!(
-            "<form method=post action=connect/start target=_blank><input type=hidden name=provider value=\"{}\"><input type=hidden name=reconnect value=\"{id}\"><input type=hidden name=login_hint value=\"{}\"><button>{}</button></form>",
+            "<form method=post action=connect/start target=_blank><input type=hidden name=provider value=\"{}\"><input type=hidden name=reconnect value=\"{id}\"><input type=hidden name=login_hint value=\"{}\">{}<button>{}</button></form>",
             html_escape(&link.provider),
             html_escape(&a.user),
+            if google { drive_notes_option(l, drive_on) } else { String::new() },
             l.t("Reconnecter", "Reconnect"),
+        ));
+    } else if google
+        && !drive_on
+        && let Some(link) = &a.oauth
+    {
+        // A mailbox that works: sign in again with the option on, keeping everything else of the mailbox.
+        h.push_str(&format!(
+            "<form method=post action=connect/start target=_blank><input type=hidden name=provider value=\"{}\"><input type=hidden name=reconnect value=\"{id}\"><input type=hidden name=login_hint value=\"{}\"><input type=hidden name=drive_notes value=1><button class=plain>{}</button></form>",
+            html_escape(&link.provider),
+            html_escape(&a.user),
+            l.t(
+                "Activer les notes de réunion (Drive)",
+                "Turn on meeting notes (Drive)"
+            ),
         ));
     }
     h.push_str(&format!(
@@ -903,9 +948,14 @@ fn add_step(app: &App, req: &Req, l: Lang, v: &AddView) -> Resp {
                 )
             ));
             if app.cfg.oauth_client(p).is_some() {
+                let notes = if p == Provider::Google {
+                    drive_notes_option(l, false)
+                } else {
+                    String::new()
+                };
                 h.push_str(&format!(
                     "<form method=post action=connect/start target=_blank><input type=hidden name=provider value={}>\
-                     <input type=hidden name=login_hint value=\"{email}\">{label}\
+                     <input type=hidden name=login_hint value=\"{email}\">{label}{notes}\
                      <div class=actions><button>{}</button></div></form>\
                      <p class=hint>{}</p>",
                     p.as_str(),
@@ -1171,6 +1221,8 @@ fn finish_connect(
         provider: provider.as_str().into(),
         refresh_token: refresh,
         needs_reconnect: false,
+        // What Google says it granted, not only what was asked: the person may untick it on Google's page.
+        drive_notes: provider == Provider::Google && tokens.grants_drive_notes(flow.drive_notes),
     };
     let mine = app.store.accounts_of(person);
     let known = known_account(l, &mine, flow.reconnect.as_deref(), &link.provider, &emails)?.cloned();
@@ -1524,7 +1576,11 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 return err(l.t("Trop de boîtes.", "Too many mailboxes."));
             }
             let label = f.get("label").map(|s| truncate(s.trim(), 60)).unwrap_or_default();
-            let Some((state, challenge)) = app.flows.start(&person, provider, reconnect, &label) else {
+            // The meeting notes option (Google only): ticked on the page, off unless asked.
+            let drive_notes = provider == Provider::Google
+                && f.get("drive_notes")
+                    .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "yes"));
+            let Some((state, challenge)) = app.flows.start(&person, provider, reconnect, &label, drive_notes) else {
                 return err(l.t(
                     "Trop de connexions sont en attente : terminez-les ou patientez dix minutes.",
                     "Too many sign-ins are waiting: finish or wait ten minutes.",
@@ -1538,6 +1594,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 &state,
                 &challenge,
                 hint.as_deref(),
+                drive_notes,
             ))
         }
         "/connect/paste" => {
@@ -2430,6 +2487,7 @@ mod tests {
                 provider: provider.into(),
                 refresh_token: "r".into(),
                 needs_reconnect: true,
+                drive_notes: false,
             }),
             ..Default::default()
         };
@@ -2776,6 +2834,7 @@ mod tests {
                     provider: "google".into(),
                     refresh_token: "rt-secret".into(),
                     needs_reconnect: true,
+                    drive_notes: false,
                 }),
                 ..Default::default()
             })
@@ -2818,6 +2877,7 @@ mod tests {
                     provider: "google".into(),
                     refresh_token: "rt".into(),
                     needs_reconnect: false,
+                    drive_notes: false,
                 }),
                 ..Default::default()
             })
@@ -2962,6 +3022,105 @@ mod tests {
         );
         let r = handle(&app(), &req("POST", "/connect/start", "provider=google", ann()));
         assert!(location(&r).contains("note=") && !location(&r).contains("accounts.google.com"));
+    }
+
+    #[test]
+    fn the_meeting_notes_option_is_off_unless_ticked_and_is_google_only() {
+        let a = app_with_clients();
+        let start = |form: &str| location(&handle(&a, &req("POST", "/connect/start", form, ann())));
+        let off = start("provider=google");
+        assert!(
+            !off.contains("drive.meet") && !off.contains("include_granted_scopes"),
+            "{off}"
+        );
+        let on = start("provider=google&drive_notes=1");
+        for want in [
+            "auth%2Fdrive.meet.readonly",
+            "include_granted_scopes=true",
+            "https%3A%2F%2Fmail.google.com%2F",
+            "auth%2Fcalendar",
+            "auth%2Fcarddav",
+        ] {
+            assert!(on.contains(want), "{want} in {on}");
+        }
+        for not_ticked in ["drive_notes=0", "drive_notes=", "drive_notes=maybe"] {
+            assert!(
+                !start(&format!("provider=google&{not_ticked}")).contains("drive.meet"),
+                "{not_ticked}"
+            );
+        }
+        assert!(!start("provider=microsoft&drive_notes=1").contains("drive"));
+        // The page offers it unticked for a Google address, and not at all for a Microsoft one.
+        let html = detect_page(&a, "", "ann@gmail.com");
+        assert!(html.contains("name=drive_notes value=1>"), "unticked by default");
+        assert!(html.contains("Notes de réunion (Drive, lecture seule)"));
+        assert!(!html.contains("drive_notes value=1 checked"));
+        assert!(detect_page(&a, "en", "ann@gmail.com").contains("Meeting notes (Drive, read only)"));
+        assert!(!detect_page(&a, "", "ann@outlook.com").contains("drive_notes"));
+    }
+
+    #[test]
+    fn a_google_mailbox_can_turn_the_option_on_and_a_reconnection_keeps_it() {
+        let a = app_with_clients();
+        let google = |label: &str, user: &str, drive_notes: bool, needs_reconnect: bool| Account {
+            person: "ann".into(),
+            label: label.into(),
+            user: user.into(),
+            oauth: Some(OAuthLink {
+                provider: "google".into(),
+                refresh_token: "rt-secret".into(),
+                needs_reconnect,
+                drive_notes,
+            }),
+            ..Default::default()
+        };
+        a.store
+            .put_account(google("Plain", "p@example.org", false, false))
+            .expect("put");
+        let html = page(&a, "ann");
+        assert!(
+            html.contains("Activer les notes de réunion (Drive)"),
+            "offered to a mailbox that works"
+        );
+        assert!(html.contains("name=drive_notes value=1><button class=plain>"));
+        assert!(!html.contains("Activées"));
+        // On: shown, not offered again.
+        a.store
+            .put_account(google("Notes", "n@example.org", true, false))
+            .expect("put");
+        let html = page(&a, "ann");
+        assert_eq!(
+            html.matches("Activer les notes de réunion").count(),
+            1,
+            "only the mailbox without it"
+        );
+        assert!(html.contains("Activées (Drive, lecture seule)"));
+        // To reconnect with it on: the reconnect form carries the box already ticked.
+        a.store
+            .put_account(google("Broken", "b@example.org", true, true))
+            .expect("put");
+        let html = page(&a, "ann");
+        assert!(
+            html.contains("name=drive_notes value=1 checked"),
+            "kept on reconnection"
+        );
+        // Turning it on starts a flow for that mailbox only, with the Drive scope added to the others.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/connect/start",
+                "provider=google&reconnect=plain&drive_notes=1",
+                ann(),
+            ),
+        );
+        let loc = location(&r);
+        assert!(
+            loc.contains("login_hint=p%40example.org") && loc.contains("auth%2Fdrive.meet.readonly"),
+            "{loc}"
+        );
+        assert!(loc.contains("auth%2Fcalendar") && loc.contains("include_granted_scopes=true"));
+        assert!(!html.contains("rt-secret"));
     }
 
     #[test]

@@ -30,6 +30,8 @@ pub enum Resource {
     Mail,
     Dav,
     Graph,
+    /// Google Drive (meeting notes). Google: the same token as everything else.
+    Drive,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,9 @@ pub struct Endpoints {
 pub const RECONNECT: &str = "this mailbox must be reconnected: open the page of this server and press Reconnect";
 
 const GOOGLE_SCOPES: &str = "openid email https://mail.google.com/ https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/carddav";
+/// Read access to the files Google Meet made in Drive (notes, transcripts). A restricted scope: it is asked for only
+/// when the person ticks the option, never with the others. Not `drive.readonly`: it reaches the Meet files only.
+pub const DRIVE_MEET_SCOPE: &str = "https://www.googleapis.com/auth/drive.meet.readonly";
 const MS_MAIL_SCOPES: &str =
     "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send offline_access";
 const MS_GRAPH_SCOPES: &str = "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Calendars.ReadWrite https://graph.microsoft.com/Tasks.ReadWrite https://graph.microsoft.com/Contacts.ReadWrite offline_access";
@@ -87,7 +92,8 @@ impl Provider {
         match self {
             Provider::Google => Endpoints {
                 auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
-                token_url: "https://oauth2.googleapis.com/token".into(),
+                token_url: test_override("GOOGLE_TOKEN_URL")
+                    .unwrap_or_else(|| "https://oauth2.googleapis.com/token".into()),
                 userinfo_url: "https://openidconnect.googleapis.com/v1/userinfo".into(),
             },
             Provider::Microsoft => Endpoints {
@@ -104,6 +110,15 @@ impl Provider {
         match self {
             Provider::Google => GOOGLE_SCOPES.to_string(),
             Provider::Microsoft => format!("{MS_GRAPH_SCOPES} {MS_MAIL_SCOPES}"),
+        }
+    }
+
+    /// The same, with the meeting notes option: Google adds the Drive scope for the Meet files. Microsoft has no such
+    /// option, and ignores it.
+    pub fn authorize_scopes_with(self, drive_notes: bool) -> String {
+        match self {
+            Provider::Google if drive_notes => format!("{GOOGLE_SCOPES} {DRIVE_MEET_SCOPE}"),
+            _ => self.authorize_scopes(),
         }
     }
 
@@ -148,6 +163,18 @@ impl Config {
     }
 }
 
+/// Debug builds only (what `cargo build` makes, never the release binary): an address or a value read from
+/// `MAILCP_TEST_<name>` that stands in for a Google server, so that the end-to-end test can put fake servers in its
+/// place. The release build ignores these variables altogether.
+pub fn test_override(name: &str) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var(format!("MAILCP_TEST_{name}"))
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
 pub fn not_configured(p: Provider) -> String {
     match p {
         Provider::Google => {
@@ -183,6 +210,7 @@ pub fn challenge_of(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn authorize_url(
     p: Provider,
     ep: &Endpoints,
@@ -191,12 +219,13 @@ pub fn authorize_url(
     state: &str,
     challenge: &str,
     login_hint: Option<&str>,
+    drive_notes: bool,
 ) -> String {
     let mut q = vec![
         ("client_id", client_id.to_string()),
         ("redirect_uri", redirect.to_string()),
         ("response_type", "code".to_string()),
-        ("scope", p.authorize_scopes()),
+        ("scope", p.authorize_scopes_with(drive_notes)),
         ("state", state.to_string()),
         ("code_challenge", challenge.to_string()),
         ("code_challenge_method", "S256".to_string()),
@@ -206,6 +235,10 @@ pub fn authorize_url(
         Provider::Google => {
             q.push(("access_type", "offline".into()));
             q.push(("prompt", "consent".into()));
+            // Incremental authorization: what the account already granted is kept next to the Drive scope.
+            if drive_notes {
+                q.push(("include_granted_scopes", "true".into()));
+            }
         }
         Provider::Microsoft => {
             q.push(("response_mode", "query".into()));
@@ -256,6 +289,19 @@ pub struct Tokens {
     pub access_token: String,
     pub expires_in: i64,
     pub refresh_token: Option<String>,
+    /// The scopes the provider says it granted (space separated), when it says.
+    pub scope: Option<String>,
+}
+
+impl Tokens {
+    /// Whether the person granted the Drive scope for meeting notes. A provider that does not list its scopes is
+    /// believed on what was asked.
+    pub fn grants_drive_notes(&self, asked: bool) -> bool {
+        match &self.scope {
+            Some(s) => s.split_whitespace().any(|x| x == DRIVE_MEET_SCOPE),
+            None => asked,
+        }
+    }
 }
 
 fn form_body(f: &[(&str, &str)]) -> String {
@@ -299,6 +345,7 @@ fn token_call(url: &str, form: &[(&str, &str)]) -> Result<Tokens, TokenError> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            scope: v["scope"].as_str().map(str::to_string),
         });
     }
     let code = v["error"].as_str().unwrap_or("");
@@ -599,6 +646,8 @@ pub struct Flow {
     pub reconnect: Option<String>,
     /// The name the person gave the new mailbox; empty: its address.
     pub label: String,
+    /// The person ticked the meeting notes option (Google only): the Drive scope was asked for.
+    pub drive_notes: bool,
 }
 
 #[derive(Default)]
@@ -612,6 +661,7 @@ impl Flows {
         provider: Provider,
         reconnect: Option<String>,
         label: &str,
+        drive_notes: bool,
     ) -> Option<(String, String)> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let t = now();
@@ -630,6 +680,7 @@ impl Flows {
                 expires: t + FLOW_TTL,
                 reconnect,
                 label: label.to_string(),
+                drive_notes: drive_notes && provider == Provider::Google,
             },
         );
         Some((state, challenge))
@@ -656,6 +707,7 @@ mod tests {
             provider: "google".into(),
             refresh_token: rt.into(),
             needs_reconnect: false,
+            drive_notes: false,
         }
     }
 
@@ -724,6 +776,7 @@ mod tests {
             "st4te",
             "chal",
             Some("ann+x@example.org"),
+            false,
         );
         assert!(g.contains("login_hint=ann%2Bx%40example.org"), "{g}");
         assert!(g.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
@@ -749,6 +802,7 @@ mod tests {
             "s",
             "c",
             None,
+            false,
         );
         assert!(!m.contains("login_hint"));
         assert!(m.contains("login.microsoftonline.com/common/oauth2/v2.0/authorize"));
@@ -767,6 +821,70 @@ mod tests {
     }
 
     #[test]
+    fn the_drive_scope_is_asked_only_with_the_option_and_only_by_google() {
+        let url =
+            |p: Provider, drive: bool| authorize_url(p, &p.endpoints(), "cid", "https://x/cb", "s", "c", None, drive);
+        let off = url(Provider::Google, false);
+        assert!(
+            !off.contains("drive") && !off.contains("include_granted_scopes"),
+            "{off}"
+        );
+        assert_eq!(
+            Provider::Google.authorize_scopes_with(false),
+            Provider::Google.authorize_scopes()
+        );
+        let on = url(Provider::Google, true);
+        assert!(
+            on.contains("auth%2Fdrive.meet.readonly") && on.contains("include_granted_scopes=true"),
+            "{on}"
+        );
+        assert!(
+            !on.contains("auth%2Fdrive.readonly") && !on.contains("auth%2Fdrive&"),
+            "never the whole Drive"
+        );
+        assert!(on.contains("https%3A%2F%2Fmail.google.com%2F"), "the other scopes stay");
+        assert_eq!(url(Provider::Microsoft, true), url(Provider::Microsoft, false));
+    }
+
+    #[test]
+    fn the_grant_is_read_from_what_google_says_it_granted() {
+        let t = |scope: Option<&str>| Tokens {
+            access_token: "at".into(),
+            expires_in: 1,
+            refresh_token: None,
+            scope: scope.map(str::to_string),
+        };
+        let both = format!("openid email {DRIVE_MEET_SCOPE}");
+        assert!(t(Some(&both)).grants_drive_notes(false));
+        // Asked for, but unticked on Google's page: not granted.
+        assert!(!t(Some("openid email https://mail.google.com/")).grants_drive_notes(true));
+        // Not asked for: only what the answer lists counts, and without a list, what was asked.
+        assert!(!t(None).grants_drive_notes(false) && t(None).grants_drive_notes(true));
+        assert!(!t(Some("https://www.googleapis.com/auth/drive.meet.readonly.x")).grants_drive_notes(true));
+    }
+
+    #[test]
+    fn the_token_answer_keeps_its_scopes() {
+        let (url, _) = fake_server(vec![(
+            200,
+            format!(
+                r#"{{"access_token":"at","expires_in":3599,"refresh_token":"rt","scope":"openid {DRIVE_MEET_SCOPE}"}}"#
+            ),
+        )]);
+        let ep = Endpoints {
+            auth_url: String::new(),
+            token_url: url,
+            userinfo_url: String::new(),
+        };
+        let client = Client {
+            id: "c".into(),
+            secret: "s".into(),
+        };
+        let t = exchange_code(&ep, &client, "https://x/cb", "code", "v").expect("tokens");
+        assert!(t.grants_drive_notes(false));
+    }
+
+    #[test]
     fn what_comes_back_is_read_from_an_address_or_a_query() {
         let (c, s, e) =
             parse_return("https://node.example.org:8796/connect/callback?state=abc&code=4%2F0AX&scope=x#frag");
@@ -780,20 +898,21 @@ mod tests {
     #[test]
     fn a_flow_is_good_once_for_its_person() {
         let f = Flows::default();
-        let (state, _) = f.start("ann", Provider::Google, None, "").expect("start");
+        let (state, _) = f.start("ann", Provider::Google, None, "", false).expect("start");
         assert!(f.take(&state, "bob").is_none(), "not bob's");
         assert!(f.take(&state, "ann").is_some(), "bob's failed try did not use it up");
         assert!(f.take(&state, "ann").is_none(), "good once");
-        let (state, _) = f.start("ann", Provider::Google, None, "").expect("start");
+        let (state, _) = f.start("ann", Provider::Google, None, "", false).expect("start");
         assert!(f.take(&state, "ann").is_some());
         let (state, _) = f
-            .start("ann", Provider::Microsoft, Some("work".into()), "Work")
+            .start("ann", Provider::Microsoft, Some("work".into()), "Work", true)
             .expect("start");
         let got = f.take(&state, "ann").expect("flow");
         assert_eq!(
             (got.provider, got.reconnect.as_deref(), got.label.as_str()),
             (Provider::Microsoft, Some("work"), "Work")
         );
+        assert!(!got.drive_notes, "the Drive option is Google's only");
         assert!(f.take(&state, "ann").is_none());
         assert!(f.take("unknown", "ann").is_none());
     }
@@ -886,6 +1005,7 @@ mod tests {
             provider: "microsoft".into(),
             refresh_token: "rt-1".into(),
             needs_reconnect: false,
+            drive_notes: false,
         });
         store.put_account(a).expect("put");
         let s = Session::new(
@@ -904,6 +1024,7 @@ mod tests {
                 provider: "microsoft".into(),
                 refresh_token: "rt-1".into(),
                 needs_reconnect: false,
+                drive_notes: false,
             },
             Some(store.clone()),
         );

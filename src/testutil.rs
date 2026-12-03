@@ -74,8 +74,33 @@ pub fn graph_on(base: &str, token_url: &str) -> crate::graph::Graph {
             provider: "microsoft".into(),
             refresh_token: "r".into(),
             needs_reconnect: false,
+            drive_notes: false,
         },
         None,
     );
     crate::graph::Graph::with_base(s, &format!("{base}/v1.0"))
+}
+
+/// A signed-in Google session whose tokens come from `token_url`.
+pub fn google_session(token_url: &str) -> std::sync::Arc<crate::auth::Session> {
+    crate::auth::Session::new(
+        crate::auth::Provider::Google,
+        crate::auth::Endpoints {
+            auth_url: String::new(),
+            token_url: token_url.into(),
+            userinfo_url: String::new(),
+        },
+        crate::auth::Client {
+            id: "x".into(),
+            secret: "s".into(),
+        },
+        ("ann", "g"),
+        &crate::state::OAuthLink {
+            provider: "google".into(),
+            refresh_token: "r".into(),
+            needs_reconnect: false,
+            drive_notes: true,
+        },
+        None,
+    )
 }
