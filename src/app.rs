@@ -5,7 +5,7 @@ use crate::auth::Flows;
 use crate::config::Config;
 use crate::http::{Origin, Req, Resp};
 use crate::state::{Store, now};
-use crate::{mcp, oauth, web};
+use crate::{mcp, oauth, uploads, web};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -113,6 +113,11 @@ fn health(app: &App) -> Resp {
 
 pub fn route(app: &App, req: Req) -> Resp {
     let path = req.path.trim_end_matches('/');
+    // The upload of a file to attach to a mail, with the same authentication as the MCP endpoint next to it.
+    if uploads::is_upload_path(path) {
+        let name = path.strip_prefix("/mcp/").and_then(|r| r.strip_suffix("/attachments"));
+        return uploads::handle(app, &req, name);
+    }
     // Each person has an address of their own: /mcp/<person>.
     if let Some(name) = path.strip_prefix("/mcp/") {
         return mcp::handle(app, &req, Some(name));

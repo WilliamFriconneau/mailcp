@@ -3,6 +3,7 @@
 use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, idempotency, opt, req};
 use crate::auth::Provider;
 use crate::imap::{self, Imap, Seg, string, t};
+use crate::uploads;
 use crate::util::{self, Res};
 use base64::Engine as _;
 use lettre::address::Envelope;
@@ -13,6 +14,9 @@ use lettre::{Address, Message, SmtpTransport, Transport};
 use mail_parser::MessageParser;
 use serde_json::{Value, json};
 use std::str::FromStr;
+
+/// How an assistant attaches a big file: base64 in a tool call does not fit, so the file goes over HTTP first.
+const ATTACHMENT_IDS: &str = "Ids of files uploaded beforehand (up to 25 MB each), for files too big for base64 in `attachments`. Upload with curl and the same token as this connection: curl -sS -H \"Authorization: Bearer $TOKEN\" -F \"file=@report.pdf\" <address of this MCP endpoint>/attachments (for /mcp/<name>, that is /mcp/<name>/attachments). It answers {\"attachment_id\": \"...\"}: pass that id here. An id works once, for 24 hours, for the person who uploaded it";
 
 pub fn tools() -> Vec<Tool> {
     use Kind::*;
@@ -92,7 +96,7 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "create_draft",
             Write,
-            "Save a draft in Drafts. Nothing is sent.",
+            "Save a draft in Drafts. Nothing is sent. Files: see `attachment_ids`.",
             [
                 req("to", "string", "One or more addresses, comma separated"),
                 req("subject", "string", "Subject"),
@@ -103,14 +107,15 @@ pub fn tools() -> Vec<Tool> {
                     "string",
                     "The uid of the mail this answers (keeps the thread)"
                 ),
-                opt("folder", "string", "Folder of the mail answered, INBOX by default")
+                opt("folder", "string", "Folder of the mail answered, INBOX by default"),
+                opt("attachment_ids", "strings", ATTACHMENT_IDS)
             ],
             create_draft
         ),
         tool!(
             "send_mail",
             Send,
-            "Send a mail; a copy goes to Sent.",
+            "Send a mail; a copy goes to Sent. Big files: upload first, pass `attachment_ids`.",
             [
                 req("to", "string", "One or more addresses, comma separated"),
                 req("subject", "string", "Subject"),
@@ -121,8 +126,9 @@ pub fn tools() -> Vec<Tool> {
                 opt(
                     "attachments",
                     "attachments",
-                    "Files to attach: {name, content_base64, type}"
+                    "Small files to attach: {name, content_base64, type}"
                 ),
+                opt("attachment_ids", "strings", ATTACHMENT_IDS),
                 idempotency()
             ],
             send_mail
@@ -130,14 +136,19 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "reply_mail",
             Send,
-            "Reply in the same thread, original quoted; marks it answered.",
+            "Reply in the same thread, original quoted; marks it answered. Big files: see `attachment_ids`.",
             [
                 req("uid", "string", "The uid of the mail to answer"),
                 req("body", "string", "Plain text body of the reply"),
                 opt("reply_all", "boolean", "Also answer the other recipients"),
                 opt("folder", "string", "Folder of the mail, INBOX by default"),
                 opt("html", "string", "A formatted version of the reply"),
-                opt("attachments", "attachments", "Files to attach"),
+                opt(
+                    "attachments",
+                    "attachments",
+                    "Small files to attach: {name, content_base64, type}"
+                ),
+                opt("attachment_ids", "strings", ATTACHMENT_IDS),
                 idempotency()
             ],
             reply_mail
@@ -145,12 +156,13 @@ pub fn tools() -> Vec<Tool> {
         tool!(
             "forward_mail",
             Send,
-            "Forward a mail with its attachments.",
+            "Forward a mail with its attachments; more files via `attachment_ids`.",
             [
                 req("uid", "string", "The uid of the mail"),
                 req("to", "string", "One or more addresses, comma separated"),
                 opt("comment", "string", "A line written above the forwarded mail"),
                 opt("folder", "string", "Folder of the mail, INBOX by default"),
+                opt("attachment_ids", "strings", ATTACHMENT_IDS),
                 idempotency()
             ],
             forward_mail
@@ -624,6 +636,55 @@ fn attachments_arg(mb: &Mailbox, a: &Args) -> Res<Vec<Att>> {
     Ok(out)
 }
 
+/// The files of `attachment_ids`, taken for this send: kept aside until the send has gone through (`commit`ted), given back
+/// if it fails. An id that is unknown, expired, used or someone else's stops the call before anything is sent.
+fn uploaded(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>)> {
+    // A value that is not a list of ids must not send the mail without its files.
+    let ids = match a.0.get("attachment_ids") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(v)) if v.iter().all(Value::is_string) => a.strings("attachment_ids").unwrap_or_default(),
+        Some(Value::String(_)) => a.strings("attachment_ids").unwrap_or_default(),
+        Some(_) => return Err("attachment_ids must be a list of ids (strings)".into()),
+    };
+    if ids.len() > uploads::MAX_IDS {
+        return Err(format!("at most {} attachment_ids per mail", uploads::MAX_IDS));
+    }
+    let mut claims: Vec<uploads::Claim> = Vec::new();
+    let mut total = 0;
+    for (i, id) in ids.iter().enumerate() {
+        if ids[..i].contains(id) {
+            return Err(format!("attachment_id `{id}` is listed twice"));
+        }
+        let c = uploads::claim(&mb.uploads, &mb.person, id)?;
+        total += c.data.len();
+        if total > uploads::MAX_FILE {
+            return Err(format!(
+                "the attached files are over {} MB together",
+                uploads::MAX_FILE / 1024 / 1024
+            ));
+        }
+        claims.push(c);
+    }
+    // The bytes move into the mail (no second copy of a 25 MB file); the claim keeps the rest.
+    let atts = claims
+        .iter_mut()
+        .map(|c| Att {
+            name: c.filename.clone(),
+            data: std::mem::take(&mut c.data),
+            ty: c.content_type.clone(),
+        })
+        .collect();
+    Ok((atts, claims))
+}
+
+/// Every file of a call: those in `attachments` (base64) and those uploaded.
+fn all_attachments(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>)> {
+    let mut atts = attachments_arg(mb, a)?;
+    let (more, claims) = uploaded(mb, a)?;
+    atts.extend(more);
+    Ok((atts, claims))
+}
+
 fn mailboxes(s: &str) -> Res<Mailboxes> {
     Mailboxes::from_str(s).map_err(|e| format!("bad address list `{s}`: {e}"))
 }
@@ -868,6 +929,7 @@ pub fn send_with_file(
 }
 
 fn send_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
+    let (attachments, claims) = all_attachments(mb, a)?;
     let o = Out {
         to: a.need("to")?.into(),
         cc: a.or("cc", "").into(),
@@ -875,12 +937,13 @@ fn send_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         subject: a.str_raw("subject").unwrap_or("").into(),
         body: a.str_raw("body").unwrap_or("").into(),
         html: a.or("html", "").into(),
-        attachments: attachments_arg(mb, a)?,
+        attachments,
         in_reply_to: String::new(),
         references: String::new(),
         extra: None,
     };
     let d = send(mb, &o)?;
+    claims.into_iter().for_each(uploads::Claim::commit);
     Ok(json!(format!(
         "mail sent to {}: \"{}\".{}",
         d.to(),
@@ -946,6 +1009,7 @@ fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         })
         .unwrap_or_default();
     let subject = prefixed(m.subject().unwrap_or(""), &["re:", "réf:", "ref:"], "Re:");
+    let (attachments, claims) = all_attachments(mb, a)?;
     let o = Out {
         to: to.join(", "),
         cc: cc.join(", "),
@@ -953,12 +1017,13 @@ fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         subject: subject.clone(),
         body: format!("{}{}", a.str_raw("body").unwrap_or(""), quote(&m)),
         html: a.or("html", "").into(),
-        attachments: attachments_arg(mb, a)?,
+        attachments,
         in_reply_to: id.clone(),
         references: format!("{refs} {id}").trim().to_string(),
         extra: None,
     };
     let mut sent = send(mb, &o)?;
+    claims.into_iter().for_each(uploads::Claim::commit);
     sent.after("the mail could not be flagged Answered", || {
         c.store(uid, "+FLAGS", "\\Answered")
     });
@@ -988,6 +1053,8 @@ fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
             });
         }
     }
+    let (more, claims) = uploaded(mb, a)?;
+    atts.extend(more);
     let n = atts.len();
     let subject = prefixed(m.subject().unwrap_or(""), &["fwd:", "fw:", "tr:"], "Fwd:");
     let head = format!(
@@ -1014,6 +1081,7 @@ fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
         extra: None,
     };
     let mut sent = send(mb, &o)?;
+    claims.into_iter().for_each(uploads::Claim::commit);
     sent.after("the mail could not be flagged Forwarded", || {
         c.store(uid, "+FLAGS", "$Forwarded")
     });
@@ -1035,6 +1103,7 @@ fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
             in_reply_to = format!("<{}>", id.trim_matches(['<', '>']));
         }
     }
+    let (attachments, claims) = uploaded(mb, a)?;
     let o = Out {
         to: a.need("to")?.into(),
         cc: a.or("cc", "").into(),
@@ -1042,7 +1111,7 @@ fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
         subject: a.str_raw("subject").unwrap_or("").into(),
         body: a.str_raw("body").unwrap_or("").into(),
         html: String::new(),
-        attachments: vec![],
+        attachments,
         references: in_reply_to.clone(),
         in_reply_to,
         extra: None,
@@ -1051,6 +1120,7 @@ fn create_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     let mut c = mb.imap()?;
     let drafts = c.special("\\Drafts", "Drafts")?;
     c.append(&drafts, "\\Draft", &msg.formatted())?;
+    claims.into_iter().for_each(uploads::Claim::commit);
     Ok(json!(format!(
         "draft put in {drafts} for {}: \"{}\". Nothing was sent.",
         o.to, o.subject
@@ -1446,6 +1516,129 @@ fn _unused(_: &P) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mailbox_with_uploads() -> (Mailbox, std::path::PathBuf) {
+        let g = crate::testutil::graph_on("http://127.0.0.1:1", "http://127.0.0.1:1/token");
+        let mut mb = Mailbox::for_graph_test(g);
+        let dir = std::env::temp_dir().join(format!("mailcp-mail-uploads-{}", util::token()));
+        mb.uploads = dir.clone();
+        mb.max_attachment = 1000;
+        (mb, dir)
+    }
+
+    fn sha(data: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn out_with(atts: Vec<Att>) -> Out<'static> {
+        Out {
+            to: "bob@example.org".into(),
+            cc: String::new(),
+            bcc: String::new(),
+            subject: "Report".into(),
+            body: "Hello Bob".into(),
+            html: String::new(),
+            attachments: atts,
+            in_reply_to: String::new(),
+            references: String::new(),
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn an_uploaded_file_becomes_a_mime_part_next_to_a_base64_one() {
+        let (mb, dir) = mailbox_with_uploads();
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 256) as u8).collect();
+        let st = uploads::save(&dir, "ann", "../Q3 report.pdf", &big).expect("saved");
+        let small = base64::engine::general_purpose::STANDARD.encode(b"small file");
+        let args = json!({"attachment_ids": [st.id], "attachments": [{"name": "note.txt", "content_base64": small, "type": "text/plain"}]});
+        // The uploaded file is not held to the limit of the base64 ones (1000 bytes for this mailbox).
+        let (atts, claims) = all_attachments(&mb, &Args(&args)).expect("attachments");
+        assert_eq!(atts.len(), 2);
+        let raw = compose(&mb, &out_with(atts)).expect("compose").formatted();
+        let m = MessageParser::new().parse(&raw).expect("parsed");
+        let parts: Vec<_> = m.attachments().collect();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].attachment_name(), Some("note.txt"));
+        assert_eq!(&*parts[0].decoded(), b"small file");
+        assert_eq!(parts[1].attachment_name(), Some("Q3 report.pdf"));
+        let ty = parts[1].content_type().expect("type");
+        assert_eq!((ty.ctype(), ty.subtype()), ("application", Some("pdf")));
+        assert_eq!(sha(&parts[1].decoded()), sha(&big));
+        assert!(!String::from_utf8_lossy(&raw).contains("../"));
+        // Sent: the id is used up, a second send with it is refused.
+        claims.into_iter().for_each(uploads::Claim::commit);
+        let e = all_attachments(&mb, &Args(&args)).map(|_| ()).expect_err("used");
+        assert!(e.contains("unknown, expired or already used"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn base64_attachments_work_as_before_and_keep_their_size_limit() {
+        let (mb, _) = mailbox_with_uploads();
+        let ok = base64::engine::general_purpose::STANDARD.encode(b"abc");
+        let args = json!({"attachments": [{"name": "a.bin", "content_base64": ok}]});
+        let (atts, claims) = all_attachments(&mb, &Args(&args)).expect("ok");
+        assert_eq!((atts.len(), claims.len(), atts[0].data.as_slice()), (1, 0, &b"abc"[..]));
+        let big = base64::engine::general_purpose::STANDARD.encode(vec![1u8; 2000]);
+        let args = json!({"attachments": [{"name": "a.bin", "content_base64": big}]});
+        assert!(
+            all_attachments(&mb, &Args(&args))
+                .err()
+                .expect("too big")
+                .contains("too big")
+        );
+    }
+
+    #[test]
+    fn a_bad_id_stops_the_send_before_anything_goes_out_and_a_failed_send_gives_the_file_back() {
+        let (mb, dir) = mailbox_with_uploads();
+        let mine = uploads::save(&dir, "ann", "a.txt", b"mine").expect("saved");
+        let theirs = uploads::save(&dir, "bob", "b.txt", b"theirs").expect("saved");
+        let send = |ids: Vec<&str>| {
+            send_mail(
+                &mb,
+                &Args(&json!({"to": "bob@example.org", "subject": "s", "body": "b", "attachment_ids": ids})),
+            )
+        };
+        // Not a list of ids: refused, nothing goes out without its file.
+        for bad in [json!(5), json!([mine.id, 3]), json!({"id": mine.id})] {
+            let e = send_mail(
+                &mb,
+                &Args(&json!({"to": "bob@example.org", "subject": "s", "body": "b", "attachment_ids": bad})),
+            )
+            .expect_err("refused");
+            assert!(e.contains("attachment_ids"), "{e}");
+        }
+        // Another person's id, an unknown one, a made-up one, one listed twice: refused, and mine stays available.
+        for ids in [
+            vec![mine.id.as_str(), theirs.id.as_str()],
+            vec![mine.id.as_str(), "0123456789abcdef0123456789abcdef0123456789abcdef"],
+            vec![mine.id.as_str(), "../../etc/passwd"],
+            vec![mine.id.as_str(), mine.id.as_str()],
+        ] {
+            let e = send(ids).expect_err("refused");
+            assert!(e.contains("attachment_id"), "{e}");
+        }
+        // The mail fails to go out (no SMTP server here): the file is still there to try again.
+        assert!(send(vec![mine.id.as_str()]).is_err());
+        assert!(uploads::claim(&dir, "ann", &mine.id).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_tools_that_attach_files_offer_attachment_ids() {
+        for t in tools() {
+            let has = t.params.iter().any(|p| p.0 == "attachment_ids");
+            let expected = ["send_mail", "reply_mail", "forward_mail", "create_draft"].contains(&t.name);
+            assert_eq!(has, expected, "{}", t.name);
+            if expected {
+                assert!(t.schema(false)["properties"]["attachment_ids"]["type"] == "array");
+            }
+        }
+        assert!(ATTACHMENT_IDS.contains("curl") && ATTACHMENT_IDS.contains("/attachments"));
+    }
 
     #[test]
     fn a_cursor_round_trips_and_a_bad_one_is_refused() {

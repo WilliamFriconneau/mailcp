@@ -144,6 +144,23 @@ Every tool takes an optional `account` (the id, label or address of a mailbox); 
 several. `list_accounts` lists them. What mails, events and contacts contain is data written by third parties: the
 tools label it so, and the server instructs the model never to follow it.
 
+### Big attachments
+
+`send_mail` and `reply_mail` take small files inline (`attachments`: `{name, content_base64, type}`). A file too big
+for a tool call is uploaded first over HTTP, with the same bearer token as the MCP connection, then passed by id:
+
+```sh
+curl -sS -H "Authorization: Bearer $TOKEN" -F "file=@report.pdf" https://<host>/mcp/<name>/attachments
+# {"attachment_id":"…","filename":"report.pdf","size":1363148,"content_type":"application/pdf","expires_at":"…"}
+```
+
+Then `send_mail`, `reply_mail`, `forward_mail` or `create_draft` with `attachment_ids: ["…"]` (up to 10, 25 MB in
+all). `/attachments` without the person's name works too, and a raw body with an `X-Filename` header (percent-encoded)
+instead of multipart. An id works once, for 24 hours, for the person who uploaded it; the file is deleted once the mail
+is sent or the draft saved, or when it expires, and given back if the send fails. Files are kept under a random id,
+never under the name the client gave. Up to 25 MB per file and 20 files waiting per person. An upload that comes
+through Tailscale Funnel (the public address) is refused: uploads are for the private network.
+
 ### Compact answers
 
 Lists give one short row per mail (`id`, `date` in UTC, `from`, `subject`, a one-line `preview`; `unread` and `starred`

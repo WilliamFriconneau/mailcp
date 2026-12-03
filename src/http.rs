@@ -13,6 +13,8 @@ const MAX_OAUTH_BODY: u64 = 64 * 1024;
 fn body_cap(path: &str) -> u64 {
     if path.starts_with("/oauth/") {
         MAX_OAUTH_BODY
+    } else if crate::uploads::is_upload_path(path) {
+        (crate::uploads::MAX_FILE + crate::uploads::MAX_OVERHEAD) as u64
     } else {
         MAX_BODY
     }
@@ -210,6 +212,15 @@ fn build(mut rq: tiny_http::Request, door: &Door) -> Built {
     let (path, query) = (util::percent_decode(path), util::form(q));
     let mut body = Vec::new();
     let cap = body_cap(&path);
+    // An upload may be big: it is not even read from the public internet, nor from someone who does not show a token.
+    if crate::uploads::is_upload_path(&path) {
+        if crate::uploads::from_funnel(&headers) {
+            return Err(Box::new((rq, Resp::text(403, crate::uploads::PRIVATE_ONLY))));
+        }
+        if !headers.get("authorization").is_some_and(|h| h.trim().len() > 7) {
+            return Err(Box::new((rq, Resp::text(401, "unauthorized"))));
+        }
+    }
     if let Some(n) = rq.body_length()
         && n as u64 > cap
     {
@@ -330,6 +341,8 @@ mod tests {
         assert_eq!(body_cap("/oauth/token"), 64 * 1024);
         assert_eq!(body_cap("/mcp"), 14 * 1024 * 1024);
         assert_eq!(body_cap("/"), 14 * 1024 * 1024);
+        assert_eq!(body_cap("/mcp/ann/attachments"), 25 * 1024 * 1024 + 64 * 1024);
+        assert_eq!(body_cap("/attachments"), 25 * 1024 * 1024 + 64 * 1024);
     }
 
     #[test]
@@ -400,5 +413,45 @@ mod tests {
         assert!(post("/oauth/token", 64 * 1024 + 1).contains("413"));
         assert!(post("/oauth/token", 64 * 1024).contains("200"));
         assert!(post("/mcp", 70 * 1024).contains("200"));
+    }
+
+    #[test]
+    fn an_upload_without_a_token_is_refused_and_one_over_25_mb_is_refused_before_it_is_read() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr")
+            .port();
+        let handler: Handler = Arc::new(|_| Resp::text(200, "ok"));
+        let door = Door {
+            kind: DoorKind::Public,
+            trusted: vec![],
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&format!("127.0.0.1:{port}"), door, handler);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let head = |auth: &str, n: usize| {
+            format!(
+                "POST /mcp/ann/attachments HTTP/1.1\r\nHost: x\r\n{auth}Content-Length: {n}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let bearer = "Authorization: Bearer abc\r\n";
+        // No token: refused without reading the body. A token: the handler answers. Too big: refused on the length alone.
+        let with_body = |auth: &str, n: usize| {
+            let mut r = head(auth, n).into_bytes();
+            r.extend(std::iter::repeat_n(b'a', n));
+            r
+        };
+        let st = status_of(port, &with_body("", 100));
+        assert!(st.contains("401"), "{st}");
+        assert!(status_of(port, &with_body("", 70 * 1024)).contains("401"));
+        let st = status_of(port, head(bearer, 30 * 1024 * 1024).as_bytes());
+        assert!(st.contains("413"), "{st}");
+        let funnel = "Authorization: Bearer abc\r\nTailscale-Funnel-Request: ?1\r\n";
+        assert!(status_of(port, head(funnel, 30 * 1024 * 1024).as_bytes()).contains("403"));
+        let mut small = head(bearer, 5).into_bytes();
+        small.extend_from_slice(b"hello");
+        assert!(status_of(port, &small).contains("200"));
     }
 }
