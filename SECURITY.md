@@ -50,7 +50,10 @@ data directory. Mails are never erased by the tools: "delete" moves to the trash
 
 The optional **meeting notes** sign-in adds the Google scope `drive.meet.readonly` (read only, Drive files made by Google
 Meet), only for a sign-in whose owner ticked it; the only Drive call is a file export. Documents and notes mails are third-party
-content like any other mail.
+content like any other mail. A Gemini notes mail is recognised by the exact domain of its sender (`google.com` or a subdomain) and,
+when the receiving server wrote an `Authentication-Results` header, by its DKIM verdict for google.com; without that header (a
+server that does not write one) only the sender's address is checked, which a forged From can imitate. Claude notes mails are
+recognised by their sender address alone (no DKIM check), and give only a title and a link.
 
 ## Content from third parties
 

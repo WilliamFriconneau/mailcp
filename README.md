@@ -148,11 +148,15 @@ tools label it so, and the server instructs the model never to follow it.
 
 ### Meeting notes (Google, optional)
 
-`meeting_notes` lists the notes mails of the last `days` (14 by default, 90 at most; `limit` 10 by default, 30 at most) as
+`meeting_notes` lists the notes mails of the **inbox** (only the Inbox folder is searched) of the last `days` (14 by default,
+90 at most; `limit` 10 by default, 30 at most) as
 `{source, title, received_at, mail_id, doc_url, text, truncated, note}` objects (`source`: `gemini`, `claude` or all). For a
-Gemini mail (subject `Notes:`, sent from Google) the text of the first `https://docs.google.com/document/d/<id>/` link is read
-through the Drive API, read only (`files.export`, Markdown or else plain text, 10 MB at most; `max_chars` per document, 60000 by
-default, `truncated: true` when cut). A Doc that cannot be read gives an item with a short `error` and does not fail the list. A
+Gemini mail (subject `Notes:`, from an address of `google.com` or a subdomain; where the receiving server wrote an
+`Authentication-Results` header, its DKIM check for google.com must have passed) the text of the first `https://docs.google.com/document/d/<id>/` link is read
+through the Drive API, read only (`files.export`, Markdown or else plain text when the type is refused, 5 MB at most;
+`max_chars` per document, 60000 by default, `truncated: true` when cut). All the texts together stay within `total_chars`
+(100000 by default), shared between the Docs; a Doc that the total cannot serve is left unread and marked `truncated`, with a
+note counting them. The whole call is limited to 90 seconds: a Doc not read in time gets `error: "timeout"`. A Doc that cannot be read gives an item with a short `error` and does not fail the list. A
 Claude mail has no public API behind it: only title, date and link, with `text: null`. It reads mail only (a read-only
 connection may use it) and a Gemini note needs a Google account; for any other account only the Claude mails are listed.
 

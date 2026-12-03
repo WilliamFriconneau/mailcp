@@ -103,8 +103,9 @@ It is narrower than `drive.readonly`: Google introduced it for the files Meet cr
    (Drive)** on a mailbox already connected. Google asks for the extra permission; the mailbox, its name and its
    settings are kept. The option is off by default and a mailbox signed in without it behaves exactly as before.
 
-mailCP only calls `GET /drive/v3/files/{id}/export` (Markdown, then plain text if refused); it never writes, shares or deletes a
-file. If the permission is missing or was withdrawn, a Gemini item answers `drive_access_not_granted`.
+mailCP only calls `GET /drive/v3/files/{id}/export` (Markdown, then plain text if Drive refuses that type); it never writes,
+shares or deletes a file. If the permission is missing or was withdrawn, a Gemini item answers `drive_access_not_granted`; if the
+Drive API is not enabled in the project, `drive_api_not_enabled`. Only the Inbox folder is searched for notes mails.
 Not checked against a real account: whether the exported text includes the transcript tab of a Gemini Doc, and Google's rules
 for an unverified app that asks a restricted scope.
 

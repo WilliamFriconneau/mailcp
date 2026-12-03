@@ -13,8 +13,9 @@ use std::time::Duration;
 
 pub const BASE: &str = "https://www.googleapis.com/drive/v3";
 
-/// The most that is read of an exported document (Drive itself stops exports at 10 MB).
-pub const MAX_EXPORT: usize = 10 * 1024 * 1024;
+/// The most that is read of an exported document (Drive itself stops exports at 10 MB). The add-on may run on a small
+/// machine and a document is copied several times in memory, so less is read.
+pub const MAX_EXPORT: usize = 5 * 1024 * 1024;
 
 /// Documents are Google's: their ids are letters, digits, `-` and `_`. The length is a sanity bound, not a format.
 pub fn valid_doc_id(id: &str) -> bool {
@@ -41,8 +42,10 @@ pub enum DriveError {
     InvalidId,
     /// Not found, or not readable by this account.
     Inaccessible,
-    /// Drive refused the request (status): the export type, or the file. Only seen inside `export_text`.
+    /// Drive does not take this export type (400 or 415). Only seen inside `export_text`, which then asks for plain text.
     Refused(u16),
+    /// The Drive API is not turned on in the Google project of the application.
+    ApiNotEnabled,
     TooLarge,
     Failed(String),
 }
@@ -53,8 +56,9 @@ impl DriveError {
         match self {
             DriveError::NotGranted => "drive_access_not_granted",
             DriveError::InvalidId => "invalid_doc_id",
-            DriveError::Inaccessible | DriveError::Refused(403) => "doc_not_accessible",
+            DriveError::Inaccessible => "doc_not_accessible",
             DriveError::Refused(_) => "doc_not_exportable",
+            DriveError::ApiNotEnabled => "drive_api_not_enabled",
             DriveError::TooLarge => "doc_too_large",
             DriveError::Failed(_) => "drive_error",
         }
@@ -65,7 +69,8 @@ impl DriveError {
         match self {
             DriveError::NotGranted => not_granted_note(),
             DriveError::InvalidId => "The link in the mail does not hold a usable document id.".into(),
-            DriveError::Inaccessible | DriveError::Refused(403) => "The Google Doc could not be opened with this account: it may be deleted, not shared with it, or not made by Google Meet (the granted scope reaches Meet files only). The link is given so that it can be opened by hand.".into(),
+            DriveError::ApiNotEnabled => "The Google Drive API is not enabled in the Google project of this mailCP application: enable it in the Google Cloud console (APIs & Services, Library), then ask again.".into(),
+            DriveError::Inaccessible => "The Google Doc could not be opened with this account: it may be deleted, not shared with it, or not made by Google Meet (the granted scope reaches Meet files only). The link is given so that it can be opened by hand.".into(),
             DriveError::Refused(_) => "Drive cannot export this file as text.".into(),
             DriveError::TooLarge => format!("The document is larger than {} MB, the most that is read.", MAX_EXPORT / 1024 / 1024),
             DriveError::Failed(m) => util::truncate(m, 200),
@@ -104,6 +109,18 @@ fn scope_missing(v: &Value) -> bool {
     hit
 }
 
+/// Whether Google says the Drive API is switched off in the project (not a problem of the account).
+fn api_disabled(v: &Value) -> bool {
+    let e = &v["error"];
+    e["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(e["details"].as_array().into_iter().flatten())
+        .filter_map(|x| x["reason"].as_str())
+        .any(|r| matches!(r, "accessNotConfigured" | "SERVICE_DISABLED"))
+}
+
 fn rate_limited(v: &Value) -> bool {
     v["error"]["errors"]
         .as_array()
@@ -118,10 +135,11 @@ fn classify(status: u16, body: &[u8]) -> DriveError {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     match status {
         401 => DriveError::NotGranted,
+        403 if api_disabled(&v) => DriveError::ApiNotEnabled,
         403 if scope_missing(&v) => DriveError::NotGranted,
         403 if rate_limited(&v) => DriveError::Failed("Drive is limiting requests: try again in a minute".into()),
-        400 | 403 | 415 => DriveError::Refused(status),
-        404 => DriveError::Inaccessible,
+        400 | 415 => DriveError::Refused(status),
+        403 | 404 => DriveError::Inaccessible,
         s => DriveError::Failed(format!("Drive answered {s}")),
     }
 }
@@ -138,6 +156,11 @@ impl Drive {
             base: base.trim_end_matches('/').to_string(),
             granted,
         }
+    }
+
+    /// Whether the sign-in of the mailbox carries the Drive scope (the meeting notes option).
+    pub fn granted(&self) -> bool {
+        self.granted
     }
 
     /// One export of the document in a text type. A token that is refused is renewed once.
@@ -191,7 +214,8 @@ impl Drive {
             Err(DriveError::Refused(_)) => self.get(id, "text/plain")?,
             other => other?,
         };
-        let text = util::plain_text(&String::from_utf8_lossy(&body), usize::MAX);
+        // Invisible formatting characters go too: a document is a third party's, and hidden text is not for a model.
+        let text = util::without_format_chars(&util::plain_text(&String::from_utf8_lossy(&body), usize::MAX));
         let (text, truncated) = cut_chars(&text, max_chars);
         Ok(Doc { text, truncated })
     }
@@ -263,13 +287,27 @@ mod tests {
         assert_eq!(classify(403, detail), DriveError::NotGranted);
         assert_eq!(classify(403, words), DriveError::NotGranted);
         assert_eq!(classify(401, b"{}"), DriveError::NotGranted);
-        assert_eq!(classify(403, file), DriveError::Refused(403));
+        let off = br#"{"error":{"code":403,"message":"Google Drive API has not been used in project 1 before","errors":[{"reason":"accessNotConfigured"}]}}"#;
+        let off2 = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"SERVICE_DISABLED"}]}}"#;
+        assert_eq!(
+            classify(403, file),
+            DriveError::Inaccessible,
+            "a file out of reach is not a type refusal"
+        );
+        assert_eq!(classify(403, off), DriveError::ApiNotEnabled);
+        assert_eq!(classify(403, off2), DriveError::ApiNotEnabled);
         assert!(matches!(classify(403, rate), DriveError::Failed(_)));
         assert_eq!(classify(404, b"{}"), DriveError::Inaccessible);
         assert_eq!(classify(400, b"not json"), DriveError::Refused(400));
         assert!(matches!(classify(503, b""), DriveError::Failed(m) if m.contains("503")));
-        assert_eq!(DriveError::Refused(403).code(), "doc_not_accessible");
+        assert_eq!(DriveError::Inaccessible.code(), "doc_not_accessible");
         assert_eq!(DriveError::Refused(400).code(), "doc_not_exportable");
+        assert_eq!(DriveError::ApiNotEnabled.code(), "drive_api_not_enabled");
+        assert!(
+            DriveError::ApiNotEnabled
+                .note()
+                .contains("not enabled in the Google project")
+        );
         assert_eq!(DriveError::NotGranted.code(), "drive_access_not_granted");
     }
 
@@ -304,6 +342,42 @@ mod tests {
             "{r:?}"
         );
         assert!(r.iter().all(|l| l.starts_with("GET ")), "only reads: {r:?}");
+    }
+
+    #[test]
+    fn plain_text_is_asked_only_for_a_refused_type_not_for_a_file_out_of_reach() {
+        let (tok, _) = fake_server(token_answers(1));
+        let file = r#"{"error":{"code":403,"errors":[{"reason":"insufficientFilePermissions"}]}}"#;
+        let (base, seen) = fake_server(vec![(403, file.into())]);
+        let d = drive_on(&base, &format!("{tok}/token"), true);
+        assert_eq!(d.export_text(ID, 100).err(), Some(DriveError::Inaccessible));
+        assert_eq!(requests(&seen).len(), 1, "no second try");
+        let (tok, _) = fake_server(token_answers(1));
+        let (base, seen) = fake_server(vec![(415, "{}".into()), (200, "ok words".into())]);
+        let d = drive_on(&base, &format!("{tok}/token"), true);
+        assert_eq!(d.export_text(ID, 100).expect("doc").text, "ok words");
+        assert_eq!(requests(&seen).len(), 2, "415 asks for plain text");
+    }
+
+    #[test]
+    fn a_disabled_drive_api_has_its_own_error() {
+        let (tok, _) = fake_server(token_answers(1));
+        let off = r#"{"error":{"code":403,"errors":[{"reason":"accessNotConfigured"}]}}"#;
+        let (base, seen) = fake_server(vec![(403, off.into())]);
+        let d = drive_on(&base, &format!("{tok}/token"), true);
+        assert_eq!(d.export_text(ID, 100).err(), Some(DriveError::ApiNotEnabled));
+        assert_eq!(requests(&seen).len(), 1);
+    }
+
+    #[test]
+    fn invisible_characters_are_removed_from_the_text() {
+        let (tok, _) = fake_server(token_answers(1));
+        // Tag characters spelling a hidden word, zero-width and word-joiner marks, a soft hyphen, a bidi override.
+        let sneaky = "Plan\u{e0069}\u{e0067}\u{e006e}\u{200b}\u{2060}\u{ad} ok\u{202e}!\nsecond line";
+        let (base, _) = fake_server(vec![(200, sneaky.to_string())]);
+        let d = drive_on(&base, &format!("{tok}/token"), true);
+        let text = d.export_text(ID, 1000).expect("doc").text;
+        assert_eq!(text, "Plan ok!\nsecond line");
     }
 
     #[test]
@@ -362,7 +436,7 @@ mod tests {
     fn an_answer_over_the_cap_is_an_error_not_a_crash() {
         let e = DriveError::TooLarge;
         assert_eq!(e.code(), "doc_too_large");
-        assert!(e.note().contains("10 MB"));
+        assert!(e.note().contains("5 MB"));
     }
 
     #[test]

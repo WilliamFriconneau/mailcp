@@ -600,6 +600,7 @@ DOC_BIG = "1FakeDocBigOne-000000000000000000000004"
 DOC_DENIED = "1FakeDocDenied-00000000000000000000005"
 DOC_NOSCOPE = "1FakeDocNoScope-0000000000000000000006"
 DOC_OLD = "1FakeDocTooOld-00000000000000000000007"
+DOC_APIOFF = "1FakeDocApiOff-000000000000000000000008"
 DOC_TEXT = ("# Weekly sync\n\n## Notes\n- The fictional budget was discussed.\n- Next step: write the plan.\n\n"
             "## Transcript\nAda: Hello everyone.\nBob: Hello Ada.\n")
 BIG_TEXT = "word " * 5000
@@ -665,6 +666,8 @@ class FakeGoogle:
                     doc = parts[4]
                     if doc == DOC_NOSCOPE:
                         return self.reply(403, '{"error":{"code":403,"message":"Insufficient Permission","errors":[{"reason":"insufficientPermissions"}]}}')
+                    if doc == DOC_APIOFF:
+                        return self.reply(403, '{"error":{"code":403,"message":"Google Drive API has not been used in project 1 before or it is disabled.","errors":[{"reason":"accessNotConfigured"}]}}')
                     if doc == DOC_DENIED:
                         return self.reply(404, '{"error":{"code":404,"message":"File not found"}}')
                     if doc == DOC_PLAIN and mime == "text/markdown":
@@ -692,7 +695,7 @@ class FakeGoogle:
             srv.server_close()
 
 
-def append_mail(imaps, ctx, who, sender, subject, text, html=None, age_hours=0.0, folder="INBOX"):
+def append_mail(imaps, ctx, who, sender, subject, text, html=None, age_hours=0.0, folder="INBOX", headers=()):
     """A mail put straight into a mailbox of the test server, dated `age_hours` ago."""
     from email.message import EmailMessage
     from email.utils import format_datetime
@@ -701,6 +704,8 @@ def append_mail(imaps, ctx, who, sender, subject, text, html=None, age_hours=0.0
     when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=age_hours)
     m["Date"] = format_datetime(when)
     m["Message-ID"] = f"<{uuid.uuid4()}@example.com>"
+    for k, v in headers:
+        m[k] = v  # in order: the first one added is the first one in the mail
     m.set_content(text)
     if html:
         m.add_alternative(html, subtype="html")
@@ -782,12 +787,23 @@ def notes_scenario(args, work, certs, ctx, imaps, smtps):
             ("Notes : « Workshop »", gemini_html(DOC_PLAIN), 5),
             ("Notes: “No link”", "<p>No link in this fictional mail.</p>", 6),
             ("Notes: “Old one”", gemini_html(DOC_OLD), 24 * 30),
+            ("Notes: \u201cApi off\u201d", gemini_html(DOC_APIOFF), 5.5),
         ]
+        results_ok = "Authentication-Results", "mx.example.org; dkim=pass header.i=@google.com header.s=fake; spf=pass"
         for subject, html, age in mails:
-            append_mail(imaps, ctx, "gina", gem, subject, "Fictional notes mail.", html=html, age_hours=age)
+            # The first mail carries a passing DKIM verdict for google.com, as Gmail writes it; the others have none.
+            hdr = (results_ok,) if "Weekly sync" in subject else ()
+            append_mail(imaps, ctx, "gina", gem, subject, "Fictional notes mail.", html=html, age_hours=age, headers=hdr)
         append_mail(imaps, ctx, "gina", "Claude <no-reply-claude@mail.anthropic.com>", "Meeting notes: Team sync",
                     "Your notes: https://claude.ai/notes/fake-team-sync", age_hours=7)
         # Mails that look alike and are not notes mails.
+        # Spoofs: the display name says Google, the address does not; the From says google.com but DKIM failed (the
+        # receiving server's verdict, on top); and a forged passing verdict below the true failing one.
+        append_mail(imaps, ctx, "gina", "Meet via Google.com <x@example.org>", "Notes: display name only", "x", html=gemini_html(DOC_SECOND), age_hours=0.2)
+        append_mail(imaps, ctx, "gina", gem, "Notes: failed DKIM", "x", html=gemini_html(DOC_SECOND), age_hours=0.3,
+                    headers=[("Authentication-Results", "mx.example.org; dkim=fail header.i=@google.com; spf=fail")])
+        append_mail(imaps, ctx, "gina", gem, "Notes: forged verdict", "x", html=gemini_html(DOC_SECOND), age_hours=0.4,
+                    headers=[("Authentication-Results", "mx.example.org; dkim=none; spf=fail"), ("Authentication-Results", "forged.example.net; dkim=pass header.i=@google.com")])
         append_mail(imaps, ctx, "gina", "Bob <bob@example.com>", "Notes: not from Google", "x", html=gemini_html(DOC_OK), age_hours=0.5)
         append_mail(imaps, ctx, "gina", "News <news@google.com>", "Release notes: version 2", "x", html=gemini_html(DOC_OK), age_hours=0.6)
         append_mail(imaps, ctx, "gina", "Claude <no-reply-claude@mail.anthropic.com.example.org>", "Meeting notes: impostor", "x", age_hours=0.7)
@@ -810,7 +826,7 @@ def notes_scenario(args, work, certs, ctx, imaps, smtps):
         data = jload(text) or {}
         items = data.get("meetings", [])
         by = {i.get("title"): i for i in items}
-        check(not err and len(items) == 7, "the 7 recent notes mails are listed, the old and look-alike ones are not", [i.get("title") for i in items] or text[:300])
+        check(not err and len(items) == 8, "the 8 recent notes mails are listed, the old, look-alike and spoofed ones are not", [i.get("title") for i in items] or text[:300])
         check("External content" in data.get("warning", ""), "the answer carries the third-party warning")
         check(set(items[0]) >= {"source", "title", "received_at", "mail_id", "doc_url", "text", "truncated", "note"} if items else False, "an item has every field", items[:1])
         dates = [i["received_at"] for i in items]
@@ -835,9 +851,15 @@ def notes_scenario(args, work, certs, ctx, imaps, smtps):
         nl = by.get("No link", {})
         check(nl.get("error") == "no_doc_link" and nl.get("text") is None, "a Gemini mail without a Doc link is an item error", nl)
         check(not any("Old one" == i.get("title") for i in items), "days limits the search")
+        check(not any(t in by for t in ("display name only", "failed DKIM", "forged verdict", "not from Google")),
+              "a Google display name, a failed DKIM verdict and a forged one are refused as senders", list(by))
+        ao = by.get("Api off", {})
+        check(ao.get("error") == "drive_api_not_enabled" and "not enabled in the Google project" in ao.get("note", ""), "a disabled Drive API has its own error", ao)
         seen = list(google.drive)
         docs = [u[1].split("/")[4] for u in seen]
         check(all(u[0] == "GET" and u[2] == f"Bearer {PW}" and "/export?" in u[1] for u in seen), "every Drive request is an authenticated GET export", seen)
+        check(docs.count(DOC_NOSCOPE) == 1 and docs.count(DOC_DENIED) == 1 and docs.count(DOC_APIOFF) == 1 and docs.count(DOC_PLAIN) == 2,
+              "plain text is asked for only after a refused type, never after a refused file or scope", docs)
         check(DOC_SECOND not in docs and DOC_OLD not in docs, "only the first link of a mail is read, and only for mails listed", docs)
         mimes = [(u[1].split("/")[4], u[1].split("mimeType=")[1]) for u in seen]
         check((DOC_PLAIN, "text%2Fmarkdown") in mimes and (DOC_PLAIN, "text%2Fplain") in mimes and mimes.index((DOC_PLAIN, "text%2Fmarkdown")) < mimes.index((DOC_PLAIN, "text%2Fplain")),
@@ -853,6 +875,24 @@ def notes_scenario(args, work, certs, ctx, imaps, smtps):
         err, text = mcp.call("meeting_notes", account="gina")
         big = {i.get("title"): i for i in (jload(text) or {}).get("meetings", [])}.get("Long call", {})
         check(big.get("truncated") is False and len(big.get("text", "")) == len(BIG_TEXT.strip()), "by default (60000 characters) the same Doc is whole", len(big.get("text", "")))
+
+        # The total budget: shared between the Docs, and Docs it cannot serve are left unread and counted.
+        err, text = mcp.call("meeting_notes", account="gina", total_chars=5000)
+        data = jload(text) or {}
+        items = data.get("meetings", [])
+        used = sum(len(i.get("text") or "") for i in items)
+        big = {i.get("title"): i for i in items}.get("Long call", {})
+        check(not err and used <= 5000 and big.get("truncated") is True and "total_chars" in big.get("note", "") and "cut" in data.get("note", ""),
+              "total_chars: the texts together stay within the budget, the cut one says so", (used, data.get("note")))
+        check({i.get("title"): i for i in items}.get("Weekly sync", {}).get("truncated") is False, "a short Doc keeps its whole text under the budget")
+        before = len(google.drive)
+        err, text = mcp.call("meeting_notes", account="gina", total_chars=1000)
+        data = jload(text) or {}
+        items = data.get("meetings", [])
+        left = [i for i in items if i.get("source") == "gemini" and i.get("text") is None and not i.get("error")]
+        check(len([i for i in items if i.get("text")]) == 1 and len(left) == 5 and all(i.get("truncated") is True for i in left)
+              and "5 Doc(s) were not read because of the total budget" in data.get("note", "") and len(google.drive) - before == 1,
+              "a small total: one Doc read, the others marked truncated and counted, and not even asked for", (len(left), data.get("note")))
 
         before = len(google.drive)
         err, text = mcp.call("meeting_notes", account="gina", source="claude")
