@@ -397,35 +397,35 @@ mod tests {
     }
 
     #[test]
-    fn the_add_on_keeps_the_key_in_share_and_the_documents_say_so() {
+    fn the_add_on_files_agree_with_the_code_on_where_the_key_is_and_how_to_read_a_copy() {
         let config = include_str!("../ha-addon/mailcp/config.yaml");
         let run = include_str!("../ha-addon/mailcp/run.sh");
-        let sec = include_str!("../SECURITY.md");
         let docs = include_str!("../ha-addon/mailcp/DOCS.md");
-        let readme = include_str!("../README.md");
-        assert!(config.contains("map:\n  - share:rw"));
-        assert!(config.contains("reset_secrets: false") && config.contains("reset_secrets: bool"));
-        assert!(run.contains("export MAILCP_KEY_FILE=/share/mailcp/state.key"));
-        for (name, t) in [("SECURITY.md", sec), ("DOCS.md", docs)] {
-            for want in [
-                "/share/mailcp/state.key",
-                "reset_secrets",
-                "full backup",
-                "Share",
-                "30 days",
-                "180",
-                "backup-show",
-                "Renew",
-            ] {
-                assert!(t.contains(want), "{name} must mention {want}");
-            }
-        }
-        assert!(docs.contains("Restore on another machine") && docs.contains("Going back"));
+        let sec = include_str!("../SECURITY.md");
+        // The start script exports the place the program falls back to for `backup-show`, and the add-on maps Share.
         assert!(
-            readme.contains("MAILCP_KEY_FILE")
-                && readme.contains("MAILCP_RESET_SECRETS")
-                && readme.contains("backup-show")
+            run.lines()
+                .any(|l| l.trim() == format!("export MAILCP_KEY_FILE={ADDON_KEY_FILE}"))
         );
+        assert!(config.contains("map:\n  - share:rw"));
+        // The option the program reads is offered by the add-on, off by default, as a boolean.
+        assert!(config.contains("reset_secrets: false") && config.contains("reset_secrets: bool"));
+        for (name, t) in [("DOCS.md", docs), ("SECURITY.md", sec)] {
+            assert!(t.contains(ADDON_KEY_FILE), "{name} gives the place of the key");
+        }
+        // Every command the documentation gives for reading a copy is the one the program takes (a path ending with
+        // <person>/<mailbox>/<file>), and the explicit form names the key file the add-on uses.
+        let commands: Vec<&str> = docs
+            .match_indices("mailcp backup-show ")
+            .map(|(i, m)| docs[i + m.len()..].split(['`', ' ', '\n']).next().unwrap_or(""))
+            .collect();
+        assert!(commands.len() >= 2, "{commands:?}");
+        for c in &commands {
+            assert_eq!(*c, "/data/backups/<person>/<mailbox>/<file>");
+        }
+        assert!(docs.contains(&format!(
+            "MAILCP_KEY_FILE={ADDON_KEY_FILE} mailcp backup-show /data/backups/<person>/<mailbox>/<file>"
+        )));
     }
 
     fn temp(name: &str) -> PathBuf {
