@@ -506,6 +506,78 @@ def extra(call, check, ann, bob, dav, imaps, smtps, ctx, dead_port):
     check(err, "a failed send is an error, not a success", text[:200])
 
 
+
+def multipart_body(filename, data):
+    boundary = "e2e" + uuid.uuid4().hex
+    head = f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+    return f"multipart/form-data; boundary={boundary}", head.encode() + data + f"\r\n--{boundary}--\r\n".encode()
+
+
+def upload(url, key, filename, data, extra=None):
+    ctype, body = multipart_body(filename, data)
+    headers = {"Content-Type": ctype, **(extra or {})}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    r = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(r, timeout=120) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+    except (ConnectionError, urllib.error.URLError) as e:
+        return 0, str(e)
+
+
+def attachment_of(box, folder, subject):
+    """The attachments (name, bytes) of the last mail with this subject in a folder."""
+    box.select(f'"{folder}"', readonly=True)
+    typ, data = box.search(None, "SUBJECT", f'"{subject}"')
+    ids = data[0].split() if data and data[0] else []
+    if not ids:
+        box.close()
+        return []
+    typ, msg = box.fetch(ids[-1], "(RFC822)")
+    box.close()
+    m = email.message_from_bytes(msg[0][1])
+    return [(part.get_filename(), part.get_payload(decode=True)) for part in m.walk() if part.get_filename()]
+
+
+def uploads_scenario(call, check, public, key, imaps, ctx):
+    import hashlib
+    # Fresh connections: the ones opened at the start may have been closed by the server meanwhile.
+    ann, bob = imap_box(imaps, ctx, "ann@example.com"), imap_box(imaps, ctx, "bob@example.com")
+    print("mail: big file uploaded over HTTP, then sent by attachment_ids")
+    base = f"http://127.0.0.1:{public}"
+    data = os.urandom(2 * 1024 * 1024)
+    st, v = upload(f"{base}/mcp/ann/attachments", key, "../e2e report.pdf", data)
+    check(st == 200 and isinstance(v, dict) and v.get("attachment_id"), "upload of 2 MB answers an id", (st, v))
+    aid = v["attachment_id"] if isinstance(v, dict) else ""
+    check(isinstance(v, dict) and v.get("filename") == "e2e report.pdf" and v.get("content_type") == "application/pdf", "the name is cleaned, the type detected", v)
+    st, _ = upload(f"{base}/mcp/ann/attachments", None, "a.txt", b"x")
+    check(st == 401, "an upload without a token is refused", st)
+    st, _ = upload(f"{base}/mcp/ann/attachments", "wrong-token", "a.txt", b"x")
+    check(st == 401, "an upload with a wrong token is refused", st)
+    st, _ = upload(f"{base}/mcp/ann/attachments", key, "a.txt", b"x", {"Tailscale-Funnel-Request": "?1"})
+    check(st == 403, "an upload through the public Funnel address is refused", st)
+    st, _ = upload(f"{base}/mcp/ann/attachments", key, "big.bin", b"\0" * (25 * 1024 * 1024 + 1))
+    check(st in (0, 413), "an upload over 25 MB is refused", st)
+    err, text = call("send_mail", to="bob@example.com", subject="e2e upload", body="With a big file.", attachment_ids=[aid], idempotency_key=str(uuid.uuid4()))
+    check(not err, "send_mail with attachment_ids", text)
+    got = []
+    for _ in range(30):
+        got = attachment_of(bob, "INBOX", "e2e upload")
+        if got:
+            break
+        time.sleep(1)
+    check(len(got) == 1 and got[0][0] == "e2e report.pdf" and hashlib.sha256(got[0][1] or b"").digest() == hashlib.sha256(data).digest(),
+          "bob received the file, byte for byte", [(n, len(b or b"")) for n, b in got])
+    err, text = call("send_mail", to="bob@example.com", subject="e2e upload again", body="x", attachment_ids=[aid], idempotency_key=str(uuid.uuid4()))
+    check(err and "already used" in text, "an id works once", text)
+    st, v = upload(f"{base}/attachments", key, "draft.txt", b"draft file")
+    did = v.get("attachment_id", "") if isinstance(v, dict) else ""
+    err, text = call("create_draft", to="bob@example.com", subject="e2e upload draft", body="x", attachment_ids=[did])
+    check(not err and attachment_of(ann, "Drafts", "e2e upload draft") == [("draft.txt", b"draft file")], "create_draft with attachment_ids", text)
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "mailcp"))
@@ -624,6 +696,7 @@ def main():
             ann.create(folder)
         scenario(call, check, ann, bob, ann_dav, imaps, smtps, ctx)
         extra(call, check, ann, bob, ann_dav, imaps, smtps, ctx, dead_port)
+        uploads_scenario(call, check, public, key, imaps, ctx)
         missing = [n for n in names if n not in called]
         check(not missing, "every tool offered was called once", missing)
     finally:
