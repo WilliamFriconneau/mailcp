@@ -88,6 +88,26 @@ returned by an MCP tool.
 6. Copy the **Client ID** and **Client secret** into the add-on options *Google client ID* and *Google client secret*,
    save and restart the add-on.
 
+### Optional: meeting notes (Gemini) from Google Drive
+
+The tool `meeting_notes` reads the Google Doc that a Gemini "Notes: ..." mail links to. This needs one more scope,
+`https://www.googleapis.com/auth/drive.meet.readonly` (*View Drive files created or edited by Google Meet*), listed by Google
+as a **restricted** scope ([Drive API, choose scopes](https://developers.google.com/workspace/drive/api/guides/api-specific-auth), read 2026-12-03)
+and accepted by `files.export` ([reference](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export), read 2026-12-03).
+It is narrower than `drive.readonly`: Google introduced it for the files Meet creates (transcripts, notes, recordings;
+[Google Workspace Updates, 2024-07-11](https://workspaceupdates.googleblog.com/2024/07/access-google-meet-artificats-with-new-drive-api-oauth-scope.html)).
+
+1. In the same Google Cloud project, enable the **Google Drive API** (APIs & Services → Library).
+2. Add the scope to the **consent screen** (Data access / scopes). Without it, Google refuses the sign-in that asks for it.
+3. On the page, tick **Meeting notes (Drive, read only)** when adding a Google mailbox, or press **Turn on meeting notes
+   (Drive)** on a mailbox already connected. Google asks for the extra permission; the mailbox, its name and its
+   settings are kept. The option is off by default and a mailbox signed in without it behaves exactly as before.
+
+mailCP only calls `GET /drive/v3/files/{id}/export` (Markdown, then plain text if refused); it never writes, shares or deletes a
+file. If the permission is missing or was withdrawn, a Gemini item answers `drive_access_not_granted`.
+Not checked against a real account: whether the exported text includes the transcript tab of a Gemini Doc, and Google's rules
+for an unverified app that asks a restricted scope.
+
 ### Step by step: Microsoft Entra
 
 1. Open <https://entra.microsoft.com/> → **Entra ID → App registrations → New registration**.

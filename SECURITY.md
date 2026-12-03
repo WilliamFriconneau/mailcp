@@ -48,6 +48,10 @@ in memory for ten minutes. Prefer application passwords for mailboxes that have 
 Before an event, task or contact is changed or deleted, a copy of the previous version is kept under `backups/` in the
 data directory. Mails are never erased by the tools: "delete" moves to the trash.
 
+The optional **meeting notes** sign-in adds the Google scope `drive.meet.readonly` (read only, Drive files made by Google
+Meet), only for a sign-in whose owner ticked it; the only Drive call is a file export. Documents and notes mails are third-party
+content like any other mail.
+
 ## Content from third parties
 
 Mail, calendar and contact content is written by others. The tools mark it as data and the server's instructions tell the

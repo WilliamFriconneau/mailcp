@@ -589,6 +589,331 @@ def uploads_scenario(call, check, public, key, imaps, ctx):
     err, text = call("create_draft", to="bob@example.com", subject="e2e upload draft", body="x", attachment_ids=[did])
     check(not err and attachment_of(ann, "Drafts", "e2e upload draft") == [("draft.txt", b"draft file")], "create_draft with attachment_ids", text)
 
+
+# ---- meeting notes: a fake Google (token server and Drive) and fake Gemini and Claude mails ----
+
+# Fictional document ids: letters, digits, - and _, as Google's are.
+DOC_OK = "1FakeDocNominal-00000000000000000000001"
+DOC_SECOND = "1FakeDocNeverRead-0000000000000000000002"
+DOC_PLAIN = "1FakeDocPlainOnly-0000000000000000000003"
+DOC_BIG = "1FakeDocBigOne-000000000000000000000004"
+DOC_DENIED = "1FakeDocDenied-00000000000000000000005"
+DOC_NOSCOPE = "1FakeDocNoScope-0000000000000000000006"
+DOC_OLD = "1FakeDocTooOld-00000000000000000000007"
+DOC_TEXT = ("# Weekly sync\n\n## Notes\n- The fictional budget was discussed.\n- Next step: write the plan.\n\n"
+            "## Transcript\nAda: Hello everyone.\nBob: Hello Ada.\n")
+BIG_TEXT = "word " * 5000
+
+
+class FakeGoogle:
+    """Two HTTPS servers on loopback with the test certificate: the token endpoint and the Drive API (export only)."""
+
+    def __init__(self, certs):
+        import http.server
+        import threading
+        self.tokens, self.drive = [], []
+        outer = self
+
+        def make(kind):
+            class H(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    pass
+
+                def reply(self, status, body, ctype="application/json"):
+                    data = body.encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length", "0"))
+                    body = self.rfile.read(n).decode()
+                    if kind == "token":
+                        outer.tokens.append(("POST", self.path, body))
+                        self.reply(200, json.dumps({"access_token": PW, "expires_in": 3600, "token_type": "Bearer"}))
+                    else:
+                        outer.drive.append(("POST", self.path, ""))
+                        self.reply(405, "{}")
+
+                def do_GET(self):
+                    self.do_other("GET")
+
+                def do_PUT(self):
+                    self.do_other("PUT")
+
+                def do_DELETE(self):
+                    self.do_other("DELETE")
+
+                def do_PATCH(self):
+                    self.do_other("PATCH")
+
+                def do_other(self, method):
+                    if kind == "token":
+                        return self.reply(405, "{}")
+                    outer.drive.append((method, self.path, self.headers.get("Authorization", "")))
+                    if method != "GET":
+                        return self.reply(405, "{}")
+                    url = urllib.parse.urlparse(self.path)
+                    parts = url.path.split("/")
+                    mime = urllib.parse.parse_qs(url.query).get("mimeType", [""])[0]
+                    if self.headers.get("Authorization") != f"Bearer {PW}":
+                        return self.reply(401, '{"error":{"code":401,"message":"Invalid Credentials"}}')
+                    if len(parts) != 6 or parts[:4] != ["", "drive", "v3", "files"] or parts[5] != "export":
+                        return self.reply(404, '{"error":{"code":404,"message":"Not Found"}}')
+                    doc = parts[4]
+                    if doc == DOC_NOSCOPE:
+                        return self.reply(403, '{"error":{"code":403,"message":"Insufficient Permission","errors":[{"reason":"insufficientPermissions"}]}}')
+                    if doc == DOC_DENIED:
+                        return self.reply(404, '{"error":{"code":404,"message":"File not found"}}')
+                    if doc == DOC_PLAIN and mime == "text/markdown":
+                        return self.reply(400, '{"error":{"code":400,"message":"The requested conversion is not supported"}}')
+                    text = {DOC_OK: DOC_TEXT, DOC_PLAIN: "Plain words of a fictional workshop.\n", DOC_BIG: BIG_TEXT}.get(doc)
+                    if text is None:
+                        return self.reply(404, '{"error":{"code":404,"message":"File not found"}}')
+                    self.reply(200, text, "text/markdown" if mime == "text/markdown" else "text/plain")
+            return H
+
+        self.servers = []
+        for kind in ("token", "drive"):
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make(kind))
+            c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            c.load_cert_chain(os.path.join(certs, "cert.pem"), os.path.join(certs, "key.pem"))
+            srv.socket = c.wrap_socket(srv.socket, server_side=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.servers.append(srv)
+        self.token_url = f"https://127.0.0.1:{self.servers[0].server_address[1]}/token"
+        self.drive_url = f"https://127.0.0.1:{self.servers[1].server_address[1]}/drive/v3"
+
+    def stop(self):
+        for srv in self.servers:
+            srv.shutdown()
+            srv.server_close()
+
+
+def append_mail(imaps, ctx, who, sender, subject, text, html=None, age_hours=0.0, folder="INBOX"):
+    """A mail put straight into a mailbox of the test server, dated `age_hours` ago."""
+    from email.message import EmailMessage
+    from email.utils import format_datetime
+    m = EmailMessage()
+    m["From"], m["To"], m["Subject"] = sender, f"{who}@example.com", subject
+    when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=age_hours)
+    m["Date"] = format_datetime(when)
+    m["Message-ID"] = f"<{uuid.uuid4()}@example.com>"
+    m.set_content(text)
+    if html:
+        m.add_alternative(html, subtype="html")
+    box = imap_box(imaps, ctx, f"{who}@example.com")
+    try:
+        # The internal date too: IMAP SINCE looks at it, not at the Date header.
+        box.append(f'"{folder}"', "", imaplib.Time2Internaldate(when), m.as_bytes())
+    finally:
+        box.logout()
+
+
+def gemini_html(doc, other=None):
+    link = f"https://docs.google.com/document/d/{doc}/edit?usp=meet_notes&ts=1"
+    second = f'<a href="https://docs.google.com/document/d/{other}/edit">another</a>' if other else ""
+    return f'<html><body><p>Meeting notes by Gemini (fictional).</p><a href="https://example.org/x">x</a><a href="{link}">Open notes</a>{second}</body></html>'
+
+
+def make_key(ing, **form):
+    r = urllib.request.Request(
+        f"{ing}/keys/create", method="POST",
+        headers={"X-Remote-User-Name": "ann", "Origin": ing, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/x-www-form-urlencoded"},
+        data=urllib.parse.urlencode(form).encode())
+    html = urllib.request.urlopen(r, timeout=20).read().decode()
+    return html.split("<span class=code>")[1].split("<")[0].strip()
+
+
+def non_google_notes_scenario(call, check, imaps, ctx):
+    """meeting_notes on a mailbox that is not Google's (a password mailbox of the test server)."""
+    print("meeting notes: a mailbox that is not a Google one")
+    append_mail(imaps, ctx, "ann", "Claude <no-reply-claude@mail.anthropic.com>", "Meeting notes: Fictional planning",
+                "Your notes: https://claude.ai/notes/fake-planning-1", age_hours=1)
+    err, text = call("meeting_notes", account="home", source="gemini")
+    check(err and "only Google accounts" in text, "Gemini notes on a non-Google mailbox: a clear error", text)
+    err, text = call("meeting_notes", account="home")
+    data = jload(text) or {}
+    items = data.get("meetings", [])
+    check(not err and "Only Google accounts" in data.get("note", ""), "all sources on a non-Google mailbox: a note says only Google is supported", text[:300])
+    check([i.get("source") for i in items] == ["claude"] and items[0].get("title") == "Fictional planning",
+          "the Claude mails of a non-Google mailbox are still listed", text[:300])
+
+
+def notes_scenario(args, work, certs, ctx, imaps, smtps):
+    """meeting_notes on Google mailboxes: a second mailCP, with a fake Google (token and Drive) and fake mails."""
+    print("meeting notes: Google mailboxes, a fake Gemini mail and a fake Doc")
+    google = FakeGoogle(certs)
+    public, consent, ingress = free_port(), free_port(), free_port()
+    data_dir = os.path.join(work, "data-notes")
+    os.makedirs(data_dir)
+    link = lambda drive: {"provider": "google", "refresh_token": "fake-refresh-token", "needs_reconnect": False, "drive_notes": drive}
+    state = {"accounts": [
+        {"id": "gina", "person": "ann", "label": "Gina", "user": "gina@example.com", "password": "", "oauth": link(True)},
+        {"id": "gus", "person": "ann", "label": "Gus", "user": "gus@example.com", "password": "", "oauth": link(False)},
+    ], "clients": {}, "codes": {}, "connections": {}, "access": {}, "refresh": {}, "invites": {}}
+    with open(os.path.join(data_dir, "state.json"), "w") as f:
+        json.dump(state, f)
+    opts = {"listen": f"127.0.0.1:{public}", "public_url": f"http://127.0.0.1:{public}", "consent_listen": f"127.0.0.1:{consent}",
+            "ingress_listen": f"127.0.0.1:{ingress}", "ingress_trust": "127.0.0.1", "data_dir": data_dir, "timezone": "Europe/Paris",
+            "google_client_id": "fake-client.apps.example.org", "google_client_secret": "fake-client-secret"}
+    with open(os.path.join(work, "options-notes.json"), "w") as f:
+        json.dump(opts, f)
+    env = {**os.environ, "MAILCP_EXTRA_CA": os.path.join(certs, "ca.pem"), "MAILCP_NET_TIMEOUT": "10",
+           "MAILCP_TEST_GOOGLE_TOKEN_URL": google.token_url, "MAILCP_TEST_GOOGLE_DRIVE_URL": google.drive_url,
+           "MAILCP_TEST_GOOGLE_IMAP": f"127.0.0.1:{imaps}"}
+    logf = open(os.path.join(work, "mailcp-notes.log"), "w")
+    server = subprocess.Popen([args.bin, "--options", os.path.join(work, "options-notes.json")], env=env, stdout=logf, stderr=subprocess.STDOUT)
+    try:
+        # The mailboxes of the test server for the two Google accounts, and their mails (all invented).
+        for u in ("gina", "gus"):
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{args.api}/api/user", method="POST", headers={"Content-Type": "application/json"},
+                data=json.dumps({"email": f"{u}@example.com", "login": f"{u}@example.com", "password": PW}).encode())
+            urllib.request.urlopen(r, timeout=10).read()
+        gem = "Gemini <gemini-notes@google.com>"
+        mails = [
+            ("Notes: “Weekly sync”", gemini_html(DOC_OK, DOC_SECOND), 1),
+            ("Notes: “Budget review”", gemini_html(DOC_DENIED), 2),
+            ("Notes: “Planning”", gemini_html(DOC_NOSCOPE), 3),
+            ("Notes: “Long call”", gemini_html(DOC_BIG), 4),
+            ("Notes : « Workshop »", gemini_html(DOC_PLAIN), 5),
+            ("Notes: “No link”", "<p>No link in this fictional mail.</p>", 6),
+            ("Notes: “Old one”", gemini_html(DOC_OLD), 24 * 30),
+        ]
+        for subject, html, age in mails:
+            append_mail(imaps, ctx, "gina", gem, subject, "Fictional notes mail.", html=html, age_hours=age)
+        append_mail(imaps, ctx, "gina", "Claude <no-reply-claude@mail.anthropic.com>", "Meeting notes: Team sync",
+                    "Your notes: https://claude.ai/notes/fake-team-sync", age_hours=7)
+        # Mails that look alike and are not notes mails.
+        append_mail(imaps, ctx, "gina", "Bob <bob@example.com>", "Notes: not from Google", "x", html=gemini_html(DOC_OK), age_hours=0.5)
+        append_mail(imaps, ctx, "gina", "News <news@google.com>", "Release notes: version 2", "x", html=gemini_html(DOC_OK), age_hours=0.6)
+        append_mail(imaps, ctx, "gina", "Claude <no-reply-claude@mail.anthropic.com.example.org>", "Meeting notes: impostor", "x", age_hours=0.7)
+        append_mail(imaps, ctx, "gina", "Claude <no-reply-claude@mail.anthropic.com>", "Weekly digest", "x", age_hours=0.8)
+        append_mail(imaps, ctx, "gus", gem, "Notes: “Other account”", "x", html=gemini_html(DOC_OK), age_hours=1)
+
+        ing = f"http://127.0.0.1:{ingress}"
+        wait_for(lambda: urllib.request.urlopen(f"http://127.0.0.1:{public}/health", timeout=3).status == 200, "mailCP (notes)")
+        key = make_key(ing, name="e2e-notes", level="readonly", area_mail="1", all="1")
+        mcp = Mcp(f"http://127.0.0.1:{public}/mcp", key)
+        names = [t["name"] for t in mcp.rpc("tools/list")["result"]["tools"]]
+        check("meeting_notes" in names, "a read-only key with the mail area has meeting_notes")
+        no_mail = make_key(ing, name="e2e-nomail", level="drafts", area_calendar="1", all="1")
+        names2 = [t["name"] for t in Mcp(f"http://127.0.0.1:{public}/mcp", no_mail).rpc("tools/list")["result"]["tools"]]
+        check("meeting_notes" not in names2, "a key without the mail area does not have meeting_notes")
+        tool = [t for t in mcp.rpc("tools/list")["result"]["tools"] if t["name"] == "meeting_notes"][0]
+        check(tool.get("annotations", {}).get("readOnlyHint") is True, "meeting_notes is marked read only", tool.get("annotations"))
+
+        err, text = mcp.call("meeting_notes", account="gina")
+        data = jload(text) or {}
+        items = data.get("meetings", [])
+        by = {i.get("title"): i for i in items}
+        check(not err and len(items) == 7, "the 7 recent notes mails are listed, the old and look-alike ones are not", [i.get("title") for i in items] or text[:300])
+        check("External content" in data.get("warning", ""), "the answer carries the third-party warning")
+        check(set(items[0]) >= {"source", "title", "received_at", "mail_id", "doc_url", "text", "truncated", "note"} if items else False, "an item has every field", items[:1])
+        dates = [i["received_at"] for i in items]
+        check(dates == sorted(dates, reverse=True), "newest first", dates)
+        w = by.get("Weekly sync", {})
+        check(w.get("source") == "gemini" and "Ada: Hello everyone." in (w.get("text") or "") and "Transcript" in (w.get("text") or ""),
+              "nominal: the full text of the Doc, transcript included", w)
+        check(w.get("doc_url") == f"https://docs.google.com/document/d/{DOC_OK}/edit" and w.get("truncated") is False and "error" not in w,
+              "nominal: the Doc link is the first one of the mail", w)
+        check(isinstance(w.get("mail_id"), int) and w.get("received_at", "").endswith("Z"), "mail_id and received_at are given", w)
+        c = by.get("Team sync", {})
+        check(c.get("source") == "claude" and c.get("text") is None and c.get("doc_url") == "https://claude.ai/notes/fake-team-sync"
+              and "no public API" in c.get("note", ""), "a Claude mail: title, date and link only, text null, with a mention", c)
+        d = by.get("Budget review", {})
+        check(d.get("error") == "doc_not_accessible" and d.get("text") is None, "a Doc that cannot be opened is an error of its item only", d)
+        check(by.get("Weekly sync", {}).get("text") and by.get("Long call", {}).get("text"), "the other items are still read")
+        n = by.get("Planning", {})
+        check(n.get("error") == "drive_access_not_granted" and "Reconnect" in n.get("note", "") and n.get("text") is None,
+              "a refused scope: drive_access_not_granted with the way to reconnect", n)
+        p = by.get("Workshop", {})
+        check("Plain words" in (p.get("text") or "") and "error" not in p, "text/plain is used when Drive refuses Markdown", p)
+        nl = by.get("No link", {})
+        check(nl.get("error") == "no_doc_link" and nl.get("text") is None, "a Gemini mail without a Doc link is an item error", nl)
+        check(not any("Old one" == i.get("title") for i in items), "days limits the search")
+        seen = list(google.drive)
+        docs = [u[1].split("/")[4] for u in seen]
+        check(all(u[0] == "GET" and u[2] == f"Bearer {PW}" and "/export?" in u[1] for u in seen), "every Drive request is an authenticated GET export", seen)
+        check(DOC_SECOND not in docs and DOC_OLD not in docs, "only the first link of a mail is read, and only for mails listed", docs)
+        mimes = [(u[1].split("/")[4], u[1].split("mimeType=")[1]) for u in seen]
+        check((DOC_PLAIN, "text%2Fmarkdown") in mimes and (DOC_PLAIN, "text%2Fplain") in mimes and mimes.index((DOC_PLAIN, "text%2Fmarkdown")) < mimes.index((DOC_PLAIN, "text%2Fplain")),
+              "Markdown first, then plain text", mimes)
+        check(all(t[0] == "POST" for t in google.tokens) and len(google.tokens) >= 1 and "grant_type=refresh_token" in google.tokens[0][2], "the token comes from a refresh", google.tokens[:1])
+
+        before = len(google.drive)
+        err, text = mcp.call("meeting_notes", account="gina", max_chars=200)
+        by2 = {i.get("title"): i for i in (jload(text) or {}).get("meetings", [])}
+        big = by2.get("Long call", {})
+        check(big.get("truncated") is True and len(big.get("text", "")) == 200, "truncation: 200 characters and truncated true", (big.get("truncated"), len(big.get("text", ""))))
+        check(by2.get("Weekly sync", {}).get("truncated") is False, "a short Doc is not flagged", by2.get("Weekly sync"))
+        err, text = mcp.call("meeting_notes", account="gina")
+        big = {i.get("title"): i for i in (jload(text) or {}).get("meetings", [])}.get("Long call", {})
+        check(big.get("truncated") is False and len(big.get("text", "")) == len(BIG_TEXT.strip()), "by default (60000 characters) the same Doc is whole", len(big.get("text", "")))
+
+        before = len(google.drive)
+        err, text = mcp.call("meeting_notes", account="gina", source="claude")
+        items = (jload(text) or {}).get("meetings", [])
+        check(not err and [i.get("source") for i in items] == ["claude"] and len(google.drive) == before, "source=claude lists the Claude mail and reads no Doc", text[:300])
+        err, text = mcp.call("meeting_notes", account="gina", source="gemini", limit=2)
+        items = (jload(text) or {}).get("meetings", [])
+        check(len(items) == 2 and all(i.get("source") == "gemini" for i in items) and items[0].get("title") == "Weekly sync", "source=gemini and limit=2: the two newest", [i.get("title") for i in items])
+        err, text = mcp.call("meeting_notes", account="gina", source="other")
+        check(err and "source" in text, "an unknown source is refused", text)
+        err, text = mcp.call("meeting_notes", account="gina", days=1000, limit=1000)
+        check(not err and len((jload(text) or {}).get("meetings", [])) <= 30, "days and limit are bounded", text[:200])
+
+        before = len(google.drive)
+        err, text = mcp.call("meeting_notes", account="gus")
+        items = (jload(text) or {}).get("meetings", [])
+        check(not err and len(items) == 1 and items[0].get("error") == "drive_access_not_granted" and len(google.drive) == before,
+              "a sign-in without the option: drive_access_not_granted and Drive is not called", text[:300])
+
+        # The sign-in page: the scope is asked for only when the option is ticked.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        opener = urllib.request.build_opener(NoRedirect)
+
+        def start(**form):
+            r = urllib.request.Request(
+                f"{ing}/connect/start", method="POST",
+                headers={"X-Remote-User-Name": "ann", "Origin": ing, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/x-www-form-urlencoded"},
+                data=urllib.parse.urlencode({"provider": "google", **form}).encode())
+            try:
+                opener.open(r, timeout=20)
+            except urllib.error.HTTPError as e:
+                return e.headers.get("Location", "")
+            return ""
+        off, on = start(), start(drive_notes="1", reconnect="gus")
+        check(off.startswith("https://accounts.google.com/") and "drive.meet" not in off and "include_granted_scopes" not in off,
+              "sign-in without the option does not ask for the Drive scope", off)
+        check("auth%2Fdrive.meet.readonly" in on and "include_granted_scopes=true" in on and "drive.readonly" not in on,
+              "sign-in with the option asks for drive.meet.readonly only, incrementally", on)
+        page = urllib.request.urlopen(urllib.request.Request(f"{ing}/", headers={"X-Remote-User-Name": "ann"}), timeout=20).read().decode()
+        check("name=drive_notes value=1" in page and "Activer les notes de réunion (Drive)" in page and "Activées (Drive, lecture seule)" in page,
+              "the page offers the option to a mailbox without it and shows it on the one that has it", None)
+    finally:
+        server.terminate()
+        try:
+            server.wait(10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+        google.stop()
+        logf.close()
+        try:
+            log = open(os.path.join(work, "mailcp-notes.log")).read()
+        except Exception:
+            log = ""
+        if "Bearer" in log or "fake-refresh-token" in log or "fake-client-secret" in log:
+            check(False, "the notes server log holds no token or secret")
+        else:
+            check(True, "the notes server log holds no token or secret")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "debug", "mailcp"))
@@ -600,6 +925,7 @@ def main():
     make_certs(certs)
     ctx = ssl.create_default_context(cafile=os.path.join(certs, "ca.pem"))
     imaps, smtps, api, davp = free_port(), free_port(), free_port(), free_port()
+    args.api = api
     public, consent, ingress = free_port(), free_port(), free_port()
     # A server that accepts the connection and never says a word.
     import socket
@@ -708,6 +1034,8 @@ def main():
         scenario(call, check, ann, bob, ann_dav, imaps, smtps, ctx)
         extra(call, check, ann, bob, ann_dav, imaps, smtps, ctx, dead_port)
         uploads_scenario(call, check, public, key, imaps, ctx)
+        non_google_notes_scenario(call, check, imaps, ctx)
+        notes_scenario(args, work, certs, ctx, imaps, smtps)
         missing = [n for n in names if n not in called]
         check(not missing, "every tool offered was called once", missing)
     finally:
