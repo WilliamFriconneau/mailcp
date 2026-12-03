@@ -2,6 +2,7 @@
 
 mod app;
 mod auth;
+mod backups;
 mod config;
 mod dav;
 mod drive;
@@ -35,9 +36,11 @@ fn run() -> Result<(), String> {
     let mut options = std::env::var("MAILCP_OPTIONS")
         .ok()
         .or_else(|| Some("/data/options.json".to_string()));
+    let mut show: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "backup-show" => show = Some(args.next().ok_or("usage: mailcp backup-show <file>")?),
             "--options" => options = args.next(),
             "--tools" => {
                 // The table of the README.
@@ -57,12 +60,20 @@ fn run() -> Result<(), String> {
                 println!("mailcp {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            other => return Err(format!("unknown argument {other} (usage: mailcp [--options FILE])")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other} (usage: mailcp [--options FILE] | mailcp backup-show <file>)"
+                ));
+            }
         }
     }
     let cfg = Config::load(options.as_deref())?;
+    if let Some(file) = show {
+        return backup_show(&cfg, &file);
+    }
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir.display()))?;
     let store = Store::open_with(Some(cfg.data_dir.clone()), Some(cfg.key_plan()))?;
+    tidy(&cfg, &store);
     uploads::sweep(&uploads::dir_of(&cfg.data_dir));
     let seeds: Vec<Account> = cfg
         .seeds
@@ -119,6 +130,19 @@ fn run() -> Result<(), String> {
         ),
     ];
     let app = Arc::new(App::new(cfg, store));
+    // Once a day while the program runs: the safety copies older than 30 days are removed.
+    {
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("mailcp-daily".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(86_400));
+                    tidy(&app.cfg, &app.store);
+                }
+            })
+            .map_err(|e| format!("cannot start the daily clean-up: {e}"))?;
+    }
     // A listener that stops, by an error or a panic, stops the program with an error: the supervisor then starts it again.
     let (done, stopped) = std::sync::mpsc::channel::<Result<(), String>>();
     for (listen, door) in doors {
@@ -138,6 +162,39 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Seals the safety copies still in clear and removes the ones older than 30 days. Run at the start and once a day.
+fn tidy(cfg: &Config, store: &Store) {
+    if let Some(key) = store.seal_key() {
+        let r = backups::sweep(&cfg.backups_dir(), &key, state::now());
+        if r.purged + r.sealed + r.failed > 0 {
+            eprintln!(
+                "safety copies: {} sealed, {} removed (older than {} days), {} could not be handled",
+                r.sealed,
+                r.purged,
+                backups::KEEP_DAYS,
+                r.failed
+            );
+        }
+    }
+}
+
+/// `mailcp backup-show <file>`: the clear text of a safety copy (sealed or not), with the configured key, to restore by hand.
+fn backup_show(cfg: &Config, file: &str) -> Result<(), String> {
+    print!("{}", backup_text(cfg, file)?);
+    Ok(())
+}
+
+fn backup_text(cfg: &Config, file: &str) -> Result<String, String> {
+    let key_file = if cfg.key_file.exists() {
+        cfg.key_file.clone()
+    } else {
+        // Not moved yet: the key of an earlier version, next to the state.
+        cfg.data_dir.join("state.key")
+    };
+    let key = seal::read_key(&key_file)?;
+    backups::show(std::path::Path::new(file), &key)
+}
+
 /// The name of the threads that accept connections.
 const LISTENER: &str = "mailcp-listener";
 
@@ -155,5 +212,55 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("mailcp: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_show_reads_a_sealed_copy_and_a_copy_in_clear_with_the_configured_key() {
+        let root = std::env::temp_dir().join(format!("mailcp-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, keys) = (root.join("data"), root.join("share"));
+        let key_file = keys.join("state.key");
+        std::fs::create_dir_all(&data).expect("dir");
+        let options = root.join("options.json");
+        std::fs::write(
+            &options,
+            serde_json::json!({"data_dir": data, "key_file": key_file}).to_string(),
+        )
+        .expect("options");
+        let cfg = Config::load(options.to_str()).expect("config");
+        // The key is made by the start, then a tool writes a copy.
+        let store = Store::open_with(Some(cfg.data_dir.clone()), Some(cfg.key_plan())).expect("store");
+        let key = store.seal_key().expect("key");
+        let dir = cfg.backups_dir().join("ann").join("home");
+        backups::write(
+            &dir,
+            "ann",
+            "home",
+            &key,
+            "20261203-101500-contact-bob.vcf",
+            "FN:Bob Example",
+        )
+        .expect("copy");
+        let sealed = dir.join("20261203-101500-contact-bob.vcf");
+        assert!(std::fs::read_to_string(&sealed).expect("file").starts_with("enc:v2:"));
+        assert_eq!(
+            backup_text(&cfg, sealed.to_str().expect("path")).expect("shown"),
+            "FN:Bob Example"
+        );
+        std::fs::write(dir.join("20200101-000000-old.vcf"), "FN:Old").expect("clear");
+        assert_eq!(
+            backup_text(&cfg, dir.join("20200101-000000-old.vcf").to_str().expect("path")).expect("clear"),
+            "FN:Old"
+        );
+        assert!(backup_text(&cfg, dir.join("missing").to_str().expect("path")).is_err());
+        // Without the key file (nor an earlier key) there is nothing to open a sealed copy with.
+        std::fs::remove_file(&key_file).expect("rm");
+        assert!(backup_text(&cfg, sealed.to_str().expect("path")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -14,6 +14,7 @@ use crate::dav::{self, Dav};
 use crate::drive::Drive;
 use crate::graph::Graph;
 use crate::imap::{Lease, Login, Pool};
+use crate::seal::SealKey;
 use crate::state::{Account, Store};
 use crate::util::Res;
 use chrono_tz::Tz;
@@ -54,6 +55,8 @@ pub struct Mailbox {
     pub setup_error: Option<String>,
     pub tz: Tz,
     pub backups: PathBuf,
+    /// Seals the safety copies; none only in a test that stands a mailbox up without a state.
+    pub backup_key: Option<SealKey>,
     pub max_attachment: usize,
     /// The person the mailbox belongs to, and the folder of the files they uploaded to attach to a mail.
     pub person: String,
@@ -95,6 +98,7 @@ impl Mailbox {
             setup_error: None,
             tz: chrono_tz::Europe::Paris,
             backups: PathBuf::new(),
+            backup_key: Some(crate::util::random_bytes::<32>()),
             max_attachment: 0,
             person: "ann".into(),
             uploads: PathBuf::new(),
@@ -139,6 +143,7 @@ impl Mailbox {
             setup_error: None,
             tz: a.timezone.parse().unwrap_or(cfg.timezone),
             backups: cfg.backups_dir().join(&a.person).join(&a.id),
+            backup_key: store.seal_key(),
             max_attachment: cfg.max_attachment,
             person: a.person.clone(),
             uploads: crate::uploads::dir_of(&cfg.data_dir),
@@ -244,7 +249,7 @@ impl Mailbox {
         self.provider.is_some()
     }
 
-    /// Keeps a copy of what is about to be deleted or replaced.
+    /// Keeps a copy of what is about to be deleted or replaced, sealed with the key of the state (see `backups`).
     /// An error stops what is about to be deleted or replaced: no copy, no change.
     pub fn backup(&self, name: &str, content: &str) -> Res<()> {
         let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
@@ -259,13 +264,24 @@ impl Mailbox {
             })
             .take(80)
             .collect();
-        let fail = |e: std::io::Error| {
+        let fail = |e: String| {
             format!(
                 "the safety copy could not be written ({e}); nothing was changed. Check that the backups folder is writable on the server"
             )
         };
-        std::fs::create_dir_all(&self.backups).map_err(fail)?;
-        std::fs::write(self.backups.join(format!("{stamp}-{safe}")), content).map_err(fail)
+        let key = self
+            .backup_key
+            .as_ref()
+            .ok_or_else(|| fail("no encryption key".to_string()))?;
+        crate::backups::write(
+            &self.backups,
+            &self.person,
+            &self.id,
+            key,
+            &format!("{stamp}-{safe}"),
+            content,
+        )
+        .map_err(fail)
     }
 }
 

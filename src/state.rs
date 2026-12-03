@@ -458,7 +458,6 @@ impl Store {
     }
 
     /// The key that seals secrets and safety copies; none for a store kept in memory.
-    #[cfg(test)]
     pub fn seal_key(&self) -> Option<SealKey> {
         self.key
     }

@@ -264,6 +264,12 @@ pub fn load_key(path: &Path, must_exist: bool) -> Res<SealKey> {
     write_new_key(path)
 }
 
+/// The key of an existing file, never making one (to read a safety copy by hand).
+pub fn read_key(path: &Path) -> Res<SealKey> {
+    let raw = std::fs::read(path).map_err(|e| format!("cannot read the key file {}: {e}", path.display()))?;
+    SealKey::try_from(raw.as_slice()).map_err(|_| format!("{} does not hold exactly 32 bytes", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

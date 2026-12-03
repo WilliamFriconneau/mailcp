@@ -1140,4 +1140,51 @@ mod tests {
             assert!(!note.contains(brand) && !ce.description.contains(brand));
         }
     }
+    #[test]
+    fn a_deleted_event_leaves_a_sealed_copy_and_a_copy_that_cannot_be_written_keeps_the_event() {
+        let ev = json!({"id": "e1", "subject": "Dentist with Bob Example"}).to_string();
+        let ok_answers = |ev: &str| {
+            vec![
+                (200, ev.to_string()),
+                (200, r#"{"name":"Work"}"#.to_string()),
+                (204, String::new()),
+            ]
+        };
+        let tokens_answer = || (200, r#"{"access_token":"at","expires_in":3600}"#.to_string());
+        let dir = std::env::temp_dir().join(format!("mailcp-calbk-{}", crate::util::token()));
+        std::fs::create_dir_all(&dir).expect("dir");
+
+        // A folder that works: the event is deleted and the copy is sealed.
+        let mut answers = vec![tokens_answer()];
+        answers.extend(ok_answers(&ev));
+        let (base, seen) = crate::testutil::fake_server(answers);
+        let mut mb = Mailbox::for_graph_test(crate::testutil::graph_on(&base, &format!("{base}/token")));
+        mb.backups = dir.join("ann").join("t");
+        let out = delete_event(&mb, &Args(&json!({"uid": "e1"}))).expect("deleted");
+        assert!(out.to_string().contains("A copy was kept"));
+        assert!(seen.lock().expect("seen").iter().any(|r| r.starts_with("DELETE ")));
+        let files: Vec<_> = std::fs::read_dir(&mb.backups).expect("dir").flatten().collect();
+        assert_eq!(files.len(), 1);
+        let raw = std::fs::read_to_string(files[0].path()).expect("copy");
+        assert!(raw.starts_with("enc:v2:") && !raw.contains("Dentist") && !raw.contains("Bob"));
+        let key = mb.backup_key.expect("key");
+        assert!(
+            crate::backups::show(&files[0].path(), &key)
+                .expect("shown")
+                .contains("Dentist with Bob Example")
+        );
+
+        // A folder that cannot be written: no copy, so no deletion (the DELETE is never sent).
+        let blocked = dir.join("file");
+        std::fs::write(&blocked, "x").expect("file");
+        let mut answers = vec![tokens_answer()];
+        answers.extend(ok_answers(&ev));
+        let (base, seen) = crate::testutil::fake_server(answers);
+        let mut mb = Mailbox::for_graph_test(crate::testutil::graph_on(&base, &format!("{base}/token")));
+        mb.backups = blocked.join("ann").join("t");
+        let e = delete_event(&mb, &Args(&json!({"uid": "e1"}))).expect_err("refused");
+        assert!(e.contains("safety copy") && e.contains("nothing was changed"), "{e}");
+        assert!(!seen.lock().expect("seen").iter().any(|r| r.starts_with("DELETE ")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

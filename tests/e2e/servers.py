@@ -747,6 +747,21 @@ def non_google_notes_scenario(call, check, imaps, ctx):
           "the Claude mails of a non-Google mailbox are still listed", text[:300])
 
 
+def backups_scenario(args, work):
+    """The safety copies kept before the changes and deletions above are sealed, and `backup-show` reads them."""
+    root = os.path.join(work, "data", "backups")
+    files = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs]
+    check(len(files) >= 2, "safety copies were kept before the changes and deletions", files)
+    raw = [open(f).read() for f in files]
+    check(all(t.startswith("enc:v2:") for t in raw), "every safety copy is sealed (enc:v2:)")
+    check(not any("BEGIN:" in t or "example.com" in t for t in raw), "no safety copy holds clear text")
+    for f in files[:3]:
+        out = subprocess.run([args.bin, "backup-show", f, "--options", os.path.join(work, "options.json")],
+                             capture_output=True, text=True)
+        check(out.returncode == 0 and ("BEGIN:" in out.stdout or "{" in out.stdout),
+              "backup-show prints the clear text of " + os.path.basename(f), (out.returncode, out.stderr[:200]))
+
+
 def notes_scenario(args, work, certs, ctx, imaps, smtps):
     """meeting_notes on Google mailboxes: a second mailCP, with a fake Google (token and Drive) and fake mails."""
     print("meeting notes: Google mailboxes, a fake Gemini mail and a fake Doc")
@@ -1073,6 +1088,7 @@ def main():
             ann.create(folder)
         scenario(call, check, ann, bob, ann_dav, imaps, smtps, ctx)
         extra(call, check, ann, bob, ann_dav, imaps, smtps, ctx, dead_port)
+        backups_scenario(args, work)
         uploads_scenario(call, check, public, key, imaps, ctx)
         non_google_notes_scenario(call, check, imaps, ctx)
         notes_scenario(args, work, certs, ctx, imaps, smtps)
