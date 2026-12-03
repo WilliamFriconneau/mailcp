@@ -242,6 +242,12 @@ fn is_format_char(c: char) -> bool {
         | '\u{e0020}'..='\u{e007f}')
 }
 
+/// The text without its invisible formatting characters (tag characters, zero-width and directional marks, soft hyphen...:
+/// see `is_format_char`), which can carry hidden instructions or disguise a word. Line breaks and spaces are kept.
+pub fn without_format_chars(t: &str) -> String {
+    t.chars().filter(|c| !is_format_char(*c)).collect()
+}
+
 /// A name given by a remote client, made safe to store, show and log: control characters (line breaks included), the
 /// Unicode line and paragraph separators and the invisible formatting characters (right-to-left override, zero-width
 /// characters...) are removed, spaces are trimmed, and it is cut at `max` characters.

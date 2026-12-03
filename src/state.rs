@@ -78,6 +78,10 @@ pub struct OAuthLink {
     /// The provider refused the refresh token (`invalid_grant`): the person must sign in again on the page.
     #[serde(default)]
     pub needs_reconnect: bool,
+    /// Google only: the sign-in was made with the meeting notes option, so the Drive scope for the Meet files was
+    /// asked for and granted. Off for every sign-in made before the option existed.
+    #[serde(default)]
+    pub drive_notes: bool,
 }
 
 impl std::fmt::Debug for OAuthLink {
@@ -86,6 +90,7 @@ impl std::fmt::Debug for OAuthLink {
             .field("provider", &self.provider)
             .field("refresh_token", &"<hidden>")
             .field("needs_reconnect", &self.needs_reconnect)
+            .field("drive_notes", &self.drive_notes)
             .finish()
     }
 }
@@ -982,6 +987,7 @@ mod tests {
             provider: "google".into(),
             refresh_token: "rt-secret-1".into(),
             needs_reconnect: false,
+            drive_notes: false,
         });
         let a = s.put_account(a).expect("put");
         s.set_refresh_token("ann", &a.id, "rt-secret-2").expect("set");
@@ -990,6 +996,21 @@ mod tests {
         assert_eq!(got.refresh_token, "rt-secret-2");
         assert!(got.needs_reconnect);
         assert!(!format!("{got:?}").contains("rt-secret"));
+    }
+
+    #[test]
+    fn a_sign_in_saved_before_the_option_existed_has_it_off_and_the_option_is_kept() {
+        let old = r#"{"id":"g","person":"ann","label":"G","user":"a@example.org","password":"","oauth":{"provider":"google","refresh_token":"rt"}}"#;
+        let a: Account = serde_json::from_str(old).expect("old state");
+        assert!(!a.oauth.expect("link").drive_notes);
+        let on = OAuthLink {
+            provider: "google".into(),
+            refresh_token: "rt".into(),
+            needs_reconnect: false,
+            drive_notes: true,
+        };
+        let back: OAuthLink = serde_json::from_str(&serde_json::to_string(&on).expect("json")).expect("back");
+        assert!(back.drive_notes);
     }
 
     #[test]
@@ -1016,6 +1037,7 @@ mod tests {
                 provider: "google".into(),
                 refresh_token: "1//refresh-fake".into(),
                 needs_reconnect: false,
+                drive_notes: false,
             }),
             ..Account::default()
         }

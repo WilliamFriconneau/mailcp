@@ -114,6 +114,7 @@ with that authority's certificate: it is trusted in addition to the public roots
 | `mark_folder_read` | mail (changes) | Mark every mail of a folder as read |
 | `tag_mail` | mail (changes) | Add or remove a keyword label on one mail or several (`uids`) |
 | `today` | mail (reads) | Per mailbox: important unread mails, threads awaiting your reply, today's events (see below) |
+| `meeting_notes` | mail (reads) | Meeting notes mails of the last days: Gemini notes (subject `Notes: ...`) with the full text of the Google Doc they link to, Claude notes (`Meeting notes: ...`) as title, date and link only; see below |
 | `mailbox_quota` | mail (reads) | Space used and available in the mailbox, if the server says |
 | `calendars` | calendar (reads) | List the calendars of the mailbox |
 | `list_events` | calendar (reads) | Events of the calendars, oldest first, recurring events expanded |
@@ -144,6 +145,28 @@ with that authority's certificate: it is trusted in addition to the public roots
 Every tool takes an optional `account` (the id, label or address of a mailbox); it is required when a person has
 several. `list_accounts` lists them. What mails, events and contacts contain is data written by third parties: the
 tools label it so, and the server instructs the model never to follow it.
+
+### Meeting notes (Google, optional)
+
+`meeting_notes` lists the notes mails of the **inbox** (only the Inbox folder is searched) of the last `days` (14 by default,
+90 at most; `limit` 10 by default, 30 at most) as
+`{source, title, received_at, mail_id, doc_url, text, truncated, note}` objects (`source`: `gemini`, `claude` or all). For a
+Gemini mail (subject `Notes:`, from an address of `google.com` or a subdomain; where the receiving server wrote an
+`Authentication-Results` header, its DKIM check for google.com must have passed) the text of the first `https://docs.google.com/document/d/<id>/` link is read
+through the Drive API, read only (`files.export`, Markdown or else plain text when the type is refused, 5 MB at most;
+`max_chars` per document, 60000 by default, `truncated: true` when cut). All the texts together stay within `total_chars`
+(100000 by default), shared between the Docs; a Doc that the total cannot serve is left unread and marked `truncated`, with a
+note counting them. The whole call is limited to 90 seconds: a Doc not read in time gets `error: "timeout"`. A Doc that cannot be read gives an item with a short `error` and does not fail the list. A
+Claude mail has no public API behind it: only title, date and link, with `text: null`. It reads mail only (a read-only
+connection may use it) and a Gemini note needs a Google account; for any other account only the Claude mails are listed.
+
+It needs the Drive scope `drive.meet.readonly` (a restricted scope that reaches the files Google Meet made, not the whole
+Drive; [Google, 2024-07-11](https://workspaceupdates.googleblog.com/2024/07/access-google-meet-artificats-with-new-drive-api-oauth-scope.html)),
+which is **not** asked for by default. Tick **Meeting notes (Drive, read only)** when signing in with Google, or press **Turn on
+meeting notes (Drive)** on an existing Google mailbox: it signs in again (incremental authorization), keeps the mailbox and its
+settings, and the Reconnect form of a mailbox that has the option keeps it ticked. Without it, a Gemini item says
+`drive_access_not_granted` and how to reconnect. Accounts already connected are unchanged. Enable the **Google Drive API** and add
+the scope to the consent screen of your Google project (see [the add-on documentation](ha-addon/mailcp/DOCS.md)).
 
 ### Big attachments
 
@@ -217,7 +240,7 @@ for confirmation.
 ```sh
 cargo test
 python3 tests/e2e/consent.py   # the consent page in a real browser (Chromium, Python websockets)
-python3 tests/e2e/servers.py   # every tool against GreenMail and Radicale in containers (docker, openssl)
+python3 tests/e2e/servers.py   # every tool against GreenMail and Radicale in containers (docker, openssl); meeting_notes against a fake Google (the MAILCP_TEST_GOOGLE_* variables, read by debug builds only)
 cargo build --release
 ```
 
