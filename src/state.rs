@@ -1541,6 +1541,46 @@ mod tests {
     }
 
     #[test]
+    fn going_back_then_forward_with_a_mailbox_added_in_between_stops_with_the_way_out_and_the_way_out_works() {
+        let dir = temp("keyback");
+        let share = temp("keyback-share").join("mailcp");
+        let newkey = share.join("state.key");
+        // The current version, no secret yet: it makes its key in the share folder.
+        drop(Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open"));
+        let shared = std::fs::read(&newkey).expect("key");
+        // Back to the earlier version: it looks only in the data folder, makes its own key there and seals a mailbox.
+        let s = Store::open(Some(dir.clone())).expect("earlier version");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let own = std::fs::read(dir.join("state.key")).expect("its key");
+        assert_ne!(own, shared);
+        // Forward again: two keys; the message names the one that opens state.json and what to delete.
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false)))
+            .err()
+            .expect("stops");
+        assert!(
+            e.contains(&format!(
+                "{} is the one that opens the stored secrets",
+                dir.join("state.key").display()
+            )) && e.contains(&format!("keep it and delete {}", newkey.display())),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(&newkey).expect("untouched"), shared);
+        assert_eq!(std::fs::read(dir.join("state.key")).expect("untouched"), own);
+        // What it says to do: delete the other one. The start then moves the key and the mailbox opens.
+        std::fs::remove_file(&newkey).expect("rm");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("starts");
+        assert_eq!(
+            s.account("ann", "gmail").expect("account").password,
+            "app-password-fake"
+        );
+        assert_eq!(std::fs::read(&newkey).expect("moved"), own);
+        assert!(!dir.join("state.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
     fn a_restore_without_the_key_stops_the_start_and_says_what_to_do() {
         let dir = temp("keymissing");
         let share = temp("keymissing-share").join("mailcp");

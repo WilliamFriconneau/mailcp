@@ -172,10 +172,73 @@ fn same_file(a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Renames a file that must not be overwritten without a trace to `<name>.old-<date>-<time>` (mode 0600), in the same
+/// folder; a name already taken gets `-2`, `-3`... Returns the new name.
+fn set_aside(path: &Path) -> Res<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let mut target = path.with_file_name(format!("{name}.old-{stamp}"));
+    let mut n = 2;
+    while std::fs::symlink_metadata(&target).is_ok() {
+        target = path.with_file_name(format!("{name}.old-{stamp}-{n}"));
+        n += 1;
+    }
+    std::fs::rename(path, &target)
+        .map_err(|e| format!("cannot rename {} to {}: {e}", path.display(), target.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // A symlink is renamed as it is; the permissions of what it points to are not ours to change.
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    sync_dir(path);
+    Ok(target)
+}
+
+/// What to say when the two key files differ: which one goes with `state.json` (the one that opens its secrets) and what
+/// to delete.
+fn two_keys_error(
+    plan: &KeyPlan,
+    old: &Path,
+    old_key: &SealKey,
+    new_key: &SealKey,
+    sealed: bool,
+    opens: &dyn Fn(&SealKey) -> bool,
+) -> String {
+    let (file, old) = (plan.file.display(), old.display());
+    let head = format!("two different encryption keys exist, {file} and {old}: nothing was changed.");
+    let (old_opens, new_opens) = if sealed {
+        (opens(old_key), opens(new_key))
+    } else {
+        (false, false)
+    };
+    match (sealed, old_opens, new_opens) {
+        (true, true, false) => format!(
+            "{head} {old} is the one that opens the stored secrets: keep it and delete {file}; the next start moves {old} to {file}"
+        ),
+        (true, false, true) => {
+            format!("{head} {file} is the one that opens the stored secrets: keep it and delete {old}")
+        }
+        (true, _, _) => format!(
+            "{head} Neither opens every stored secret: keep the key that goes with state.json (the one of the oldest backup of the key) and delete the other; if none is left, see reset_secrets in the documentation"
+        ),
+        (false, _, _) => {
+            format!("{head} No secret is encrypted yet, so neither is in use: delete {old} to keep {file}")
+        }
+    }
+}
+
 /// Moves the key of an earlier version to the configured place: copied whole (written and synced), read back and
 /// compared, and only then is the old file removed. A crash between the two leaves both files, equal: the next start
-/// finishes the removal. Two different keys are an error and nothing is touched.
-fn migrate_legacy(plan: &KeyPlan) -> Res<()> {
+/// finishes the removal. Two different keys are an error and nothing is touched. The same file under two spellings is
+/// left alone. A file at the new place that is not 32 bytes is the leftover of a crash: it is set aside as
+/// `.old-<date>-<time>` and the migration goes on.
+fn migrate_legacy(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) -> Res<()> {
     let Some(old) = plan.legacy.as_ref().filter(|o| o.exists()) else {
         return Ok(());
     };
@@ -186,25 +249,33 @@ fn migrate_legacy(plan: &KeyPlan) -> Res<()> {
     }
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
     let old_raw = read(old)?;
-    if SealKey::try_from(old_raw.as_slice()).is_err() {
+    let Ok(old_key) = SealKey::try_from(old_raw.as_slice()) else {
         eprintln!(
             "the old key file {} does not hold 32 bytes: it is left as it is and not used",
             old.display()
         );
         return Ok(());
-    }
+    };
     if plan.file.exists() {
-        if read(&plan.file)? != old_raw {
-            return Err(format!(
-                "two different encryption keys exist, {} and {}: nothing was changed. Keep the one that goes with state.json and delete the other",
-                plan.file.display(),
-                old.display()
-            ));
+        let new_raw = read(&plan.file)?;
+        if let Ok(new_key) = SealKey::try_from(new_raw.as_slice()) {
+            if new_raw != old_raw {
+                return Err(two_keys_error(plan, old, &old_key, &new_key, sealed, opens));
+            }
+            std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
+            sync_dir(old);
+            eprintln!("the old key file {} was a copy of the key file: removed", old.display());
+            return Ok(());
         }
-        std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
-        sync_dir(old);
-        eprintln!("the old key file {} was a copy of the key file: removed", old.display());
-        return Ok(());
+        // Not a key (empty, cut): what a crash left. The valid old key is the one in use; keep this file, then migrate.
+        let aside = set_aside(&plan.file)?;
+        eprintln!(
+            "the key file {} held {} byte(s), not 32 (a crash, say): kept as {}, and the key of {} is moved in its place",
+            plan.file.display(),
+            new_raw.len(),
+            aside.display(),
+            old.display()
+        );
     }
     if let Some(dir) = plan.file.parent() {
         ensure_private_dir(dir)?;
@@ -242,7 +313,7 @@ pub enum KeyOutcome {
 /// key opens the sealed secrets; a reset is not done when the key does, so that an option left on does not empty the
 /// secrets at every start.
 pub fn open_key(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) -> Res<(SealKey, KeyOutcome)> {
-    migrate_legacy(plan)?;
+    migrate_legacy(plan, sealed, opens)?;
     if plan.reset && sealed {
         if let Ok(raw) = std::fs::read(&plan.file)
             && let Ok(k) = SealKey::try_from(raw.as_slice())
@@ -252,6 +323,16 @@ pub fn open_key(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) 
                 "reset_secrets is on but the key opens the stored secrets: nothing was emptied. Set it back to false"
             );
             return Ok((k, KeyOutcome::Ready));
+        }
+        // The file that could not open the secrets is not overwritten without a trace: it may be the right key, damaged
+        // or restored late.
+        if std::fs::symlink_metadata(&plan.file).is_ok() {
+            let aside = set_aside(&plan.file)?;
+            eprintln!(
+                "reset_secrets: the key file {} was kept as {}",
+                plan.file.display(),
+                aside.display()
+            );
         }
         let key = write_new_key(&plan.file)?;
         return Ok((key, KeyOutcome::Reset));
@@ -381,7 +462,9 @@ mod tests {
         // Each case: the configured key file and the key of an earlier version are ONE file, written two ways.
         type Make = fn(&Path) -> (PathBuf, PathBuf);
         let cases: [(&str, Make); 6] = [
-            ("the same path", |d| (d.join("data/state.key"), d.join("data/state.key"))),
+            ("the same path", |d| {
+                (d.join("data/state.key"), d.join("data/state.key"))
+            }),
             ("an alias with ..", |d| {
                 (d.join("data/../data/state.key"), d.join("data/state.key"))
             }),
@@ -421,6 +504,175 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_key_file_of_the_wrong_length_at_the_new_place_is_set_aside_and_the_old_key_is_moved() {
+        // The leftover of a crash at the new place, a valid key at the old one: not "two different keys" without a way out.
+        for junk in [&b""[..], b"short", &[7u8; 33]] {
+            let d = temp("junk-new");
+            let (data, share) = (d.join("data"), d.join("share"));
+            std::fs::create_dir_all(&data).expect("dir");
+            std::fs::create_dir_all(&share).expect("dir");
+            let key = util::random_bytes::<32>();
+            std::fs::write(data.join("state.key"), key).expect("old");
+            std::fs::write(share.join("state.key"), junk).expect("junk");
+            let plan = plan_of(share.join("state.key"), data.join("state.key"));
+            let (got, outcome) = open_key(&plan, true, &|k| *k == key).expect("migrates");
+            assert_eq!((got, outcome), (key, KeyOutcome::Ready), "{} byte(s)", junk.len());
+            assert_eq!(std::fs::read(share.join("state.key")).expect("new"), key);
+            assert!(!data.join("state.key").exists(), "the old place is emptied");
+            let aside = set_aside_files(&share, "state.key");
+            assert_eq!(aside.len(), 1, "{aside:?}");
+            assert_eq!(
+                std::fs::read(&aside[0]).expect("kept"),
+                junk,
+                "the leftover is kept, not lost"
+            );
+            #[cfg(unix)]
+            assert_eq!((mode_of(&aside[0]), mode_of(&share.join("state.key"))), (0o600, 0o600));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn a_valid_key_at_the_new_place_is_never_set_aside_and_a_junk_old_key_is_left_alone() {
+        let d = temp("junk-old");
+        let (data, share) = (d.join("data"), d.join("share"));
+        std::fs::create_dir_all(&data).expect("dir");
+        std::fs::create_dir_all(&share).expect("dir");
+        let key = util::random_bytes::<32>();
+        std::fs::write(share.join("state.key"), key).expect("new");
+        std::fs::write(data.join("state.key"), b"junk").expect("old");
+        let plan = plan_of(share.join("state.key"), data.join("state.key"));
+        assert_eq!(open_key(&plan, true, &|k| *k == key).expect("opens").0, key);
+        assert_eq!(std::fs::read(data.join("state.key")).expect("old"), b"junk");
+        assert!(set_aside_files(&share, "state.key").is_empty() && set_aside_files(&data, "state.key").is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_different_keys_say_which_one_opens_the_secrets_and_what_to_delete() {
+        let d = temp("two-keys");
+        let (data, share) = (d.join("data"), d.join("share"));
+        std::fs::create_dir_all(&data).expect("dir");
+        std::fs::create_dir_all(&share).expect("dir");
+        let (old, new) = (util::random_bytes::<32>(), util::random_bytes::<32>());
+        std::fs::write(data.join("state.key"), old).expect("old");
+        std::fs::write(share.join("state.key"), new).expect("new");
+        let (o, n) = (data.join("state.key"), share.join("state.key"));
+        let plan = plan_of(n.clone(), o.clone());
+        // The state was sealed with the old key (the case of a way back to an earlier version, where that version made
+        // and used its own key in the data folder).
+        let e = open_key(&plan, true, &|k| *k == old).expect_err("two keys");
+        assert!(
+            e.contains(&format!("keep it and delete {}", n.display())) && e.contains("opens the stored secrets"),
+            "{e}"
+        );
+        assert!(e.contains(&format!("{} is the one", o.display())), "{e}");
+        // The other way round.
+        let e = open_key(&plan, true, &|k| *k == new).expect_err("two keys");
+        assert!(
+            e.contains(&format!("{} is the one", n.display()))
+                && e.contains(&format!("keep it and delete {}", o.display())),
+            "{e}"
+        );
+        // Neither opens them all, or nothing is sealed yet.
+        let e = open_key(&plan, true, &|_| false).expect_err("two keys");
+        assert!(e.contains("Neither opens") && e.contains("reset_secrets"), "{e}");
+        let e = open_key(&plan, false, &|_| true).expect_err("two keys");
+        assert!(
+            e.contains("No secret is encrypted yet") && e.contains(&format!("delete {}", o.display())),
+            "{e}"
+        );
+        // Nothing was touched by any of them.
+        assert_eq!(
+            (std::fs::read(&o).expect("o"), std::fs::read(&n).expect("n")),
+            (old.to_vec(), new.to_vec())
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn reset_secrets_keeps_the_key_file_it_replaces_as_old_with_a_time_stamp() {
+        // An unreadable key (cut, empty) and a key that is the wrong one: both are kept aside, private, before the new key.
+        for (what, junk) in [("cut", vec![9u8; 5]), ("empty", vec![]), ("wrong", vec![5u8; 32])] {
+            let d = temp("reset-aside");
+            let file = d.join("state.key");
+            std::fs::write(&file, &junk).expect("junk");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("mode");
+            }
+            let plan = KeyPlan {
+                file: file.clone(),
+                legacy: None,
+                reset: true,
+            };
+            let (key, outcome) = open_key(&plan, true, &|k| k != &[5u8; 32]).expect("reset");
+            assert_eq!(outcome, KeyOutcome::Reset, "{what}");
+            assert_eq!(std::fs::read(&file).expect("new"), key, "{what}");
+            assert_ne!(key.to_vec(), junk, "{what}");
+            let aside = set_aside_files(&d, "state.key");
+            assert_eq!(aside.len(), 1, "{what}: {aside:?}");
+            assert_eq!(std::fs::read(&aside[0]).expect("kept"), junk, "{what}");
+            let name = aside[0].file_name().expect("name").to_string_lossy().into_owned();
+            let stamp = name.strip_prefix("state.key.old-").expect("name");
+            assert!(
+                chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%d-%H%M%S").is_ok(),
+                "{name}"
+            );
+            #[cfg(unix)]
+            assert_eq!((mode_of(&aside[0]), mode_of(&file)), (0o600, 0o600), "{what}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn reset_secrets_sets_nothing_aside_when_the_key_opens_the_secrets_or_when_there_is_no_key_file() {
+        let d = temp("reset-none");
+        let file = d.join("state.key");
+        let key = util::random_bytes::<32>();
+        std::fs::write(&file, key).expect("key");
+        let plan = KeyPlan {
+            file: file.clone(),
+            legacy: None,
+            reset: true,
+        };
+        assert_eq!(
+            open_key(&plan, true, &|k| *k == key).expect("left on").1,
+            KeyOutcome::Ready
+        );
+        assert_eq!(std::fs::read(&file).expect("same"), key);
+        std::fs::remove_file(&file).expect("lost");
+        assert_eq!(open_key(&plan, true, &|_| false).expect("reset").1, KeyOutcome::Reset);
+        assert!(set_aside_files(&d, "state.key").is_empty(), "no file, nothing to keep");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_files_set_aside_in_the_same_second_do_not_overwrite_each_other() {
+        let d = temp("aside-twice");
+        let file = d.join("state.key");
+        let mut kept = Vec::new();
+        for i in 0u8..3 {
+            std::fs::write(&file, [i; 3]).expect("write");
+            kept.push(set_aside(&file).expect("aside"));
+        }
+        kept.sort();
+        kept.dedup();
+        assert_eq!(kept.len(), 3);
+        let mut bodies: Vec<Vec<u8>> = kept.iter().map(|p| std::fs::read(p).expect("read")).collect();
+        bodies.sort();
+        assert_eq!(bodies, [vec![0u8; 3], vec![1; 3], vec![2; 3]]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
