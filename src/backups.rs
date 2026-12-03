@@ -14,7 +14,10 @@ pub const KEEP_DAYS: i64 = 30;
 const KEEP: i64 = KEEP_DAYS * 86_400;
 const PREFIX: &str = "enc:v2:";
 
-/// One writer at a time: a sweep never meets the temporary file of a copy being written.
+/// One writer at a time, and a sweep handles one file at a time under the same lock: a sweep never meets the temporary file
+/// of a copy being written (a `.tmp` it finds while it holds the lock is a leftover of a crash), nor reads a file while it is
+/// replaced. The lock is never held for the whole sweep, only for one file, so that a copy being written waits for a file
+/// and not for every account.
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
@@ -62,12 +65,19 @@ pub fn write(dir: &Path, person: &str, account: &str, key: &SealKey, file: &str,
     Ok(())
 }
 
-/// Seals the copies in clear and removes the ones older than 30 days, for every account under `root`.
+/// Seals the copies in clear and removes the ones older than 30 days, for every account under `root`. No symbolic link is
+/// followed (not a person, not an account, not a file): nothing outside the folder of the copies is ever read or removed.
 pub fn sweep(root: &Path, key: &SealKey, now: i64) -> Report {
     let mut total = Report::default();
+    // `DirEntry::file_type` does not follow a link: a link to a folder is not a folder here.
     let dirs = |p: &Path| -> Vec<std::path::PathBuf> {
         std::fs::read_dir(p)
-            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| e.path())
+                    .collect()
+            })
             .unwrap_or_default()
     };
     for person in dirs(root) {
@@ -86,17 +96,20 @@ pub fn sweep(root: &Path, key: &SealKey, now: i64) -> Report {
     total
 }
 
-/// The same for the copies of one account.
+/// The same for the copies of one account. Only regular files of the folder are handled: a symbolic link (to a file or to
+/// a folder) is left as it is and never followed.
 pub fn sweep_dir(dir: &Path, person: &str, account: &str, key: &SealKey, now: i64) -> Report {
-    let _guard = lock();
     let mut r = Report::default();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return r;
     };
+    // The list is taken without the lock; each file is looked at again under it.
     for e in entries.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        if !path.is_file() {
+        let _guard = lock();
+        // Not `is_file()`, which follows links: a link is never a copy.
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
         // A temporary file is what a crash left in the middle of a write (no writer runs while the lock is held).
@@ -267,6 +280,102 @@ mod tests {
         assert!(!d.join(&old).exists() && !d.join(format!("{recent}.tmp")).exists());
         // A second sweep has nothing left to do.
         assert_eq!(sweep(&root, &key, now), Report::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sweep_follows_no_symbolic_link_and_never_touches_what_is_outside_the_copies() {
+        use std::os::unix::fs::symlink;
+        let outside = dir("outside");
+        let root = dir("links");
+        let key = util::random_bytes::<32>();
+        let now = crate::state::now();
+        let old = format!("{}-event-old.ics", stamp(now, 400));
+        // Outside the copies: old files in a folder shaped like an account, and loose files, one of them in clear.
+        let stray = outside.join("ann").join("home");
+        std::fs::create_dir_all(&stray).expect("dir");
+        std::fs::write(stray.join(&old), "outside, old, in clear").expect("write");
+        std::fs::write(stray.join("x.tmp"), "outside tmp").expect("write");
+        std::fs::write(outside.join(&old), "loose, old").expect("write");
+        std::fs::write(outside.join("loose.tmp"), "loose tmp").expect("write");
+        // Inside: one real account with a real old copy, and links to all of the above.
+        let home = root.join("ann").join("home");
+        std::fs::create_dir_all(&home).expect("dir");
+        std::fs::write(home.join(&old), "x").expect("write");
+        let recent = format!("{}-event-recent.ics", stamp(now, 1));
+        std::fs::write(home.join(&recent), "y").expect("write");
+        symlink(outside.join("ann"), root.join("bob")).expect("person link");
+        symlink(&stray, root.join("ann").join("work")).expect("account link");
+        symlink(
+            outside.join(&old),
+            home.join(format!("{}-event-link.ics", stamp(now, 500))),
+        )
+        .expect("file link");
+        symlink(outside.join("loose.tmp"), home.join("link.tmp")).expect("tmp link");
+        symlink(&outside, home.join("dir-link.ics")).expect("dir link");
+        let r = sweep(&root, &key, now);
+        // Only the real old copy went, and the recent one (in clear) was sealed in place.
+        assert_eq!((r.purged, r.sealed, r.failed), (1, 1, 0), "{r:?}");
+        assert!(!home.join(&old).exists() && home.join(&recent).exists());
+        for kept in [
+            stray.join(&old),
+            stray.join("x.tmp"),
+            outside.join(&old),
+            outside.join("loose.tmp"),
+        ] {
+            assert!(kept.exists(), "{} was removed", kept.display());
+        }
+        assert_eq!(
+            std::fs::read_to_string(stray.join(&old)).expect("read"),
+            "outside, old, in clear"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("loose.tmp")).expect("read"),
+            "loose tmp"
+        );
+        // The links themselves are left as they are.
+        for link in ["link.tmp", "dir-link.ics"] {
+            assert!(std::fs::symlink_metadata(home.join(link)).is_ok(), "{link}");
+        }
+        assert!(std::fs::symlink_metadata(root.join("bob")).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn writers_and_sweeps_at_the_same_time_lose_no_copy_and_leave_no_temporary_file() {
+        let root = dir("race");
+        let d = root.join("ann").join("home");
+        let key = util::random_bytes::<32>();
+        let now = crate::state::now();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (d, key) = (&d, &key);
+                s.spawn(move || {
+                    for i in 0..40 {
+                        let name = format!("{}-event-{t}-{i}.ics", stamp(now, 1));
+                        write(d, "ann", "home", key, &name, "BEGIN:VEVENT").expect("copy");
+                    }
+                });
+            }
+            s.spawn(|| {
+                for _ in 0..40 {
+                    let r = sweep(&root, &key, now);
+                    assert_eq!(r.failed, 0, "{r:?}");
+                }
+            });
+        });
+        let files: Vec<String> = std::fs::read_dir(&d)
+            .expect("dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 160, "{files:?}");
+        assert!(!files.iter().any(|n| n.ends_with(".tmp")));
+        for f in &files {
+            assert_eq!(show(&d.join(f), &key).expect("opens"), "BEGIN:VEVENT");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
