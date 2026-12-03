@@ -12,7 +12,7 @@ use crate::http::{Origin, Req, Resp};
 use crate::i18n::Lang;
 use crate::imap::Imap;
 use crate::provider::{self, Kind, Servers, Source};
-use crate::state::{Account, Connection, Level, OAuthLink, Rights, ZONES, now};
+use crate::state::{Account, Connection, KEY_DAYS, KEY_DAYS_DEFAULT, Level, OAuthLink, Rights, ZONES, now};
 use crate::tr;
 use crate::util::{html_escape, truncate};
 use chrono::TimeZone;
@@ -713,14 +713,17 @@ fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
     // Keys.
     h.push_str(&format!(
         "<h2>{}</h2><section class=card><p class=mute>{}</p>\
-         <form method=post action=keys/create><label for=keyname>{}</label><input type=text id=keyname name=name required maxlength=60>{}\
+         <form method=post action=keys/create><label for=keyname>{}</label><input type=text id=keyname name=name required maxlength=60>\
+         <label for=keydays>{}</label><select id=keydays name=days>{}</select>{}\
          <div class=actions><button>{}</button></div></form></section>",
         l.t("Clés pour outils locaux", "Keys for local tools"),
         l.t(
-            "Pour un outil qui ne peut pas se connecter (script, assistant en ligne de commande) : une clé envoyée en en-tête Authorization: Bearer. Elle n'expire pas ; révoquez-la plus haut.",
-            "For a tool that cannot sign in (a script, a command-line assistant): a key it sends as Authorization: Bearer. It does not expire; revoke it above.",
+            "Pour un outil qui ne peut pas se connecter (script, assistant en ligne de commande) : une clé envoyée en en-tête Authorization: Bearer. Elle expire à la fin de la durée choisie (180 jours par défaut) ; sa date d'expiration est affichée plus haut et le bouton Renouveler la repousse sans changer la clé. Révoquez-la plus haut.",
+            "For a tool that cannot sign in (a script, a command-line assistant): a key it sends as Authorization: Bearer. It expires at the end of the lifetime you choose (180 days by default); its expiry date is shown above, and the Renew button pushes it back without changing the key. Revoke it above.",
         ),
         l.t("Nom", "Name"),
+        l.t("Durée de validité", "Lifetime"),
+        key_days_options(l, KEY_DAYS_DEFAULT),
         advanced_rights(l, &Choice::fresh(), &mine),
         l.t("Créer une clé", "Make a key"),
     ));
@@ -742,6 +745,99 @@ fn short_id(client_id: &str) -> String {
         return "-".into();
     }
     client_id.chars().take(6).collect()
+}
+
+/// The name of a lifetime offered for a key.
+fn key_days_label(l: Lang, days: i64) -> String {
+    if days == 365 {
+        l.t("1 an (365 jours)", "1 year (365 days)").to_string()
+    } else {
+        tr!(l, "{days} jours", "{days} days")
+    }
+}
+
+/// The `<option>`s of the lifetimes of a key, `selected` ticked (the default when it is not one of them).
+fn key_days_options(l: Lang, selected: i64) -> String {
+    let selected = if KEY_DAYS.contains(&selected) {
+        selected
+    } else {
+        KEY_DAYS_DEFAULT
+    };
+    KEY_DAYS
+        .iter()
+        .map(|d| {
+            format!(
+                "<option value={d}{}>{}</option>",
+                if *d == selected { " selected" } else { "" },
+                key_days_label(l, *d)
+            )
+        })
+        .collect()
+}
+
+/// The lifetime a form asks for: `default` when it does not say, an error when it is not one of the offered ones.
+fn key_days_from_form(l: Lang, f: &HashMap<String, String>, default: i64) -> Result<i64, String> {
+    match f.get("days").map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        None => Ok(default),
+        Some(d) => d
+            .parse::<i64>()
+            .ok()
+            .filter(|d| KEY_DAYS.contains(d))
+            .ok_or_else(|| l.t("Durée de validité inconnue.", "Unknown lifetime.").to_string()),
+    }
+}
+
+/// A key warns this long before it expires.
+const KEY_WARN: i64 = 14 * 86_400;
+
+/// For the connection of a key: when it expires (a warning under 14 days, and once expired), and the button to renew it
+/// with the same value.
+fn key_block(app: &App, l: Lang, c: &Connection) -> String {
+    let Some(expires) = app.store.key_expires(&c.id) else {
+        return String::new();
+    };
+    let left = expires - now();
+    let (state, warn) = if left <= 0 {
+        (
+            format!(
+                "<span class=bad>{}</span> <span class=\"badge bad\">{}</span>",
+                tr!(l, "Expirée le {}", "Expired on {}", datetime(expires)),
+                l.t("Expirée", "Expired")
+            ),
+            true,
+        )
+    } else {
+        let days = (left + 86_399) / 86_400;
+        let text = tr!(l, "{} (dans {} jours)", "{} (in {} days)", datetime(expires), days);
+        if left < KEY_WARN {
+            (
+                format!(
+                    "<span class=bad>{text}</span> <span class=\"badge bad\">{}</span>",
+                    l.t("Expire bientôt", "Expires soon")
+                ),
+                true,
+            )
+        } else {
+            (text, false)
+        }
+    };
+    let id = html_escape(&c.id);
+    format!(
+        "<dl class=facts><dt>{}</dt><dd>{state}</dd></dl>\
+         <form method=post action=connections/renew><input type=hidden name=id value=\"{id}\">\
+         <label for=\"d-{id}\">{}</label><select id=\"d-{id}\" name=days>{}</select>\
+         <div class=actions><button{}>{}</button></div>\
+         <p class=hint>{}</p></form>",
+        l.t("Expire le", "Expires on"),
+        l.t("Durée de validité", "Lifetime"),
+        key_days_options(l, c.key_days),
+        if warn { "" } else { " class=plain" },
+        l.t("Renouveler", "Renew"),
+        l.t(
+            "Repousse l'expiration de cette même clé à partir d'aujourd'hui. La valeur de la clé ne change pas : l'outil qui l'utilise n'a rien à reconfigurer.",
+            "Pushes the expiry of this same key back, counting from today. The value of the key does not change: the tool that uses it has nothing to reconfigure.",
+        )
+    )
 }
 
 fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
@@ -767,7 +863,7 @@ fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
     format!(
         "<section class=card><div class=head><div><div class=title>{}{badge}</div><div class=addr>{}{owner}</div></div>\
          <form method=post action=connections/revoke><input type=hidden name=id value=\"{id}\"><button class=\"plain danger\">{}</button></form></div>\
-         <dl class=facts><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>\
+         <dl class=facts><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd><code>{}</code></dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>{}\
          <details class=adv><summary>{}</summary><form method=post action=connections/update><input type=hidden name=id value=\"{id}\">\
          <label for=\"n-{id}\">{}</label><input type=text id=\"n-{id}\" name=label maxlength=60 value=\"{}\" placeholder=\"{}\">{}\
          <div class=actions><button>{}</button></div></form></details>{}</section>",
@@ -782,6 +878,7 @@ fn connection_card(app: &App, l: Lang, person: &str, c: &Connection) -> String {
         datetime(approved),
         l.t("Dernière utilisation", "Last used"),
         ago(l, c.last_used),
+        key_block(app, l, c),
         l.t("Renommer et modifier les droits", "Rename and change rights"),
         l.t("Nom de la connexion", "Connection name"),
         html_escape(&c.label),
@@ -893,6 +990,7 @@ fn absolute(html: &str, prefix: &str) -> String {
         "connect/paste",
         "connections/revoke",
         "connections/update",
+        "connections/renew",
         "keys/create",
         "invite",
     ] {
@@ -1674,6 +1772,40 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 _ => err(l.t("Connexion inconnue.", "Unknown connection.")),
             }
         }
+        "/connections/renew" => {
+            // The same access as the other actions on a connection: its owner, or an administrator.
+            let Some(c) = app
+                .store
+                .connections_of(&person, app.is_admin(&person))
+                .into_iter()
+                .find(|c| c.id == id)
+            else {
+                return err(l.t("Connexion inconnue.", "Unknown connection."));
+            };
+            if !c.is_key() {
+                return err(l.t(
+                    "Seule une clé d'accès se renouvelle : un assistant connecté se reconnecte de lui-même.",
+                    "Only an access key is renewed: a connected assistant signs in again by itself.",
+                ));
+            }
+            let days = match key_days_from_form(l, &f, if c.key_days > 0 { c.key_days } else { KEY_DAYS_DEFAULT }) {
+                Ok(d) => d,
+                Err(e) => return err(&e),
+            };
+            match app.store.renew_key(&c.id, &person, app.is_admin(&person), days) {
+                Ok(Some(until)) => back_kind(
+                    req,
+                    &tr!(
+                        l,
+                        "Clé renouvelée jusqu'au {}. Sa valeur n'a pas changé.",
+                        "Key renewed until {}. Its value has not changed.",
+                        datetime(until)
+                    ),
+                    "ok",
+                ),
+                _ => err(l.t("Connexion inconnue.", "Unknown connection.")),
+            }
+        }
         "/invite" => match app.store.invite_create(&person) {
             Ok(Some(code)) => {
                 let shown = format!("{}-{}", &code[..5], &code[5..]);
@@ -1703,7 +1835,11 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                 Ok(r) => r,
                 Err(e) => return err(&e),
             };
-            match app.store.issue_key(&person, name, rights) {
+            let days = match key_days_from_form(l, &f, KEY_DAYS_DEFAULT) {
+                Ok(d) => d,
+                Err(e) => return err(&e),
+            };
+            match app.store.issue_key(&person, name, rights, days) {
                 Ok(k) => dashboard(
                     app,
                     req,
@@ -1711,9 +1847,11 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                     &Banner::extra(secret_box(
                         &tr!(l, "Clé « {name} »", "Key “{name}”"),
                         &k,
-                        l.t(
-                            "Affichée une seule fois. Envoyez-la en Authorization: Bearer <clé> à /mcp (ou /mcp/<votre nom>).",
-                            "Shown only now. Send it as Authorization: Bearer <key> to /mcp (or /mcp/<your name>).",
+                        &tr!(
+                            l,
+                            "Affichée une seule fois. Valable {days} jours, jusqu'au {until} : le bouton Renouveler de la page la repousse sans changer la clé. Envoyez-la en Authorization: Bearer <clé> à /mcp (ou /mcp/<votre nom>).",
+                            "Shown only now. Good for {days} days, until {until}: the Renew button on the page pushes that back without changing the key. Send it as Authorization: Bearer <key> to /mcp (or /mcp/<your name>).",
+                            until = datetime(now() + days * 86_400)
                         ),
                     )),
                 ),
@@ -3147,5 +3285,235 @@ mod tests {
         let mut r = req("POST", "/invite", "", ann());
         r.headers.clear();
         assert_eq!(handle(&a, &r).status, 403);
+    }
+    // ---- access keys: lifetime, expiry date, renewal ----
+
+    fn make_key(a: &App, who: Origin, form: &str) -> (String, Resp) {
+        let r = handle(a, &req("POST", "/keys/create", form, who));
+        let key = body(&r)
+            .split("<span class=code>")
+            .nth(1)
+            .and_then(|t| t.split('<').next())
+            .unwrap_or("")
+            .to_string();
+        (key, r)
+    }
+
+    const KEY_FORM: &str = "name=script&level=full&area_mail=1&area_calendar=1&area_contacts=1&all=1";
+
+    #[test]
+    fn the_key_form_offers_30_90_180_and_365_days_with_180_chosen_in_both_languages() {
+        let a = app();
+        for (lang, labels, label) in [
+            (
+                "",
+                ["30 jours", "90 jours", "180 jours", "1 an (365 jours)"],
+                "Durée de validité",
+            ),
+            (
+                "en",
+                ["30 days", "90 days", "180 days", "1 year (365 days)"],
+                "Lifetime",
+            ),
+        ] {
+            let html = body(&handle(&a, &req_in(lang, "GET", "/", "", ann())));
+            let form = html.split("name=days").nth(1).expect("the lifetime of the key");
+            let select = form.split("</select>").next().expect("select");
+            assert!(html.contains(label), "{lang}");
+            for (value, text) in [30, 90, 180, 365].iter().zip(labels) {
+                assert!(
+                    select.contains(&format!("<option value={value}")) && select.contains(text),
+                    "{lang} {value}"
+                );
+            }
+            assert!(
+                select.contains("<option value=180 selected>"),
+                "{lang}: 180 days by default"
+            );
+            assert_eq!(select.matches(" selected").count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_key_made_with_each_lifetime_expires_then_and_a_bad_lifetime_makes_no_key() {
+        let a = app();
+        for days in [30, 90, 180, 365] {
+            let (key, _) = make_key(&a, ann(), &format!("{KEY_FORM}&days={days}"));
+            let c = a.store.authenticate(&key).expect("valid");
+            let left = a.store.key_expires(&c.id).expect("expiry") - now();
+            assert!((left - days * 86_400).abs() <= 5, "{days}");
+        }
+        // No lifetime in the form (an old page): the default, 180 days.
+        let (key, _) = make_key(&a, ann(), KEY_FORM);
+        let c = a.store.authenticate(&key).expect("valid");
+        assert!((a.store.key_expires(&c.id).expect("expiry") - now() - 180 * 86_400).abs() <= 5);
+        let n = a.store.connections_of("ann", false).len();
+        for bad in ["45", "0", "-5", "999", "abc"] {
+            let (key, r) = make_key(&a, ann(), &format!("{KEY_FORM}&days={bad}"));
+            assert!(key.is_empty(), "{bad}");
+            assert_eq!(r.status, 302, "{bad}");
+            assert!(
+                crate::util::percent_decode(&location(&r)).contains("Durée de validité inconnue"),
+                "{bad}"
+            );
+        }
+        assert_eq!(a.store.connections_of("ann", false).len(), n, "no key was made");
+    }
+
+    #[test]
+    fn the_page_shows_the_expiry_of_a_key_warns_under_14_days_and_keeps_an_expired_key_to_renew() {
+        let a = app();
+        let (key, r) = make_key(&a, ann(), &format!("{KEY_FORM}&days=90"));
+        // The page that shows the key says until when it is good.
+        let shown = body(&r);
+        assert!(
+            shown.contains("Valable 90 jours, jusqu&#39;au") || shown.contains("Valable 90 jours, jusqu'au"),
+            "{shown}"
+        );
+        let id = a.store.authenticate(&key).expect("valid").id;
+        let exp = a.store.key_expires(&id).expect("expiry");
+        let when = chrono::DateTime::from_timestamp(exp, 0)
+            .expect("t")
+            .format("%Y-%m-%d %H:%M UTC")
+            .to_string();
+        // Far from the expiry: the date and the number of days, no warning.
+        let html = page(&a, "ann");
+        assert!(
+            html.contains("Expire le") && html.contains(&when) && html.contains("dans 90 jours"),
+            "{html}"
+        );
+        assert!(!html.contains("Expire bientôt") && !html.contains(">Expirée<"));
+        assert!(html.contains("action=\"/connections/renew\"") || html.contains("action=connections/renew"));
+        assert!(html.contains("Renouveler"));
+        // The English page, same facts.
+        let en = page_en(&a);
+        assert!(en.contains("Expires on") && en.contains(&when) && en.contains("in 90 days") && en.contains("Renew"));
+        // Under 14 days: the warning, in both languages.
+        a.store.set_key_expiry_for_test(&id, now() + 13 * 86_400);
+        assert!(page(&a, "ann").contains("Expire bientôt") && page_en(&a).contains("Expires soon"));
+        a.store.set_key_expiry_for_test(&id, now() + 15 * 86_400);
+        assert!(!page(&a, "ann").contains("Expire bientôt"));
+        // Expired: refused, but the connection is on the page, marked, with its Renew button and its Revoke button.
+        a.store.set_key_expiry_for_test(&id, now() - 60);
+        assert!(a.store.authenticate(&key).is_none());
+        let html = page(&a, "ann");
+        assert!(
+            html.contains("Expirée le")
+                && html.contains(">Expirée<")
+                && html.contains("Renouveler")
+                && html.contains("Révoquer")
+        );
+        let en = page_en(&a);
+        assert!(en.contains("Expired on") && en.contains(">Expired<") && en.contains("Renew") && en.contains("Revoke"));
+        assert!(html.contains(&format!("value=\"{id}\"")));
+    }
+
+    #[test]
+    fn renewing_a_key_pushes_back_the_expiry_of_the_same_key_which_works_before_and_after() {
+        let a = app();
+        let (key, _) = make_key(&a, ann(), &format!("{KEY_FORM}&days=30"));
+        let id = a.store.authenticate(&key).expect("works before").id;
+        let before = a.store.key_expires(&id).expect("expiry");
+        // The lifetime chosen on the card is the new one, counted from today.
+        let r = handle(
+            &a,
+            &req("POST", "/connections/renew", &format!("id={id}&days=365"), ann()),
+        );
+        assert_eq!(r.status, 302);
+        assert!(
+            crate::util::percent_decode(&location(&r)).contains("Clé renouvelée jusqu'au"),
+            "{}",
+            location(&r)
+        );
+        let after = a.store.key_expires(&id).expect("expiry");
+        assert!(after > before && (after - now() - 365 * 86_400).abs() <= 5);
+        assert_eq!(
+            a.store.authenticate(&key).expect("works after").id,
+            id,
+            "the same value of the key"
+        );
+        // English message; no lifetime in the form: the one of the key.
+        let r = handle(
+            &a,
+            &req_in("en", "POST", "/connections/renew", &format!("id={id}"), ann()),
+        );
+        assert!(
+            crate::util::percent_decode(&location(&r)).contains("Key renewed until"),
+            "{}",
+            location(&r)
+        );
+        // An expired key comes back by the same action.
+        a.store.set_key_expiry_for_test(&id, now() - 5);
+        assert!(a.store.authenticate(&key).is_none());
+        handle(
+            &a,
+            &req("POST", "/connections/renew", &format!("id={id}&days=90"), ann()),
+        );
+        assert!(a.store.authenticate(&key).is_some());
+        // An unknown lifetime changes nothing.
+        let at = a.store.key_expires(&id);
+        let r = handle(
+            &a,
+            &req("POST", "/connections/renew", &format!("id={id}&days=45"), ann()),
+        );
+        assert!(crate::util::percent_decode(&location(&r)).contains("Durée de validité inconnue"));
+        assert_eq!(a.store.key_expires(&id), at);
+    }
+
+    #[test]
+    fn renewing_is_refused_to_another_person_to_a_cross_site_request_and_for_a_connection_that_is_not_a_key() {
+        let a = app();
+        let (key, _) = make_key(&a, ann(), &format!("{KEY_FORM}&days=30"));
+        let id = a.store.authenticate(&key).expect("works").id;
+        let at = a.store.key_expires(&id);
+        // Bob is not an administrator: Ann's key is unknown to him, and nothing changes.
+        let bob = Origin::Ingress(Some("bob".into()));
+        let r = handle(
+            &a,
+            &req("POST", "/connections/renew", &format!("id={id}&days=365"), bob),
+        );
+        assert!(
+            crate::util::percent_decode(&location(&r)).contains("Connexion inconnue"),
+            "{}",
+            location(&r)
+        );
+        assert_eq!(a.store.key_expires(&id), at);
+        // A request that did not come from the page.
+        let mut cross = req("POST", "/connections/renew", &format!("id={id}&days=365"), ann());
+        cross.headers.insert("sec-fetch-site".into(), "cross-site".into());
+        assert_eq!(handle(&a, &cross).status, 403);
+        assert_eq!(a.store.key_expires(&id), at);
+        // The public address never reaches the page.
+        let public = req(
+            "POST",
+            "/connections/renew",
+            &format!("id={id}&days=365"),
+            Origin::Public,
+        );
+        assert_eq!(handle(&a, &public).status, 404);
+        assert_eq!(a.store.key_expires(&id), at);
+        // A connection of an assistant that signed in is not renewed.
+        let cid = a.store.register_client("Claude", vec![]).expect("client");
+        a.store.issue("ann", &cid, Rights::all()).expect("issue");
+        let other = a
+            .store
+            .connections_of("ann", false)
+            .into_iter()
+            .find(|c| !c.is_key())
+            .expect("c");
+        let r = handle(
+            &a,
+            &req("POST", "/connections/renew", &format!("id={}&days=90", other.id), ann()),
+        );
+        assert!(
+            crate::util::percent_decode(&location(&r)).contains("Seule une clé"),
+            "{}",
+            location(&r)
+        );
+        // The form of the page keeps the prefix under Home Assistant ingress.
+        let mut g = req("GET", "/", "", ann());
+        g.headers
+            .insert("x-ingress-path".into(), "/api/hassio_ingress/TOKEN".into());
+        assert!(body(&handle(&a, &g)).contains("action=\"/api/hassio_ingress/TOKEN/connections/renew\""));
     }
 }

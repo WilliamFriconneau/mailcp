@@ -628,7 +628,7 @@ mod tests {
     fn an_upload_answers_with_an_id_and_keeps_the_file_under_it() {
         let dir = temp();
         let app = app_in(&dir);
-        let token = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let token = app.store.issue_key("ann", "k", Rights::all(), 180).expect("key");
         let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         let r = upload(&app, "/mcp/ann/attachments", Some(&token), "Report 1.pdf", &data);
         assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
@@ -671,7 +671,7 @@ mod tests {
     fn a_missing_or_wrong_token_is_refused_like_on_the_mcp_endpoint() {
         let dir = temp();
         let app = app_in(&dir);
-        let token = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let token = app.store.issue_key("ann", "k", Rights::all(), 180).expect("key");
         for t in [None, Some("not-a-token")] {
             let r = upload(&app, "/mcp/ann/attachments", t, "a.txt", b"x");
             assert_eq!(r.status, 401);
@@ -686,7 +686,7 @@ mod tests {
             read_only: true,
             ..Rights::all()
         };
-        let ro = app.store.issue_key("ann", "ro", ro).expect("key");
+        let ro = app.store.issue_key("ann", "ro", ro, 180).expect("key");
         assert_eq!(
             upload(&app, "/mcp/ann/attachments", Some(&ro), "a.txt", b"x").status,
             403
@@ -702,7 +702,7 @@ mod tests {
     fn an_upload_through_the_public_funnel_address_is_refused_even_with_a_good_token() {
         let dir = temp();
         let app = app_in(&dir);
-        let token = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let token = app.store.issue_key("ann", "k", Rights::all(), 180).expect("key");
         let body = multipart("XbX", "file", "a.txt", b"x");
         let req = post(
             "/mcp/ann/attachments",
@@ -783,7 +783,7 @@ mod tests {
     fn more_than_25_mb_is_refused_with_413_and_nothing_is_kept() {
         let dir = temp();
         let app = app_in(&dir);
-        let token = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let token = app.store.issue_key("ann", "k", Rights::all(), 180).expect("key");
         let big = vec![7u8; MAX_FILE + 1];
         let r = upload(&app, "/mcp/ann/attachments", Some(&token), "big.bin", &big);
         assert_eq!(r.status, 413);
@@ -799,7 +799,7 @@ mod tests {
     fn a_body_without_a_file_is_refused() {
         let dir = temp();
         let app = app_in(&dir);
-        let token = app.store.issue_key("ann", "k", Rights::all()).expect("key");
+        let token = app.store.issue_key("ann", "k", Rights::all(), 180).expect("key");
         let body = multipart("XbX", "other", "a.txt", b"x");
         let r = crate::app::route(
             &app,

@@ -747,6 +747,26 @@ def non_google_notes_scenario(call, check, imaps, ctx):
           "the Claude mails of a non-Google mailbox are still listed", text[:300])
 
 
+def keys_scenario(ing, mcp, key):
+    """The key made above expires (180 days by default), the page shows when, and Renew keeps the same key working."""
+    import re
+    hdr = {"X-Remote-User-Name": "ann", "Origin": ing, "Sec-Fetch-Site": "same-origin"}
+    page = urllib.request.urlopen(urllib.request.Request(f"{ing}/", headers=hdr), timeout=20).read().decode()
+    check("Expire le" in page and "dans 180 jours" in page, "the page shows the expiry date of the key (180 days by default)")
+    check('<option value=180 selected>' in page, "the key form offers 180 days by default")
+    m = re.search(r'name=id value="(key-ann-e2e[^"]*)"', page)
+    check(m is not None, "the key is listed on the page")
+    if not m:
+        return
+    r = urllib.request.Request(f"{ing}/connections/renew", method="POST",
+                               headers={**hdr, "Content-Type": "application/x-www-form-urlencoded"},
+                               data=urllib.parse.urlencode({"id": m.group(1), "days": "365"}).encode())
+    after = urllib.request.urlopen(r, timeout=20).read().decode()
+    check("Clé renouvelée jusqu&#39;au" in after or "Clé renouvelée jusqu'au" in after, "Renew answers with the new date")
+    check("dans 365 jours" in after, "the page shows 365 days after the renewal")
+    check(len(mcp.rpc("tools/list")["result"]["tools"]) > 0, "the same key still works after the renewal")
+
+
 def backups_scenario(args, work):
     """The safety copies kept before the changes and deletions above are sealed, and `backup-show` reads them."""
     root = os.path.join(work, "data", "backups")
@@ -1071,6 +1091,7 @@ def main():
             for t in tools:
                 print(t["name"], json.dumps(t["inputSchema"]["properties"] and {k: v.get("type") for k, v in t["inputSchema"]["properties"].items()}), t["inputSchema"].get("required"))
             return
+        keys_scenario(ing, mcp, key)
         ann = imap_box(imaps, ctx, "ann@example.com")
         bob = imap_box(imaps, ctx, "bob@example.com")
         called = set()

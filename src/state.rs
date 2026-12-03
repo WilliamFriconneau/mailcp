@@ -11,6 +11,13 @@ use std::sync::Mutex;
 
 pub const ACCESS_TTL: i64 = 3600;
 pub const REFRESH_TTL: i64 = 90 * 86_400;
+/// The lifetimes, in days, offered for an access key; the default is the third.
+pub const KEY_DAYS: [i64; 4] = [30, 90, 180, 365];
+pub const KEY_DAYS_DEFAULT: i64 = 180;
+/// The `client_id` of the connection of an access key.
+pub const KEY_CLIENT: &str = "key";
+/// A key made before keys expired holds a token that lasts "forever": anything past this is such a token.
+const NEVER: i64 = i64::MAX / 4;
 pub const CODE_TTL: i64 = 300;
 pub const INVITE_TTL: i64 = 3600;
 const MAX_CLIENTS: usize = 200;
@@ -254,6 +261,17 @@ pub struct Connection {
     /// A name the owner gave it; the name of the client when empty.
     #[serde(default)]
     pub label: String,
+    /// For an access key: the lifetime, in days, chosen when it was made or last renewed (offered again when it is
+    /// renewed). 0 for any other connection.
+    #[serde(default)]
+    pub key_days: i64,
+}
+
+impl Connection {
+    /// Whether this is the connection of an access key (a key made on the page) and not of an assistant that signed in.
+    pub fn is_key(&self) -> bool {
+        self.client_id == KEY_CLIENT
+    }
 }
 
 /// One line of the journal of a connection: a tool call or an exchange of tokens. Never a mail, an argument or a secret:
@@ -460,6 +478,16 @@ impl Store {
                 }
             }
             key = Some(k);
+            // A key made before keys expired (a token that lasts forever) now lasts 180 days from this start; it has to be
+            // renewed once on the page before then, and the value of the key does not change.
+            let t = now();
+            for k in data.access.values_mut().filter(|k| k.expires >= NEVER) {
+                if let Some(c) = data.connections.get_mut(&k.conn).filter(|c| c.is_key()) {
+                    k.expires = t + KEY_DAYS_DEFAULT * 86_400;
+                    c.key_days = KEY_DAYS_DEFAULT;
+                    migrate = true;
+                }
+            }
             // A line older than 30 days is dropped at the start; the file is rewritten without it.
             migrate |= prune_journal(&mut data, now()) > 0;
         }
@@ -734,6 +762,7 @@ impl Store {
                     last_used: t,
                     approved: t,
                     label: existing.map(|e| e.1).unwrap_or_default(),
+                    key_days: 0,
                 },
             );
             // A new approval replaces the tokens of the same connection.
@@ -743,9 +772,13 @@ impl Store {
         })
     }
 
-    /// A key for a tool that does not sign in (a script, a local assistant): a connection with a token that does
-    /// not expire, shown once. It is revoked like any other connection.
-    pub fn issue_key(&self, person: &str, name: &str, rights: Rights) -> Res<String> {
+    /// A key for a tool that does not sign in (a script, a local assistant): a connection with a token that lasts `days`
+    /// (one of `KEY_DAYS`), shown once. The page can renew it, with the same value, and it is revoked like any other
+    /// connection. Once expired it is refused like any expired token, and its connection stays to be renewed or revoked.
+    pub fn issue_key(&self, person: &str, name: &str, rights: Rights, days: i64) -> Res<String> {
+        if !KEY_DAYS.contains(&days) {
+            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})"));
+        }
         self.write(|d| {
             let t = now();
             let base = format!("key-{}-{}", slug(person), slug(name));
@@ -758,13 +791,14 @@ impl Store {
                 Connection {
                     id: id.clone(),
                     person: person.to_string(),
-                    client_id: "key".into(),
+                    client_id: KEY_CLIENT.into(),
                     client_name: format!("Key: {}", util::clean_name(name, 60)),
                     rights,
                     created: t,
                     last_used: 0,
                     approved: t,
                     label: String::new(),
+                    key_days: days,
                 },
             );
             let k = util::token();
@@ -772,16 +806,67 @@ impl Store {
                 sha256_hex(&k),
                 Token {
                     conn: id,
-                    expires: i64::MAX / 2,
+                    expires: t + days * 86_400,
                 },
             );
             k
         })
     }
 
+    /// Moves the expiry of the key of a connection, to test an expired key or one that is about to expire.
+    #[cfg(test)]
+    pub fn set_key_expiry_for_test(&self, conn_id: &str, expires: i64) {
+        let mut d = self.lock();
+        for k in d.access.values_mut().filter(|k| k.conn == conn_id) {
+            k.expires = expires;
+        }
+    }
+
+    /// When the key of this connection expires (none for a connection that is not a key).
+    pub fn key_expires(&self, conn_id: &str) -> Option<i64> {
+        let d = self.lock();
+        if !d.connections.get(conn_id)?.is_key() {
+            return None;
+        }
+        d.access.values().find(|k| k.conn == conn_id).map(|k| k.expires)
+    }
+
+    /// Pushes the expiry of a key to `days` from now (one of `KEY_DAYS`). The value of the key does not change. Only the
+    /// owner of the connection, or an administrator (`all`), may; `None` when there is no such key for this person.
+    /// Returns the new expiry.
+    pub fn renew_key(&self, conn_id: &str, person: &str, all: bool, days: i64) -> Res<Option<i64>> {
+        if !KEY_DAYS.contains(&days) {
+            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})"));
+        }
+        self.write(|d| {
+            let c = d.connections.get_mut(conn_id)?;
+            if !c.is_key() || !(all || c.person == person) {
+                return None;
+            }
+            let expires = now() + days * 86_400;
+            let mut found = false;
+            for k in d.access.values_mut().filter(|k| k.conn == conn_id) {
+                k.expires = expires;
+                found = true;
+            }
+            if !found {
+                return None;
+            }
+            c.key_days = days;
+            Some(expires)
+        })
+    }
+
     fn mint(d: &mut Data, conn: &str) -> (String, String) {
         let t = now();
-        d.access.retain(|_, k| k.expires > t);
+        // An expired token is dropped, except that of an access key: it stays so that the key can be renewed.
+        let keep: Vec<String> = d
+            .connections
+            .values()
+            .filter(|c| c.is_key())
+            .map(|c| c.id.clone())
+            .collect();
+        d.access.retain(|_, k| k.expires > t || keep.contains(&k.conn));
         d.refresh.retain(|_, k| k.expires > t);
         let (a, r) = (util::token(), util::token());
         d.access.insert(
@@ -1491,7 +1576,7 @@ mod tests {
         plain.id = "work".into();
         plain.password = "work-password-fake".into();
         s.put_account(plain).expect("put");
-        let conn = s.issue_key("ann", "k", Rights::all()).expect("key");
+        let conn = s.issue_key("ann", "k", Rights::all(), 180).expect("key");
         drop(s);
         let old_key = std::fs::read(&newkey).expect("key");
         std::fs::remove_file(&newkey).expect("lost");
@@ -1633,5 +1718,141 @@ mod tests {
             s.record_call(line("c1", t - i, "call"));
         }
         assert_eq!(s.lock().audit["c1"].len(), AUDIT_MAX);
+    }
+    // ---- access keys expire ----
+
+    fn near(a: i64, b: i64) -> bool {
+        (a - b).abs() <= 5
+    }
+
+    #[test]
+    fn a_key_lasts_the_chosen_number_of_days_and_only_those_are_offered() {
+        let s = Store::open(None).expect("store");
+        for days in KEY_DAYS {
+            let k = s
+                .issue_key("ann", &format!("k{days}"), Rights::all(), days)
+                .expect("key");
+            let c = s.authenticate(&k).expect("valid");
+            assert!(c.is_key() && c.key_days == days);
+            let exp = s.key_expires(&c.id).expect("expiry");
+            assert!(near(exp, now() + days * 86_400), "{days}");
+        }
+        assert_eq!(KEY_DAYS, [30, 90, 180, 365]);
+        assert_eq!(KEY_DAYS_DEFAULT, 180);
+        for bad in [0, -1, 7, 45, 366, i64::MAX] {
+            assert!(s.issue_key("ann", "bad", Rights::all(), bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            s.connections_of("ann", false).len(),
+            4,
+            "a refused duration makes nothing"
+        );
+        // Not a key: no expiry to show.
+        let cid = s.register_client("Claude", vec![]).expect("client");
+        s.issue("ann", &cid, Rights::all()).expect("issue");
+        let signed = s
+            .connections_of("ann", false)
+            .into_iter()
+            .find(|c| !c.is_key())
+            .expect("conn");
+        assert_eq!(s.key_expires(&signed.id), None);
+    }
+
+    #[test]
+    fn an_expired_key_is_refused_but_its_connection_stays_and_a_renewal_brings_the_same_key_back() {
+        let s = Store::open(None).expect("store");
+        let key = s.issue_key("ann", "script", Rights::all(), 30).expect("key");
+        let id = s.authenticate(&key).expect("works").id;
+        let before = s.key_expires(&id).expect("expiry");
+        s.set_key_expiry_for_test(&id, now() - 10);
+        assert!(
+            s.authenticate(&key).is_none(),
+            "an expired key is refused like any expired token"
+        );
+        // The connection is still there to be renewed or revoked, and other sign-ins do not sweep its token away.
+        assert!(s.connections_of("ann", false).iter().any(|c| c.id == id));
+        let cid = s.register_client("Claude", vec![]).expect("client");
+        s.issue("ann", &cid, Rights::all()).expect("issue");
+        let (_, r) = s.issue("ann", &cid, Rights::all()).expect("issue again");
+        assert!(s.refresh(&r, &cid).expect("refresh").is_some());
+        assert!(s.authenticate(&key).is_none() && s.key_expires(&id).is_some());
+        // Renewed: the very same value works again, with the lifetime chosen, counted from now.
+        let until = s.renew_key(&id, "ann", false, 365).expect("renew").expect("found");
+        assert!(near(until, now() + 365 * 86_400) && until > before);
+        assert_eq!(s.key_expires(&id), Some(until));
+        assert_eq!(s.authenticate(&key).expect("works again").id, id);
+        assert_eq!(
+            s.connections_of("ann", false)
+                .iter()
+                .find(|c| c.id == id)
+                .expect("c")
+                .key_days,
+            365
+        );
+    }
+
+    #[test]
+    fn a_key_is_renewed_by_its_owner_or_an_administrator_only_and_for_an_offered_lifetime() {
+        let s = Store::open(None).expect("store");
+        let key = s.issue_key("ann", "script", Rights::all(), 90).expect("key");
+        let id = s.authenticate(&key).expect("works").id;
+        let at = s.key_expires(&id).expect("expiry");
+        assert_eq!(
+            s.renew_key(&id, "bob", false, 365).expect("refused"),
+            None,
+            "another person"
+        );
+        assert_eq!(s.key_expires(&id), Some(at));
+        assert!(s.renew_key(&id, "ann", false, 45).is_err(), "not an offered lifetime");
+        assert_eq!(s.renew_key("no-such", "ann", false, 90).expect("none"), None);
+        assert!(s.renew_key(&id, "root", true, 365).expect("admin").is_some());
+        // The connection of an assistant that signed in is not a key and is not renewed.
+        let cid = s.register_client("Claude", vec![]).expect("client");
+        s.issue("ann", &cid, Rights::all()).expect("issue");
+        let other = s
+            .connections_of("ann", false)
+            .into_iter()
+            .find(|c| !c.is_key())
+            .expect("c");
+        assert_eq!(s.renew_key(&other.id, "ann", false, 90).expect("none"), None);
+    }
+
+    #[test]
+    fn a_key_without_expiry_from_the_current_version_gets_180_days_once_and_keeps_its_value() {
+        let dir = temp("keys-migrate");
+        let t = now();
+        let hash = sha256_hex("key-value-fake");
+        // A state as the current version writes it: the key has a token that lasts "forever", the connection has no
+        // `key_days`; an assistant that signed in has its own tokens, which must stay as they are.
+        let raw = serde_json::json!({
+            "accounts": [], "clients": {}, "codes": {}, "invites": {},
+            "connections": {
+                "key-ann-script": {"id": "key-ann-script", "person": "ann", "client_id": "key", "client_name": "Key: script",
+                    "rights": {"areas": ["mail"], "read_only": false}, "created": t - 1000, "last_used": 0, "approved": t - 1000},
+                "ann-mcp": {"id": "ann-mcp", "person": "ann", "client_id": "mcp_x", "client_name": "Claude",
+                    "rights": {"areas": ["mail"], "read_only": false}, "created": t - 1000}
+            },
+            "access": {hash.clone(): {"conn": "key-ann-script", "expires": i64::MAX / 2},
+                       "othertoken": {"conn": "ann-mcp", "expires": t + 1800}},
+            "refresh": {"refreshhash": {"conn": "ann-mcp", "expires": t + 80 * 86_400}}
+        });
+        std::fs::write(dir.join("state.json"), raw.to_string()).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("the current format loads");
+        let c = s.authenticate("key-value-fake").expect("the same key still works");
+        assert_eq!((c.id.as_str(), c.key_days), ("key-ann-script", 180));
+        let exp = s.key_expires("key-ann-script").expect("expiry");
+        assert!(near(exp, t + 180 * 86_400), "{exp}");
+        assert_eq!(s.key_expires("ann-mcp"), None);
+        drop(s);
+        // Written to the file, and not pushed again by the next start.
+        let again = Store::open(Some(dir.clone())).expect("again");
+        assert_eq!(again.key_expires("key-ann-script"), Some(exp));
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!file.contains(&(i64::MAX / 2).to_string()));
+        assert!(
+            file.contains("othertoken") && file.contains("refreshhash"),
+            "OAuth tokens are untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
