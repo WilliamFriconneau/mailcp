@@ -606,7 +606,9 @@ const RELATION_TYPES: [&str; 25] = [
     "grandparent",
 ];
 
-/// The `relations` of a call as RELATED lines. Each item: `type` and either `name` (text) or `uid` (a uid or a URI).
+/// The `relations` of a call as X-RELATED lines. Each item: `type` and either `name` (text) or `uid` (a uid or a URI).
+/// X-RELATED, not RELATED: mailbox.org (Open-Xchange) drops the standard RELATED property when it stores a card,
+/// but keeps X- properties; the reader takes both, so a card from another server still shows its relations.
 fn relation_lines(items: &Value) -> Res<Vec<String>> {
     let list = items
         .as_array()
@@ -631,9 +633,9 @@ fn relation_lines(items: &Value) -> Res<Vec<String>> {
             .filter(|s| !s.is_empty());
         let uid = it["uid"].as_str().map(str::trim).filter(|s| !s.is_empty());
         match (name, uid) {
-            (Some(n), None) => out.push(format!("RELATED;TYPE={kind};VALUE=text:{}", escape_text(n))),
-            (None, Some(u)) if u.contains(':') => out.push(format!("RELATED;TYPE={kind}:{u}")),
-            (None, Some(u)) => out.push(format!("RELATED;TYPE={kind}:urn:uuid:{u}")),
+            (Some(n), None) => out.push(format!("X-RELATED;TYPE={kind};VALUE=text:{}", escape_text(n))),
+            (None, Some(u)) if u.contains(':') => out.push(format!("X-RELATED;TYPE={kind}:{u}")),
+            (None, Some(u)) => out.push(format!("X-RELATED;TYPE={kind}:urn:uuid:{u}")),
             _ => return Err(format!("the {kind} relation needs exactly one of `name` or `uid`")),
         }
     }
@@ -823,7 +825,7 @@ fn update_contact(mb: &Mailbox, a: &Args) -> Res<Value> {
         changed.push("birthday");
     }
     if let Some(r) = a.value("relations") {
-        lines = without(lines, &["RELATED"]);
+        lines = without(lines, &["RELATED", "X-RELATED"]);
         add.extend(relation_lines(r)?);
         changed.push("relations");
     }
@@ -994,9 +996,9 @@ mod tests {
             {"type": "friend", "uid": "https://example.com/c/9"}
         ]))
         .expect("valid");
-        assert_eq!(lines[0], "RELATED;TYPE=spouse;VALUE=text:Bob Doe");
+        assert_eq!(lines[0], "X-RELATED;TYPE=spouse;VALUE=text:Bob Doe");
         assert!(lines[1].ends_with("Eve\\; the first"), "{}", lines[1]);
-        assert_eq!(lines[2], "RELATED;TYPE=sibling:urn:uuid:1234-abcd");
+        assert_eq!(lines[2], "X-RELATED;TYPE=sibling:urn:uuid:1234-abcd");
         let card = format!("BEGIN:VCARD\n{}\nEND:VCARD", lines.join("\n"));
         let back = relations_json(&card);
         assert_eq!(back[0], json!({"type": "spouse", "name": "Bob Doe"}));
@@ -1006,6 +1008,18 @@ mod tests {
         // A line from another client: the type is read from a list, a bare text value is a name.
         let other = "BEGIN:VCARD\nRELATED;TYPE=\"parent,kin\":Cora\nEND:VCARD";
         assert_eq!(relations_json(other), vec![json!({"type": "parent", "name": "Cora"})]);
+        // A server like mailbox.org (Open-Xchange) drops the standard RELATED lines when it stores a card but
+        // keeps the X- properties: every relation must survive that.
+        let stripped = card
+            .lines()
+            .filter(|l| !l.starts_with("RELATED"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            relations_json(&stripped),
+            back,
+            "relations must survive a server that drops RELATED"
+        );
     }
 
     #[test]

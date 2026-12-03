@@ -490,7 +490,7 @@ def extra(call, check, ann, bob, dav, imaps, smtps, ctx, dead_port):
     contact = next(c for c in (jload(call("search_contacts", text="Durand", account="home")[1]) or []) if isinstance(c, dict) and "ref" in c)
     check({"type": "spouse", "name": "Paul Durand"} in contact.get("relations", []), "search_contacts returns the spouse", contact.get("relations"))
     s, card = dav.req("GET", contact["ref"])
-    check("RELATED;TYPE=spouse;VALUE=text:Paul Durand" in card and "TYPE=child" in card, "the card on the CardDAV server holds RELATED lines", card[:400])
+    check("X-RELATED;TYPE=spouse;VALUE=text:Paul Durand" in card and "TYPE=child" in card, "the card on the CardDAV server holds X-RELATED lines (mailbox.org drops the standard RELATED)", card[:400])
     run("update_contact", ref=contact["ref"], add_relations=[{"type": "sibling", "uid": "11111111-2222-3333-4444-555555555555"}], account="home")
     err, text = run("get_contact", ref=contact["ref"], account="home")
     rel = (jload(text) or [{}, {}])[1].get("relations", [])
