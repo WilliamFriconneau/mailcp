@@ -385,6 +385,15 @@ fn prune_journal(d: &mut Data, now: i64) -> usize {
     before - (d.audit.values().map(Vec::len).sum::<usize>() + d.oauth_log.len())
 }
 
+/// Whether a line of the journal is older than 30 days, without reading the whole journal: every list is kept oldest first,
+/// so its first line is its oldest, and a line that has just been added is its last. Called at every line written; the
+/// full pass of `prune_journal` runs only when this says yes (and at the start and once a day, whatever this says).
+fn journal_has_old(d: &Data, now: i64) -> bool {
+    let oldest = now - AUDIT_KEEP;
+    let old = |v: &[AuditEntry]| v.first().is_some_and(|e| e.ts < oldest) || v.last().is_some_and(|e| e.ts < oldest);
+    d.audit.values().any(|v| old(v)) || old(&d.oauth_log)
+}
+
 pub struct Store {
     path: Option<PathBuf>,
     /// Seals the passwords and refresh tokens in the file; none for a store kept in memory.
@@ -1047,7 +1056,9 @@ impl Store {
             if v.len() > AUDIT_MAX {
                 v.drain(..v.len() - AUDIT_MAX);
             }
-            prune_journal(d, now());
+            if journal_has_old(d, now()) {
+                prune_journal(d, now());
+            }
         });
     }
 
@@ -1059,7 +1070,9 @@ impl Store {
                 let n = d.oauth_log.len() - AUDIT_MAX;
                 d.oauth_log.drain(..n);
             }
-            prune_journal(d, now());
+            if journal_has_old(d, now()) {
+                prune_journal(d, now());
+            }
         });
     }
 
@@ -1748,6 +1761,53 @@ mod tests {
         let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
         assert!(!file.contains("oauth:code") && file.contains("\"tool\": \"b\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_journal_is_scanned_only_when_its_first_or_last_line_is_old() {
+        let t = now();
+        let day = 86_400;
+        let mut d = Data::default();
+        assert!(!journal_has_old(&d, t), "an empty journal");
+        d.audit
+            .insert("c1".into(), vec![line("c1", t - 29 * day, "a"), line("c1", t, "b")]);
+        d.oauth_log = vec![line("", t - 5, "oauth:code")];
+        assert!(!journal_has_old(&d, t), "nothing older than 30 days");
+        // The oldest line of one connection among several, then the line just added, then the exchanges of tokens.
+        d.audit
+            .insert("c2".into(), vec![line("c2", t - 31 * day, "old"), line("c2", t, "new")]);
+        assert!(journal_has_old(&d, t));
+        d.audit.remove("c2");
+        d.audit.insert(
+            "c3".into(),
+            vec![line("c3", t, "new"), line("c3", t - 31 * day, "added late")],
+        );
+        assert!(journal_has_old(&d, t));
+        d.audit.remove("c3");
+        d.oauth_log.insert(0, line("", t - 31 * day, "oauth:old"));
+        assert!(journal_has_old(&d, t));
+        // Two days on, the 29 day old line of c1 has become 31 days old.
+        d.oauth_log.clear();
+        assert!(journal_has_old(&d, t + 2 * day) && !journal_has_old(&d, t));
+    }
+
+    #[test]
+    fn a_line_written_removes_the_old_lines_of_every_connection_as_before() {
+        let s = Store::open(None).expect("store");
+        let t = now();
+        let day = 86_400;
+        s.lock().audit.insert(
+            "c2".into(),
+            vec![line("c2", t - 40 * day, "old"), line("c2", t - 2 * day, "kept")],
+        );
+        s.lock().oauth_log = vec![line("", t - 35 * day, "oauth:old"), line("", t - 1, "oauth:new")];
+        // A line for ANOTHER connection: the journal of c2 and the exchanges are cleaned all the same.
+        s.record_call(line("c1", t, "now"));
+        let d = s.lock();
+        assert_eq!(d.audit["c2"].len(), 1);
+        assert_eq!(d.audit["c2"][0].tool, "kept");
+        assert_eq!(d.oauth_log.len(), 1);
+        assert_eq!(d.audit["c1"].len(), 1);
     }
 
     #[test]
