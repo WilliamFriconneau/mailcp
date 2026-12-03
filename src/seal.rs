@@ -290,6 +290,38 @@ mod tests {
     }
 
     #[test]
+    fn the_add_on_keeps_the_key_in_share_and_the_documents_say_so() {
+        let config = include_str!("../ha-addon/mailcp/config.yaml");
+        let run = include_str!("../ha-addon/mailcp/run.sh");
+        let sec = include_str!("../SECURITY.md");
+        let docs = include_str!("../ha-addon/mailcp/DOCS.md");
+        let readme = include_str!("../README.md");
+        assert!(config.contains("map:\n  - share:rw"));
+        assert!(config.contains("reset_secrets: false") && config.contains("reset_secrets: bool"));
+        assert!(run.contains("export MAILCP_KEY_FILE=/share/mailcp/state.key"));
+        for (name, t) in [("SECURITY.md", sec), ("DOCS.md", docs)] {
+            for want in [
+                "/share/mailcp/state.key",
+                "reset_secrets",
+                "full backup",
+                "Share",
+                "30 days",
+                "180",
+                "backup-show",
+                "Renew",
+            ] {
+                assert!(t.contains(want), "{name} must mention {want}");
+            }
+        }
+        assert!(docs.contains("Restore on another machine") && docs.contains("Going back"));
+        assert!(
+            readme.contains("MAILCP_KEY_FILE")
+                && readme.contains("MAILCP_RESET_SECRETS")
+                && readme.contains("backup-show")
+        );
+    }
+
+    #[test]
     fn a_secret_round_trips_and_each_seal_is_different() {
         let key = util::random_bytes::<32>();
         let a = seal(&key, "a/f", "1//refresh-token-fake").expect("seal");

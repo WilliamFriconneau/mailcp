@@ -28,25 +28,51 @@ Revoking a connection invalidates its tokens at once.
 The state file (`state.json` under the data directory, mode 0600) holds the mailbox logins and only hashes of tokens,
 codes and invitations. The **passwords and the refresh tokens of Google and Microsoft accounts are encrypted** in it
 with XChaCha20-Poly1305 (each value is written `enc:v2:<base64>`, bound to its account and field; the older `enc:v1:` is still read and rewritten), under a random 32-byte key kept in
-`/data/state.key`, created at the first start with mode 0600.
+a key file: `MAILCP_KEY_FILE`, by default `<data_dir>/state.key`. The key file is created at the first start with mode 0600,
+in a folder created with mode 0700.
 
-- **The key is in `/data`, so it is in the Home Assistant add-on backups.** A restore brings it back together with
-  `state.json`, which is what makes a restore work; but anyone who holds a backup holds both files and can decrypt the
-  secrets. The encryption keeps a copy of `state.json` alone (or a file shown by mistake) from giving the secrets away; it
-  does not protect a full copy of the data directory, nor a compromise of the running add-on, because the program itself
-  must decrypt the secrets to present them to the mail server. Protect backups like passwords.
-- **A missing or wrong key stops the start.** If `state.key` is lost, damaged or does not match `state.json`, the program
+- **Where the key is.** In the Home Assistant add-on the key is `/share/mailcp/state.key`, in the Share folder (the add-on
+  maps `share:rw`), **outside `/data`**. A backup of the add-on is a copy of `/data`: it holds `state.json`, the encrypted
+  safety copies and the journal, but **not the key**, so someone who holds that backup alone cannot decrypt the secrets
+  nor the copies. Outside Home Assistant the default is the data directory itself, as before: set `MAILCP_KEY_FILE` to keep
+  the key elsewhere.
+- **The limit.** A **full backup of Home Assistant that includes the Share folder also contains the key**, and then holds
+  both. Exclude the Share folder from full backups (or protect those backups like passwords). The encryption does not
+  protect against a compromise of the running add-on or of the machine, because the program itself must decrypt the secrets
+  to present them to the mail server. The key must be backed up separately (and kept apart from the add-on backup) if you
+  want to restore on another machine without reconnecting.
+- **A missing or wrong key stops the start.** If the key file is lost, damaged or does not match `state.json`, the program
   refuses to start with an explicit message: it never starts empty over secrets it cannot read, and never makes a new key
-  over them. Restore both files from the same backup.
+  over them. Restore the key file that goes with the state.
+- **The way out, on purpose.** `reset_secrets` (add-on option, or `MAILCP_RESET_SECRETS=1`) makes a new key, **empties every
+  encrypted secret** (mailbox passwords and refresh tokens) and marks the Google and Microsoft mailboxes as to reconnect; a
+  mailbox with a password has to be added again. It is logged without any secret. It does nothing when the key does open
+  the secrets, so leaving it on cannot empty them again; set it back to false after the start.
 - **Migration is automatic.** A `state.json` from an earlier version, with passwords in clear, is read at the first start and
-  rewritten encrypted, and the key is made then.
+  rewritten encrypted, and the key is made then. A key left in `<data_dir>/state.key` by an earlier version is moved to the
+  configured place when that is elsewhere: copied, synced, read back and compared, and only then removed. If both files exist
+  and differ, the start fails and nothing is overwritten.
 
 The refresh token is never shown, logged or returned by a tool. Access tokens live in memory only. A Google or Microsoft
 access can be withdrawn at any time in the account's security page. Sign-ins in progress (state and PKCE verifier) are kept
 in memory for ten minutes. Prefer application passwords for mailboxes that have them.
 
-Before an event, task or contact is changed or deleted, a copy of the previous version is kept under `backups/` in the
-data directory. Mails are never erased by the tools: "delete" moves to the trash.
+**Safety copies.** Before an event, task or contact is changed or deleted, a copy of the previous version is kept under
+`backups/` in the data directory, **encrypted** with the same key and format (`enc:v2:`), bound to its place
+`backup/<person>/<mailbox>/<file name>`, and removed after **30 days** (by the time stamp of its name, or the date of the file):
+at the start, after each new copy and once a day. If the copy cannot be written the change is not made. Copies written in clear
+by an earlier version are encrypted at the first start. `mailcp backup-show <file>` prints the clear text. Mails are never
+erased by the tools: "delete" moves to the trash.
+
+**Journal.** The activity log of each connection and the exchanges of tokens keep at most 200 lines **and for 30 days**:
+older lines are removed when a line is written, at the start and once a day, and are not shown. They hold no mail content,
+recipient or secret.
+
+**Access keys expire.** A key made on the page lasts 30, 90, 180 (default) or 365 days. An expired key is refused like any
+expired token; the page keeps its connection to renew or revoke it. Renewing pushes the expiry of the same key back (its value
+does not change). A key made before keys expired gets 180 days from the first start of this version and has to be renewed
+once on the page before then. OAuth access and refresh tokens are unchanged (an hour, and 90 days rotating).
+
 
 The optional **meeting notes** sign-in adds the Google scope `drive.meet.readonly` (read only, Drive files made by Google
 Meet), only for a sign-in whose owner ticked it; the only Drive call is a file export. Documents and notes mails are third-party

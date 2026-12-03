@@ -42,6 +42,7 @@ To use your own proxy instead, turn **Own Tailscale node** off, enable the ports
 | Redirect address | optional: replaces the default `<private address of the page>/connect/callback` |
 | Default servers | IMAP, SMTP, CalDAV/CardDAV used by a mailbox that names none (mailbox.org by default). The CalDAV/CardDAV address (`dav_url`, here or on a mailbox) **must start with `https://`**: a plain `http://` address, even `localhost`, now stops the add-on from starting |
 | Mailboxes | mailboxes set here; `person` is the Home Assistant user name that owns it |
+| Reset stored secrets (emergency) | `reset_secrets`, **false** by default. Only for a restore on another machine where the encryption key is missing (see *Backups*). It is set back to false after the start that used it |
 
 People add their own mailboxes on the page: each Home Assistant user sees only their own mailboxes and connections.
 
@@ -210,7 +211,16 @@ approved, its rights and its mailboxes. You can give it a name of your own (for 
 areas and mailboxes without signing in again; it applies at once.
 
 **Activity log.** Under each connection, folded: the last 200 tool calls (time, tool, mailbox, outcome, and the
-idempotency key of a send) and the token exchanges, failures included. No mail content, recipient, code or token is kept.
+idempotency key of a send) and the token exchanges, failures included, **for 30 days at most**: an older line is removed
+(when a line is written, at the start and once a day) and is no longer shown. No mail content, recipient, code or token is kept.
+
+**Access keys expire.** The *Keys for local tools* form asks for a lifetime: 30, 90, **180 (default)** or 365 days. Each key
+on the page shows its expiry date, with a warning in the last 14 days. **Renew** (with the lifetime of your choice) pushes
+the expiry back, counting from today, **for the same key**: its value does not change, so the tool that uses it has nothing
+to reconfigure. An expired key is refused like any expired token, and its connection stays on the page to be renewed or
+revoked. The OAuth tokens of assistants that sign in are not affected.
+**Keys made before this version never expired:** at the first start of this version each of them receives an expiry of 180 days
+from that start. Renew it once on the page before then (the key itself does not change), or it will be refused.
 
 **A mail is sent once.** Tools that send take an optional `idempotency_key`. The same key again, or a draft already sent,
 sends nothing and answers with the first answer. A send that failed frees its key.
@@ -282,4 +292,37 @@ a domain behind a mail filter (other MX names) is shown as "other provider" and 
 
 ## Backups
 
-The add-on is backed up cold. The backup includes the mailbox logins and the refresh tokens of Google and Microsoft accounts, which are **encrypted** in `state.json` (XChaCha20-Poly1305) with a key in `state.key`, **in the same `/data` directory and so in the backup**: a restore brings the key back with the file, and anyone who holds the backup can decrypt the secrets, so protect your backups. If `state.key` is missing or does not match, the add-on refuses to start (it never starts empty); restore both files from the same backup. A `state.json` from an earlier version, with passwords in clear, is encrypted automatically at the first start.
+The add-on is backed up cold: Home Assistant copies `/data` while the add-on is stopped.
+
+**What an add-on backup contains.** `state.json` (mailbox logins, hashes of tokens and codes, the journal) in which the
+passwords and the refresh tokens of Google and Microsoft accounts are **encrypted** (XChaCha20-Poly1305), and the safety
+copies kept before an event, task or contact is changed or deleted, also **encrypted** with the same key. **The key is not in
+the backup**: it is the file `/share/mailcp/state.key` in the Share folder (the add-on maps `share:rw`), created with mode 0600
+in a folder of mode 0700. Someone who holds an add-on backup alone cannot read the secrets nor the copies. **A full backup of
+Home Assistant that includes the Share folder also contains the key**: exclude Share from full backups, or protect them like
+passwords. Back up `/share/mailcp/state.key` separately, apart from the add-on backups, if you want to restore on another machine
+without reconnecting the mailboxes.
+
+**Safety copies.** Files under `backups/` in `/data`, kept for **30 days** then removed (at the start, after each new copy and
+once a day). To read one, for example to restore an event by hand, run in the add-on (Terminal add-on, `docker exec`):
+`mailcp backup-show /data/backups/<person>/<mailbox>/<file>`; it prints the clear text.
+
+**Update from an earlier version.** Nothing to do. At the first start the key that was in `/data/state.key` is copied to
+`/share/mailcp/state.key`, read back and compared, and only then removed from `/data`; the safety copies still in clear are
+encrypted in place and the ones older than 30 days are removed; journal lines older than 30 days are removed; each access key
+without expiry receives 180 days (see *Access keys expire*). If both key files exist and differ, the add-on refuses to start and
+touches nothing: keep the one that goes with `state.json` and delete the other. **Going back** to an earlier version of the
+add-on is possible only by also putting the key back at `/data/state.key` (copy `/share/mailcp/state.key` there): an earlier
+version looks only there, and would otherwise refuse to start; its copies stay encrypted and unreadable by it, which does not
+stop it from working, and the access keys keep the expiry date they were given.
+
+**Restore on another machine.** Restore the add-on backup, then put the key back at `/share/mailcp/state.key` (from your
+separate backup of the key) before starting the add-on. If the key is missing while `state.json` holds encrypted secrets, the add-on
+**refuses to start** (it never starts empty, and never makes a new key over secrets it cannot read) and says what to do. If the key
+is really lost: turn on **Reset stored secrets** (`reset_secrets: true`) and start. The add-on makes a new key, **empties every
+encrypted secret** (mailbox passwords and refresh tokens), marks the Google and Microsoft mailboxes as *To reconnect* and the
+password mailboxes as to add again (the mailboxes set in the add-on options come back by themselves), and logs the operation
+without any secret. Safety copies made with the lost key cannot be read any more. **Then set the option back to false** (it
+does nothing harmful if you forget, since it only acts when the key cannot open the secrets, but it should not stay on).
+
+A `state.json` from a still older version, with passwords in clear, is encrypted automatically at the first start.

@@ -24,8 +24,14 @@ add-on or as a single static binary.
   sent. A connection can be renamed and its level, areas and mailboxes changed without signing in again, and revoked with
   one button and a confirmation. A tool the connection may not use does not exist for it.
 - **An activity log per connection.** Each tool call (tool, mailbox, outcome, and the idempotency key of a send) and each
-  token exchange is kept, the last 200 per connection, with no mail content, no recipient and no secret. It is folded under
-  each connection on the page.
+  token exchange is kept, the last 200 per connection and for 30 days at most, with no mail content, no recipient and no
+  secret. It is folded under each connection on the page.
+- **Access keys that expire.** A key for a tool that cannot sign in lasts 30, 90, 180 (default) or 365 days, chosen when it
+  is made. The page shows its expiry date (with a warning under 14 days) and a **Renew** button that pushes the expiry of
+  the same key back, without changing its value. An expired key is refused and stays on the page to be renewed or revoked.
+- **Secrets and safety copies are encrypted.** Mailbox passwords and refresh tokens, and the copies kept before an event,
+  task or contact is changed or deleted, are encrypted with a key that is not in the data directory of the add-on. The
+  copies are removed after 30 days. See [SECURITY.md](SECURITY.md).
 - **A mail is sent once.** The tools that send take an optional `idempotency_key`: the same key again, or a draft already
   sent, answers with the first answer and sends nothing.
 - **Calendar subscriptions.** Add a calendar published at an `https://` or `webcal://` address (an `.ics` feed) with a
@@ -82,12 +88,29 @@ JSON
 mailcp --options options.json
 ```
 
-Every option can also be an environment variable (`MAILCP_TIMEZONE`, `MAILCP_PUBLIC_URL`, …). For a person to
+Every option can also be an environment variable (`MAILCP_TIMEZONE`, `MAILCP_PUBLIC_URL`, …). The encryption key is
+`<data_dir>/state.key` unless `MAILCP_KEY_FILE` names another file (its folder is created with mode 0700, the file with
+0600); keep it out of the copies you make of the data directory. `MAILCP_RESET_SECRETS=1` is the emergency way out when the
+key is lost (see below). For a person to
 reach the page without Home Assistant, put Tailscale serve in front of port 8796, set `identity_trust` to the address
 of the machine running it and list the logins in `tailnet_users`.
 
 To trust a mail or calendar server whose certificate comes from an authority of your own, set `MAILCP_EXTRA_CA` to a PEM file
 with that authority's certificate: it is trusted in addition to the public roots, for IMAP, SMTP and CalDAV/CardDAV. Unset, nothing changes.
+
+### Safety copies and the key
+
+Before an event, task or contact is changed or deleted, the previous version is kept under `<data_dir>/backups/<person>/<mailbox>/`,
+encrypted with the same key as the stored secrets, and removed after 30 days (at the start, after every new copy and once a day).
+Copies written in clear by an earlier version are encrypted at the first start. To read one, for example to restore it by hand:
+
+```sh
+mailcp backup-show data/backups/me/home/20261203-101500-event-1.ics --options options.json
+```
+
+It prints the clear text with the configured key (a copy still in clear is printed as it is). If the key is lost and the
+state holds encrypted secrets, the program stops with a message; `MAILCP_RESET_SECRETS=1` makes a new key, empties every
+stored password and token and marks the mailboxes to reconnect, then must be removed again.
 
 ## Tools
 
