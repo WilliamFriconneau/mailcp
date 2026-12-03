@@ -162,8 +162,14 @@ fn run() -> Result<(), String> {
     }
 }
 
-/// Seals the safety copies still in clear and removes the ones older than 30 days. Run at the start and once a day.
+/// Removes what has outlived its time (journal lines and safety copies older than 30 days) and seals the safety copies
+/// still in clear. Run at the start and once a day.
 fn tidy(cfg: &Config, store: &Store) {
+    match store.purge_journal() {
+        Ok(0) => {}
+        Ok(n) => eprintln!("journal: {n} line(s) older than 30 days removed"),
+        Err(e) => eprintln!("journal: cannot remove old lines: {e}"),
+    }
     if let Some(key) = store.seal_key() {
         let r = backups::sweep(&cfg.backups_dir(), &key, state::now());
         if r.purged + r.sealed + r.failed > 0 {

@@ -316,6 +316,9 @@ const MAX_CONSENTS: usize = 500;
 /// How many lines are kept: per connection for tool calls, in all for exchanges of tokens.
 pub const AUDIT_MAX: usize = 200;
 
+/// How long a line of the journal is kept, whatever the number of lines: 30 days.
+pub const AUDIT_KEEP: i64 = 30 * 86_400;
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Token {
     conn: String,
@@ -350,6 +353,18 @@ struct Data {
     /// Sends by key (hash of person, mailbox and key): what stops a send from going out twice.
     #[serde(default)]
     sends: HashMap<String, SendRecord>,
+}
+
+/// Drops the lines of the journal (tool calls and exchanges of tokens) older than 30 days; how many were dropped.
+fn prune_journal(d: &mut Data, now: i64) -> usize {
+    let oldest = now - AUDIT_KEEP;
+    let before = d.audit.values().map(Vec::len).sum::<usize>() + d.oauth_log.len();
+    for v in d.audit.values_mut() {
+        v.retain(|e| e.ts >= oldest);
+    }
+    d.audit.retain(|_, v| !v.is_empty());
+    d.oauth_log.retain(|e| e.ts >= oldest);
+    before - (d.audit.values().map(Vec::len).sum::<usize>() + d.oauth_log.len())
 }
 
 pub struct Store {
@@ -445,6 +460,8 @@ impl Store {
                 }
             }
             key = Some(k);
+            // A line older than 30 days is dropped at the start; the file is rewritten without it.
+            migrate |= prune_journal(&mut data, now()) > 0;
         }
         let store = Store {
             path,
@@ -945,6 +962,7 @@ impl Store {
             if v.len() > AUDIT_MAX {
                 v.drain(..v.len() - AUDIT_MAX);
             }
+            prune_journal(d, now());
         });
     }
 
@@ -956,12 +974,29 @@ impl Store {
                 let n = d.oauth_log.len() - AUDIT_MAX;
                 d.oauth_log.drain(..n);
             }
+            prune_journal(d, now());
         });
     }
 
-    /// What the page shows under a connection: its tool calls and the exchanges of its client, newest first.
+    /// Drops the lines of the journal older than 30 days (done once a day while the program runs); how many.
+    pub fn purge_journal(&self) -> Res<usize> {
+        self.purge_journal_at(now())
+    }
+
+    fn purge_journal_at(&self, now: i64) -> Res<usize> {
+        let mut d = self.lock();
+        let n = prune_journal(&mut d, now);
+        if n > 0 {
+            self.save(&d)?;
+        }
+        Ok(n)
+    }
+
+    /// What the page shows under a connection: its tool calls and the exchanges of its client, newest first. A line older
+    /// than 30 days is not shown, even if it has not been removed yet.
     pub fn journal_of(&self, conn_id: &str, client_id: &str) -> Vec<AuditEntry> {
         let d = self.lock();
+        let oldest = now() - AUDIT_KEEP;
         let mut v: Vec<AuditEntry> = d.audit.get(conn_id).cloned().unwrap_or_default();
         v.extend(
             d.oauth_log
@@ -971,6 +1006,7 @@ impl Store {
                 })
                 .cloned(),
         );
+        v.retain(|e| e.ts >= oldest);
         // Newest first; of two lines in the same second, the one written later.
         let mut indexed: Vec<(usize, AuditEntry)> = v.into_iter().enumerate().collect();
         indexed.sort_by_key(|(i, e)| std::cmp::Reverse((e.ts, *i)));
@@ -1511,5 +1547,91 @@ mod tests {
         let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, true))).expect("reset");
         assert_eq!(s.account("ann", "gmail").expect("a").password, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- the journal keeps 30 days ----
+
+    fn line(conn: &str, ts: i64, tool: &str) -> AuditEntry {
+        AuditEntry {
+            ts,
+            conn: conn.into(),
+            client: "Claude".into(),
+            client_id: "mcp_x".into(),
+            tool: tool.into(),
+            account: "home".into(),
+            ok: true,
+            ..AuditEntry::default()
+        }
+    }
+
+    #[test]
+    fn a_journal_line_of_31_days_is_dropped_and_one_of_29_days_is_kept_and_shown() {
+        let s = Store::open(None).expect("store");
+        let t = now();
+        let day = 86_400;
+        s.record_call(line("c1", t - 31 * day, "old_call"));
+        s.record_call(line("c1", t - 29 * day, "recent_call"));
+        let mut old_oauth = line("", t - 31 * day, "oauth:refresh");
+        old_oauth.conn = String::new();
+        s.record_oauth(old_oauth);
+        s.record_oauth(line("", t - 29 * day, "oauth:code"));
+        let shown: Vec<String> = s.journal_of("c1", "mcp_x").into_iter().map(|e| e.tool).collect();
+        assert_eq!(shown, ["oauth:code", "recent_call"], "newest first, nothing of 31 days");
+        let d = s.lock();
+        assert_eq!(d.audit["c1"].len(), 1, "removed when written, not only hidden");
+        assert_eq!(d.oauth_log.len(), 1);
+    }
+
+    #[test]
+    fn journal_lines_older_than_30_days_are_removed_at_the_start_and_an_old_state_stays_readable() {
+        let dir = temp("journal");
+        let t = now();
+        let day = 86_400;
+        // A state as the current version writes it: lines of every age, the line cap not reached.
+        let entry = |ts: i64, tool: &str| serde_json::json!({"ts": ts, "conn": "c1", "client": "Claude", "tool": tool, "account": "home", "ok": true});
+        let raw = serde_json::json!({
+            "accounts": [], "clients": {}, "codes": {}, "connections": {}, "access": {}, "refresh": {}, "invites": {},
+            "audit": {"c1": [entry(t - 90 * day, "ancient"), entry(t - 31 * day, "old"), entry(t - 29 * day, "recent")],
+                      "c2": [entry(t - 40 * day, "only_old")]},
+            "oauth_log": [entry(t - 31 * day, "oauth_old"), entry(t - 1, "oauth_new")]
+        });
+        std::fs::write(dir.join("state.json"), raw.to_string()).expect("write");
+        let s = Store::open(Some(dir.clone())).expect("opens");
+        let tools = |c: &str| -> Vec<String> { s.journal_of(c, "").into_iter().map(|e| e.tool).collect() };
+        assert_eq!(tools("c1"), ["oauth_new", "recent"]);
+        assert!(tools("c2").is_empty());
+        drop(s);
+        // The file itself was rewritten without them.
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        for gone in ["ancient", "\"old\"", "only_old", "oauth_old"] {
+            assert!(!file.contains(gone), "{gone} is still in the file");
+        }
+        assert!(file.contains("recent") && file.contains("oauth_new"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_daily_purge_removes_what_aged_and_writes_nothing_when_there_is_nothing() {
+        let dir = temp("journal-daily");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        let t = now();
+        s.record_call(line("c1", t - 29 * 86_400, "a"));
+        s.record_call(line("c1", t - 100, "b"));
+        s.record_oauth(line("", t - 29 * 86_400, "oauth:code"));
+        assert_eq!(s.purge_journal().expect("purge"), 0);
+        // Two days later: the 29 day old lines are 31 days old.
+        assert_eq!(s.purge_journal_at(t + 2 * 86_400).expect("purge"), 2);
+        let file = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!file.contains("oauth:code") && file.contains("\"tool\": \"b\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cap_of_lines_still_holds_next_to_the_age() {
+        let s = Store::open(None).expect("store");
+        let t = now();
+        for i in 0..(AUDIT_MAX as i64 + 20) {
+            s.record_call(line("c1", t - i, "call"));
+        }
+        assert_eq!(s.lock().audit["c1"].len(), AUDIT_MAX);
     }
 }
