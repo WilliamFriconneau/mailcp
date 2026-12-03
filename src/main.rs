@@ -191,13 +191,38 @@ fn backup_show(cfg: &Config, file: &str) -> Result<(), String> {
 }
 
 fn backup_text(cfg: &Config, file: &str) -> Result<String, String> {
-    let key_file = if cfg.key_file.exists() {
+    backup_text_with(cfg, file, std::path::Path::new(seal::ADDON_KEY_FILE))
+}
+
+/// Which key file `backup-show` reads: the configured one; else the key of an earlier version next to the state (not moved
+/// yet); else, only when no key file is configured, the place of the add-on (`addon_key`). A shell opened in the add-on
+/// container (`docker exec`) has not the `MAILCP_KEY_FILE` that `run.sh` exports to the server, and must still work. The
+/// server itself never looks at the add-on's place: only this command does.
+fn backup_key_file(cfg: &Config, addon_key: &std::path::Path) -> std::path::PathBuf {
+    let legacy = cfg.data_dir.join("state.key");
+    if cfg.key_file.exists() {
         cfg.key_file.clone()
+    } else if legacy.exists() {
+        legacy
+    } else if !cfg.key_file_set && addon_key.exists() {
+        addon_key.to_path_buf()
     } else {
-        // Not moved yet: the key of an earlier version, next to the state.
-        cfg.data_dir.join("state.key")
-    };
-    let key = seal::read_key(&key_file)?;
+        cfg.key_file.clone()
+    }
+}
+
+fn backup_text_with(cfg: &Config, file: &str, addon_key: &std::path::Path) -> Result<String, String> {
+    let key_file = backup_key_file(cfg, addon_key);
+    let key = seal::read_key(&key_file).map_err(|e| {
+        if key_file.exists() {
+            e
+        } else {
+            format!(
+                "{e}. Point the command at the key file: in the Home Assistant add-on run `MAILCP_KEY_FILE={} mailcp backup-show /data/backups/<person>/<mailbox>/<file>`; elsewhere set MAILCP_KEY_FILE to the key file, or key_file in the options",
+                seal::ADDON_KEY_FILE
+            )
+        }
+    })?;
     backups::show(std::path::Path::new(file), &key)
 }
 
@@ -267,6 +292,61 @@ mod tests {
         // Without the key file (nor an earlier key) there is nothing to open a sealed copy with.
         std::fs::remove_file(&key_file).expect("rm");
         assert!(backup_text(&cfg, sealed.to_str().expect("path")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_show_finds_the_key_of_the_add_on_when_no_key_file_is_configured_and_says_the_command_otherwise() {
+        let root = std::env::temp_dir().join(format!("mailcp-show-addon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, share) = (root.join("data"), root.join("share"));
+        std::fs::create_dir_all(&data).expect("dir");
+        std::fs::create_dir_all(&share).expect("dir");
+        let addon_key = share.join("state.key");
+        let key = util::random_bytes::<32>();
+        std::fs::write(&addon_key, key).expect("key");
+        let dir = data.join("backups").join("ann").join("home");
+        backups::write(
+            &dir,
+            "ann",
+            "home",
+            &key,
+            "20261203-101500-contact-bob.vcf",
+            "FN:Bob Example",
+        )
+        .expect("copy");
+        let copy = dir.join("20261203-101500-contact-bob.vcf");
+        let copy = copy.to_str().expect("path");
+        let load = |json: serde_json::Value| {
+            let options = root.join("options.json");
+            std::fs::write(&options, json.to_string()).expect("options");
+            Config::load(options.to_str()).expect("config")
+        };
+        // As in `docker exec` in the add-on: only the data folder is configured, there is no key next to the state.
+        let cfg = load(serde_json::json!({"data_dir": data}));
+        assert!(!cfg.key_file_set);
+        assert_eq!(
+            backup_text_with(&cfg, copy, &addon_key).expect("shown"),
+            "FN:Bob Example"
+        );
+        // Without the key of the add-on: an error that names the exact command.
+        let e = backup_text_with(&cfg, copy, &share.join("missing")).expect_err("no key");
+        assert!(
+            e.contains("cannot read the key file")
+                && e.contains("MAILCP_KEY_FILE=/share/mailcp/state.key mailcp backup-show /data/backups/"),
+            "{e}"
+        );
+        // A key file that was configured and is missing is not replaced by the add-on's: the choice is respected.
+        let cfg = load(serde_json::json!({"data_dir": data, "key_file": root.join("elsewhere").join("state.key")}));
+        assert!(cfg.key_file_set);
+        assert!(backup_text_with(&cfg, copy, &addon_key).is_err());
+        // The key next to the state, when there is one, comes before the add-on's.
+        std::fs::write(data.join("state.key"), util::random_bytes::<32>()).expect("other key");
+        let cfg = load(serde_json::json!({"data_dir": data}));
+        assert!(
+            backup_text_with(&cfg, copy, &addon_key).is_err(),
+            "the key of the data folder is used first"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -32,6 +32,8 @@ pub struct Config {
     /// The encryption key (`MAILCP_KEY_FILE`): `<data_dir>/state.key` unless set. The add-on keeps it in `/share/mailcp`,
     /// which its own backups do not contain.
     pub key_file: PathBuf,
+    /// Whether `MAILCP_KEY_FILE` (or `key_file` in the options) was given, as opposed to the default next to the state.
+    pub key_file_set: bool,
     /// The escape hatch for a key that cannot open the stored secrets (`MAILCP_RESET_SECRETS=1` or the add-on option).
     pub reset_secrets: bool,
     pub extra_redirects: Vec<String>,
@@ -194,6 +196,7 @@ impl Config {
             })
             .collect();
         let data_dir = PathBuf::from(get("data_dir").unwrap_or_else(|| "/data".into()));
+        let key_file_set = get("key_file").is_some();
         let key_file = get("key_file")
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("state.key"));
@@ -211,6 +214,7 @@ impl Config {
             admins: get_list("admins").into_iter().map(|a| a.to_lowercase()).collect(),
             data_dir,
             key_file,
+            key_file_set,
             reset_secrets: flag("reset_secrets"),
             extra_redirects: get_list("extra_redirects"),
             max_attachment: 5_000_000,

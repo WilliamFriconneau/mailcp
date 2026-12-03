@@ -21,6 +21,9 @@ const PREFIX_V1: &str = "enc:v1:";
 const PREFIX: &str = "enc:v2:";
 pub type SealKey = [u8; 32];
 
+/// Where the Home Assistant add-on keeps the key (`run.sh` exports it as `MAILCP_KEY_FILE`).
+pub const ADDON_KEY_FILE: &str = "/share/mailcp/state.key";
+
 /// Whether a stored value is sealed (as opposed to a secret still in clear, from an earlier version).
 pub fn is_sealed(v: &str) -> bool {
     v.starts_with(PREFIX) || v.starts_with(PREFIX_V1)

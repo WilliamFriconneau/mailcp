@@ -305,7 +305,10 @@ without reconnecting the mailboxes.
 
 **Safety copies.** Files under `backups/` in `/data`, kept for **30 days** then removed (at the start, after each new copy and
 once a day). To read one, for example to restore an event by hand, run in the add-on (Terminal add-on, `docker exec`):
-`mailcp backup-show /data/backups/<person>/<mailbox>/<file>`; it prints the clear text.
+`mailcp backup-show /data/backups/<person>/<mailbox>/<file>`; it prints the clear text. The command finds the key by itself at `/share/mailcp/state.key`,
+even in a shell opened with `docker exec` where `MAILCP_KEY_FILE` is not set (only the start script of the add-on sets it for the
+server). If it answers "cannot read the key file", give the key explicitly:
+`MAILCP_KEY_FILE=/share/mailcp/state.key mailcp backup-show /data/backups/<person>/<mailbox>/<file>`.
 
 **Update from an earlier version.** Nothing to do. At the first start the key that was in `/data/state.key` is copied to
 `/share/mailcp/state.key`, read back and compared, and only then removed from `/data`; the safety copies still in clear are
