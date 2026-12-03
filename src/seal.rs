@@ -154,13 +154,36 @@ fn write_new_key(path: &Path) -> Res<SealKey> {
     Ok(key)
 }
 
+/// Whether two paths lead to ONE file on disk: the same canonical path (`..`, symlinks resolved), or the same device and
+/// inode (hard links). A path that does not exist is the same as nothing.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && x == y
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
+}
+
 /// Moves the key of an earlier version to the configured place: copied whole (written and synced), read back and
 /// compared, and only then is the old file removed. A crash between the two leaves both files, equal: the next start
 /// finishes the removal. Two different keys are an error and nothing is touched.
 fn migrate_legacy(plan: &KeyPlan) -> Res<()> {
-    let Some(old) = plan.legacy.as_ref().filter(|o| **o != plan.file && o.exists()) else {
+    let Some(old) = plan.legacy.as_ref().filter(|o| o.exists()) else {
         return Ok(());
     };
+    // The same file under another spelling (`<data>/../data/state.key`, a symlinked folder, a link to the file, a hard
+    // link) is not "an old copy": removing it would destroy the key. Nothing is touched.
+    if same_file(old, &plan.file) {
+        return Ok(());
+    }
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
     let old_raw = read(old)?;
     if SealKey::try_from(old_raw.as_slice()).is_err() {
@@ -319,6 +342,85 @@ mod tests {
                 && readme.contains("MAILCP_RESET_SECRETS")
                 && readme.contains("backup-show")
         );
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("mailcp-seal-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("dir");
+        d
+    }
+
+    fn plan_of(file: PathBuf, legacy: PathBuf) -> KeyPlan {
+        KeyPlan {
+            file,
+            legacy: Some(legacy),
+            reset: false,
+        }
+    }
+
+    /// The names a leftover file of a crash gets: `<name>.old-<stamp>` in the same folder.
+    fn set_aside_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(&format!("{name}.old-")))
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_same_key_file_under_another_name_is_never_removed() {
+        use std::os::unix::fs::symlink;
+        // Each case: the configured key file and the key of an earlier version are ONE file, written two ways.
+        type Make = fn(&Path) -> (PathBuf, PathBuf);
+        let cases: [(&str, Make); 6] = [
+            ("the same path", |d| (d.join("data/state.key"), d.join("data/state.key"))),
+            ("an alias with ..", |d| {
+                (d.join("data/../data/state.key"), d.join("data/state.key"))
+            }),
+            ("an alias with .. on the old side", |d| {
+                (d.join("data/state.key"), d.join("data/../data/state.key"))
+            }),
+            ("a symlinked folder", |d| {
+                symlink(d.join("data"), d.join("alias")).expect("link");
+                (d.join("alias/state.key"), d.join("data/state.key"))
+            }),
+            ("a symlink to the file itself", |d| {
+                std::fs::create_dir_all(d.join("share")).expect("dir");
+                symlink(d.join("data/state.key"), d.join("share/state.key")).expect("link");
+                (d.join("share/state.key"), d.join("data/state.key"))
+            }),
+            ("a hard link", |d| {
+                std::fs::create_dir_all(d.join("share")).expect("dir");
+                std::fs::hard_link(d.join("data/state.key"), d.join("share/state.key")).expect("link");
+                (d.join("share/state.key"), d.join("data/state.key"))
+            }),
+        ];
+        for (i, (what, make)) in cases.iter().enumerate() {
+            let d = temp(&format!("alias{i}"));
+            std::fs::create_dir_all(d.join("data")).expect("dir");
+            let key = util::random_bytes::<32>();
+            std::fs::write(d.join("data/state.key"), key).expect("key");
+            let (file, legacy) = make(&d);
+            let got = open_key(&plan_of(file.clone(), legacy.clone()), true, &|k| *k == key)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(got.0, key, "{what}");
+            assert_eq!(std::fs::read(&file).expect("the key is still there"), key, "{what}");
+            assert_eq!(std::fs::read(&legacy).expect("the old name too"), key, "{what}");
+            assert_eq!(
+                std::fs::read(d.join("data/state.key")).expect("the real file"),
+                key,
+                "{what}"
+            );
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
