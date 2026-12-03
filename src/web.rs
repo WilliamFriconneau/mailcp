@@ -454,7 +454,9 @@ fn drive_notes_option(l: Lang, on: bool) -> String {
 /// The card of one mailbox: what it is, whether it works, and what can be done with it.
 fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
     let needs_reconnect = a.oauth.as_ref().is_some_and(|o| o.needs_reconnect);
-    let state = if needs_reconnect {
+    // A password (or calendar address) emptied by `reset_secrets`: it cannot be signed in again, only added again.
+    let secret_lost = a.oauth.is_none() && a.password.is_empty();
+    let state = if needs_reconnect || secret_lost {
         format!(
             "<span class=\"badge bad\">{}</span>",
             l.t("À reconnecter", "To reconnect")
@@ -484,7 +486,12 @@ fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
         },
         html_escape(&kind),
         l.t("État", "Status"),
-        if needs_reconnect {
+        if secret_lost {
+            l.t(
+                "À reconnecter : le secret enregistré a été effacé (réinitialisation des secrets). Supprimez cette boîte et ajoutez-la de nouveau.",
+                "To reconnect: the saved secret was emptied (secrets reset). Delete this mailbox and add it again.",
+            )
+        } else if needs_reconnect {
             l.t(
                 "À reconnecter : le fournisseur n'accepte plus la connexion enregistrée.",
                 "To reconnect: the provider no longer accepts the saved sign-in.",

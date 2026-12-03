@@ -62,7 +62,7 @@ fn run() -> Result<(), String> {
     }
     let cfg = Config::load(options.as_deref())?;
     std::fs::create_dir_all(&cfg.data_dir).map_err(|e| format!("cannot create {}: {e}", cfg.data_dir.display()))?;
-    let store = Store::open(Some(cfg.data_dir.clone()))?;
+    let store = Store::open_with(Some(cfg.data_dir.clone()), Some(cfg.key_plan()))?;
     uploads::sweep(&uploads::dir_of(&cfg.data_dir));
     let seeds: Vec<Account> = cfg
         .seeds

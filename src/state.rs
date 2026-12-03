@@ -373,12 +373,20 @@ pub fn slug(s: &str) -> String {
 }
 
 impl Store {
+    /// The state in `dir` (none: kept in memory only), the key next to it.
+    #[cfg(test)]
     pub fn open(dir: Option<PathBuf>) -> Res<Store> {
+        let plan = dir.as_deref().map(seal::KeyPlan::beside);
+        Self::open_with(dir, plan)
+    }
+
+    /// The state in `dir`, the key where `plan` says.
+    pub fn open_with(dir: Option<PathBuf>, plan: Option<seal::KeyPlan>) -> Res<Store> {
         let path = dir.as_ref().map(|d| d.join("state.json"));
         let mut key = None;
         let mut data = Data::default();
         let mut migrate = false;
-        if let (Some(dir), Some(p)) = (&dir, &path) {
+        if let (Some(dir), Some(p), Some(plan)) = (&dir, &path, &plan) {
             let raw = if p.exists() {
                 Some(std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?)
             } else {
@@ -393,7 +401,38 @@ impl Store {
             let sealed_in_file = data.accounts.iter().any(|a| {
                 seal::is_sealed(&a.password) || a.oauth.as_ref().is_some_and(|l| seal::is_sealed(&l.refresh_token))
             });
-            let k = seal::load_key(&dir.join("state.key"), sealed_in_file)?;
+            let opens = |k: &SealKey| {
+                data.accounts.iter().all(|a| {
+                    seal::unseal(k, &place(&a.person, &a.id, "password"), &a.password).is_ok()
+                        && a.oauth.as_ref().is_none_or(|l| {
+                            seal::unseal(k, &place(&a.person, &a.id, "refresh_token"), &l.refresh_token).is_ok()
+                        })
+                })
+            };
+            let (k, outcome) = seal::open_key(plan, sealed_in_file, &opens)?;
+            if outcome == seal::KeyOutcome::Reset {
+                // The old key is gone: what it sealed cannot be read. Every sealed secret is emptied and the
+                // mailboxes are marked to reconnect. Nothing secret is written to the log.
+                let (mut emptied, mut reconnect) = (0, 0);
+                for a in &mut data.accounts {
+                    if seal::is_sealed(&a.password) {
+                        a.password = String::new();
+                        emptied += 1;
+                    }
+                    if let Some(l) = a.oauth.as_mut()
+                        && seal::is_sealed(&l.refresh_token)
+                    {
+                        l.refresh_token = String::new();
+                        l.needs_reconnect = true;
+                        emptied += 1;
+                        reconnect += 1;
+                    }
+                }
+                eprintln!(
+                    "reset_secrets: a new encryption key was made; {emptied} stored secret(s) were emptied ({reconnect} mailbox(es) to reconnect on the page, the others to add again). Set reset_secrets back to false"
+                );
+                migrate = true;
+            }
             // Secrets are clear in memory; one still in clear in the file (an earlier version) is sealed by
             // the rewrite that follows.
             for a in &mut data.accounts {
@@ -416,6 +455,12 @@ impl Store {
             store.write(|_| ())?;
         }
         Ok(store)
+    }
+
+    /// The key that seals secrets and safety copies; none for a store kept in memory.
+    #[cfg(test)]
+    pub fn seal_key(&self) -> Option<SealKey> {
+        self.key
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Data> {
@@ -1265,5 +1310,207 @@ mod tests {
         let typed = format!(" {}-{} ", code[..5].to_lowercase(), &code[5..]);
         assert_eq!(s.invite_take(&typed).expect("take").as_deref(), Some("ann"));
         assert!(s.invite_take(&code).expect("take").is_none(), "once only");
+    }
+    // ---- where the key lives ----
+
+    fn plan_in(dir: &std::path::Path, key: &std::path::Path, reset: bool) -> seal::KeyPlan {
+        seal::KeyPlan {
+            file: key.to_path_buf(),
+            legacy: Some(dir.join("state.key")),
+            reset,
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).expect("meta").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_key_of_an_earlier_version_moves_out_of_the_data_directory_and_the_old_state_still_opens() {
+        let dir = temp("keymove");
+        let share = temp("keymove-share").join("mailcp");
+        let newkey = share.join("state.key");
+        // State and key as the current version writes them: the key next to the state.
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let before = std::fs::read(dir.join("state.key")).expect("key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("moves");
+        let a = s.account("ann", "gmail").expect("account");
+        assert_eq!(a.password, "app-password-fake");
+        assert_eq!(a.oauth.expect("link").refresh_token, "1//refresh-fake");
+        assert_eq!(std::fs::read(&newkey).expect("new key"), before, "the same 32 bytes");
+        assert!(
+            !dir.join("state.key").exists(),
+            "the old key is gone from the data directory"
+        );
+        #[cfg(unix)]
+        assert_eq!((mode_of(&share), mode_of(&newkey)), (0o700, 0o600));
+        drop(s);
+        // Idempotent: a second start changes nothing and a third one too.
+        for _ in 0..2 {
+            let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("again");
+            assert_eq!(s.account("ann", "gmail").expect("a").password, "app-password-fake");
+            assert_eq!(std::fs::read(&newkey).expect("key"), before);
+            assert!(!dir.join("state.key").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_move_interrupted_after_the_copy_is_finished_by_the_next_start() {
+        let dir = temp("keyhalf");
+        let share = temp("keyhalf-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        // The crash happened between the copy and the removal: both files exist and are equal.
+        std::fs::create_dir_all(&share).expect("dir");
+        std::fs::copy(dir.join("state.key"), &newkey).expect("copy");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("finishes");
+        assert_eq!(s.account("ann", "gmail").expect("a").password, "app-password-fake");
+        assert!(newkey.exists() && !dir.join("state.key").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn two_different_keys_are_an_explicit_error_and_nothing_is_overwritten() {
+        let dir = temp("keytwo");
+        let share = temp("keytwo-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open(Some(dir.clone())).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        let old = std::fs::read(dir.join("state.key")).expect("key");
+        std::fs::create_dir_all(&share).expect("dir");
+        std::fs::write(&newkey, vec![9u8; 32]).expect("other key");
+        for reset in [false, true] {
+            let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, reset)))
+                .err()
+                .expect("refused");
+            assert!(e.contains("two different") && e.contains("nothing was changed"), "{e}");
+            assert_eq!(std::fs::read(&newkey).expect("new"), vec![9u8; 32]);
+            assert_eq!(std::fs::read(dir.join("state.key")).expect("old"), old);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn a_first_start_makes_the_key_at_the_configured_place_with_private_modes() {
+        let dir = temp("keyfirst");
+        let share = temp("keyfirst-share").join("a").join("b");
+        let newkey = share.join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open");
+        s.put_account(secret_account()).expect("put");
+        assert_eq!(std::fs::read(&newkey).expect("key").len(), 32);
+        assert!(!dir.join("state.key").exists(), "nothing next to the state");
+        #[cfg(unix)]
+        assert_eq!((mode_of(&share), mode_of(&newkey)), (0o700, 0o600));
+        assert_eq!(
+            s.seal_key().expect("key").to_vec(),
+            std::fs::read(&newkey).expect("key")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().and_then(|p| p.parent()).expect("parent"));
+    }
+
+    #[test]
+    fn a_restore_without_the_key_stops_the_start_and_says_what_to_do() {
+        let dir = temp("keymissing");
+        let share = temp("keymissing-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        // The add-on backup holds state.json only: the key stayed in the share folder of the other machine.
+        std::fs::remove_dir_all(&share).expect("rm");
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false)))
+            .err()
+            .expect("stops");
+        assert!(
+            e.contains("missing") && e.contains("reset_secrets") && e.contains("MAILCP_RESET_SECRETS=1"),
+            "{e}"
+        );
+        assert!(e.contains("/share/mailcp/state.key"), "{e}");
+        assert!(!newkey.exists(), "no new key was made over sealed secrets");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn reset_secrets_starts_over_with_a_new_key_and_empty_secrets_and_is_harmless_when_left_on() {
+        let dir = temp("keyreset");
+        let share = temp("keyreset-share").join("mailcp");
+        let newkey = share.join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, false))).expect("open");
+        let mut mailbox = secret_account();
+        mailbox.id = "gmail".into();
+        s.put_account(mailbox).expect("put");
+        let mut plain = acct("ann", "Work");
+        plain.id = "work".into();
+        plain.password = "work-password-fake".into();
+        s.put_account(plain).expect("put");
+        let conn = s.issue_key("ann", "k", Rights::all()).expect("key");
+        drop(s);
+        let old_key = std::fs::read(&newkey).expect("key");
+        std::fs::remove_file(&newkey).expect("lost");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, true))).expect("reset");
+        let new_key = std::fs::read(&newkey).expect("new key");
+        assert_eq!(new_key.len(), 32);
+        assert_ne!(new_key, old_key);
+        let g = s.account("ann", "gmail").expect("a");
+        assert_eq!(g.password, "");
+        let link = g.oauth.expect("link");
+        assert_eq!(link.refresh_token, "");
+        assert!(link.needs_reconnect, "marked to reconnect");
+        assert_eq!(s.account("ann", "work").expect("w").password, "");
+        assert!(
+            s.authenticate(&conn).is_some(),
+            "what is not a secret is kept: keys, connections"
+        );
+        // The file holds no sealed value of the old key any more.
+        let raw = std::fs::read_to_string(dir.join("state.json")).expect("file");
+        assert!(!raw.contains("work-password-fake") && !raw.contains("1//refresh-fake"));
+        #[cfg(unix)]
+        assert_eq!((mode_of(&share), mode_of(&newkey)), (0o700, 0o600));
+        // A secret entered again is sealed with the new key; the option left on does not empty it at the next start.
+        s.set_refresh_token("ann", "gmail", "1//entered-again").expect("token");
+        s.set_reconnect("ann", "gmail", false).expect("flag");
+        drop(s);
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &newkey, true))).expect("left on");
+        assert_eq!(
+            s.account("ann", "gmail").expect("a").oauth.expect("l").refresh_token,
+            "1//entered-again"
+        );
+        assert_eq!(
+            std::fs::read(&newkey).expect("key"),
+            new_key,
+            "the key was not replaced"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(share.parent().expect("parent"));
+    }
+
+    #[test]
+    fn reset_secrets_also_covers_a_key_that_is_there_but_wrong() {
+        let dir = temp("keywrong");
+        let key = dir.join("k").join("state.key");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, false))).expect("open");
+        s.put_account(secret_account()).expect("put");
+        drop(s);
+        std::fs::write(&key, vec![5u8; 32]).expect("wrong key");
+        let e = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, false)))
+            .err()
+            .expect("stops");
+        assert!(e.contains("cannot be decrypted") && e.contains("reset_secrets"), "{e}");
+        let s = Store::open_with(Some(dir.clone()), Some(plan_in(&dir, &key, true))).expect("reset");
+        assert_eq!(s.account("ann", "gmail").expect("a").password, "");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

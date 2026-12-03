@@ -1,8 +1,10 @@
 #!/usr/bin/with-contenv bashio
 # The options of the add-on are written by Home Assistant to /data/options.json; the program reads them itself.
-# State (mailboxes added on the page, connections, backups of what was deleted) lives under /data, which is part
-# of the add-on backups.
+# State (mailboxes added on the page, connections, safety copies of what was deleted) lives under /data, which is part
+# of the add-on backups. The key that encrypts the secrets of the state and the safety copies lives in /share/mailcp,
+# which the backup of the add-on does not contain. An earlier key in /data is moved there at the start.
 export MAILCP_DATA_DIR=/data
+export MAILCP_KEY_FILE=/share/mailcp/state.key
 
 # The add-on's own Tailscale node, so that it has a public address of its own (Funnel) and a private one for the page
 # (Serve) without touching any other service of the machine. Userspace networking: no extra privileges.

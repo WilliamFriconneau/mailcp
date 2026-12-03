@@ -1,18 +1,21 @@
-//! Encryption at rest of the secrets kept in the state file (mailbox passwords and refresh tokens): XChaCha20-Poly1305
-//! with a 32-byte key in `state.key` next to the state, created at the first start with mode 0600. A sealed value reads
+//! Encryption at rest of the secrets kept in the state file (mailbox passwords and refresh tokens) and of the safety
+//! copies of what the tools change or delete: XChaCha20-Poly1305 with a 32-byte key in a key file (by default
+//! `state.key` next to the state; the Home Assistant add-on keeps it in `/share/mailcp`, outside its own backups),
+//! created at the first start with mode 0600 in a folder of mode 0700. A sealed value reads
 //! `enc:v2:<base64 of nonce (24 bytes) + ciphertext>`. The ciphertext is bound to where it is kept (the account and the
 //! field, as associated data), so that a sealed value copied into another account or field does not open there. The
 //! first version, `enc:v1:`, had no such binding: it is still read, and is written again as `enc:v2:` at the next start.
 //!
-//! The key sits in the same directory as the file it protects, so a copy of the whole directory (a Home Assistant
-//! backup) holds both: this keeps a copy of `state.json` alone, or a screenshot of it, from giving the secrets away.
+//! Where the key is kept is a choice of the deployment (`MAILCP_KEY_FILE`). With the key next to the state, a copy of the
+//! whole directory holds both; with the key elsewhere, a copy of the data directory alone (the add-on backup) does not
+//! give the secrets away. Either way a copy of `state.json` alone, or a screenshot of it, does not.
 
 use crate::util::{self, Res};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PREFIX_V1: &str = "enc:v1:";
 const PREFIX: &str = "enc:v2:";
@@ -69,7 +72,10 @@ pub fn unseal(key: &SealKey, aad: &str, v: &str) -> Res<String> {
     } else {
         return Ok(v.to_string());
     };
-    let wrong = || "a stored secret cannot be decrypted: state.key does not match state.json".to_string();
+    let wrong = || {
+        "a stored secret cannot be decrypted: the key file does not match state.json (restore the key that goes with it, or see reset_secrets in the documentation)"
+            .to_string()
+    };
     let blob = STANDARD.decode(b64).map_err(|_| wrong())?;
     if blob.len() < 24 + 16 {
         return Err(wrong());
@@ -87,12 +93,156 @@ pub fn unseal(key: &SealKey, aad: &str, v: &str) -> Res<String> {
     String::from_utf8(plain).map_err(|_| wrong())
 }
 
+/// Where the key lives and what to do about it at the start.
+#[derive(Clone, Debug)]
+pub struct KeyPlan {
+    /// The key file.
+    pub file: PathBuf,
+    /// The place earlier versions kept the key (`<data dir>/state.key`), moved to `file` at the start when `file` is
+    /// elsewhere and does not exist yet.
+    pub legacy: Option<PathBuf>,
+    /// The escape hatch: if the key cannot open the secrets, start over with a new key and empty secrets.
+    pub reset: bool,
+}
+
+impl KeyPlan {
+    /// The key next to the state, as before: no move, no reset.
+    #[cfg(test)]
+    pub fn beside(dir: &Path) -> KeyPlan {
+        KeyPlan {
+            file: dir.join("state.key"),
+            legacy: None,
+            reset: false,
+        }
+    }
+}
+
+/// Creates `dir` with mode 0700 when it is missing; a folder that exists is left as it is.
+pub fn ensure_private_dir(dir: &Path) -> Res<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+}
+
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        // Some file systems refuse it: a removal or a rename that is done must not become an error.
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
+}
+
+fn write_new_key(path: &Path) -> Res<SealKey> {
+    let key = util::random_bytes::<32>();
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir)?;
+    }
+    util::write_private_atomic(path, &key)?;
+    Ok(key)
+}
+
+/// Moves the key of an earlier version to the configured place: copied whole (written and synced), read back and
+/// compared, and only then is the old file removed. A crash between the two leaves both files, equal: the next start
+/// finishes the removal. Two different keys are an error and nothing is touched.
+fn migrate_legacy(plan: &KeyPlan) -> Res<()> {
+    let Some(old) = plan.legacy.as_ref().filter(|o| **o != plan.file && o.exists()) else {
+        return Ok(());
+    };
+    let read = |p: &Path| std::fs::read(p).map_err(|e| format!("cannot read {}: {e}", p.display()));
+    let old_raw = read(old)?;
+    if SealKey::try_from(old_raw.as_slice()).is_err() {
+        eprintln!(
+            "the old key file {} does not hold 32 bytes: it is left as it is and not used",
+            old.display()
+        );
+        return Ok(());
+    }
+    if plan.file.exists() {
+        if read(&plan.file)? != old_raw {
+            return Err(format!(
+                "two different encryption keys exist, {} and {}: nothing was changed. Keep the one that goes with state.json and delete the other",
+                plan.file.display(),
+                old.display()
+            ));
+        }
+        std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
+        sync_dir(old);
+        eprintln!("the old key file {} was a copy of the key file: removed", old.display());
+        return Ok(());
+    }
+    if let Some(dir) = plan.file.parent() {
+        ensure_private_dir(dir)?;
+    }
+    util::write_private_atomic(&plan.file, &old_raw)?;
+    if read(&plan.file)? != old_raw {
+        let _ = std::fs::remove_file(&plan.file);
+        return Err(format!(
+            "the copy of the key to {} did not read back the same: nothing was changed",
+            plan.file.display()
+        ));
+    }
+    std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
+    sync_dir(old);
+    eprintln!(
+        "the encryption key moved from {} to {}",
+        old.display(),
+        plan.file.display()
+    );
+    Ok(())
+}
+
+/// What `open_key` did, besides giving the key.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// The key is the one of the file (made now if there was none and nothing was sealed).
+    Ready,
+    /// A new key replaced one that could not open the secrets: every sealed secret is to be emptied.
+    Reset,
+}
+
+/// The key to use at the start: the earlier place is migrated, then the key file is read (or made when nothing is sealed
+/// yet). If the secrets cannot be opened (the key is missing, damaged or another one) it is an error that says what to do,
+/// unless `plan.reset`: then a new key is made and `Reset` says every sealed secret must be emptied. `opens` tells whether a
+/// key opens the sealed secrets; a reset is not done when the key does, so that an option left on does not empty the
+/// secrets at every start.
+pub fn open_key(plan: &KeyPlan, sealed: bool, opens: &dyn Fn(&SealKey) -> bool) -> Res<(SealKey, KeyOutcome)> {
+    migrate_legacy(plan)?;
+    if plan.reset && sealed {
+        if let Ok(raw) = std::fs::read(&plan.file)
+            && let Ok(k) = SealKey::try_from(raw.as_slice())
+            && opens(&k)
+        {
+            eprintln!(
+                "reset_secrets is on but the key opens the stored secrets: nothing was emptied. Set it back to false"
+            );
+            return Ok((k, KeyOutcome::Ready));
+        }
+        let key = write_new_key(&plan.file)?;
+        return Ok((key, KeyOutcome::Reset));
+    }
+    Ok((load_key(&plan.file, sealed)?, KeyOutcome::Ready))
+}
+
 /// The key of `path`. If there is none yet it is made, unless `must_exist`: the state already holds sealed values, and a
 /// new key would make them unreadable for good, so that is an error and not a silent new start.
 ///
 /// A key file that is not 32 bytes (an empty one left by a crash, say) protects nothing if no secret is sealed yet, and
 /// is then made again; if secrets are sealed it is an explicit error, since they cannot be read without the real key.
 pub fn load_key(path: &Path, must_exist: bool) -> Res<SealKey> {
+    let how = "restore the key file from where it was kept (the add-on keeps it at /share/mailcp/state.key), or, to start over without those secrets, turn on reset_secrets (MAILCP_RESET_SECRETS=1): that makes a new key, empties every stored password and token and marks the mailboxes to reconnect; turn it off again after the start";
     if path.exists() {
         let raw = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         if let Ok(k) = <SealKey>::try_from(raw.as_slice()) {
@@ -100,20 +250,18 @@ pub fn load_key(path: &Path, must_exist: bool) -> Res<SealKey> {
         }
         if must_exist {
             return Err(format!(
-                "{} must hold exactly 32 bytes ({} found) and the state holds encrypted secrets: restore it from the backup",
+                "{} must hold exactly 32 bytes ({} found) and the state holds encrypted secrets: {how}",
                 path.display(),
                 raw.len()
             ));
         }
     } else if must_exist {
         return Err(format!(
-            "{} is missing but the state holds encrypted secrets: restore it from the backup",
+            "{} is missing but the state holds encrypted secrets: {how}",
             path.display()
         ));
     }
-    let key = util::random_bytes::<32>();
-    util::write_private_atomic(path, &key)?;
-    Ok(key)
+    write_new_key(path)
 }
 
 #[cfg(test)]
