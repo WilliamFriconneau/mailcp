@@ -51,7 +51,7 @@ should work (each mailbox can name its own servers).
 
 1. Add this repository to the add-on store: **Settings → Add-ons → Add-on store → ⋮ → Repositories** →
    `https://github.com/WilliamFriconneau/mailcp`.
-2. Install **Mail MCP**, set the options (see [the add-on documentation](ha-addon/mailcp/DOCS.md)), start it.
+2. Install **mailCP**, set the options (see [the add-on documentation](ha-addon/mailcp/DOCS.md)), start it.
 3. Open **Mail** in the sidebar, type the address of a mailbox and press **Continue**.
 4. Expose it to Claude (below), then add the custom connector in Claude with `https://<your public address>/mcp/<your name>` (your Home Assistant user name: each person has an address of their own).
 

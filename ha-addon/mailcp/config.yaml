@@ -1,4 +1,4 @@
-name: Mail MCP
+name: mailCP
 version: "20261203.5"
 slug: mailcp
 description: Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for Claude on the web

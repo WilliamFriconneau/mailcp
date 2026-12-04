@@ -1,4 +1,4 @@
-# Mail MCP
+# mailCP
 
 Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for Claude on the web.
 
