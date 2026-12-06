@@ -1,5 +1,5 @@
 name: mailCP
-version: "20261203.5"
+version: "20261206.1"
 slug: mailcp
 description: Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for Claude on the web
 url: https://github.com/WilliamFriconneau/mailcp
