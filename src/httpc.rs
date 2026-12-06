@@ -37,7 +37,7 @@ fn split(url: &str) -> Res<(String, u16, String)> {
         _ => (authority, 443),
     };
     if host.is_empty() || host.contains(['@', ' ']) {
-        return Err(format!("bad address: {url}"));
+        return Err(format!("bad address: {url}").into());
     }
     Ok((host.to_string(), port, path))
 }
@@ -60,7 +60,7 @@ fn split_loopback(url: &str) -> Res<(String, u16, String)> {
     };
     let ip = host.trim_start_matches('[').trim_end_matches(']');
     if !ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback()) {
-        return Err(format!("only https:// addresses are used: {url}"));
+        return Err(format!("only https:// addresses are used: {url}").into());
     }
     Ok((ip.to_string(), port, path))
 }
@@ -143,7 +143,7 @@ fn request_once(
 ) -> Res<Answer> {
     let plain = url.starts_with("http://");
     if plain && !allow_loopback {
-        return Err(format!("only https:// addresses are used: {url}"));
+        return Err(format!("only https:// addresses are used: {url}").into());
     }
     let (host, port, path) = if plain { split_loopback(url)? } else { split(url)? };
     let addr = (host.as_str(), port)
@@ -206,7 +206,7 @@ fn request_once(
         match s.read(&mut chunk) {
             Ok(0) => return Err("the server closed the connection".into()),
             Ok(n) => raw.extend_from_slice(&chunk[..n]),
-            Err(e) => return Err(format!("cannot read from {host}: {e}")),
+            Err(e) => return Err(format!("cannot read from {host}: {e}").into()),
         }
     };
     let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
@@ -237,7 +237,7 @@ fn request_once(
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
                 // A server that closes without a close_notify: what came is all there is.
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(format!("cannot read from {host}: {e}")),
+                Err(e) => return Err(format!("cannot read from {host}: {e}").into()),
             }
         }
     }
@@ -262,7 +262,7 @@ fn read_chunked(
                 buf.extend_from_slice(&tmp[..n]);
                 Ok(())
             }
-            Err(e) => Err(format!("cannot read the answer: {e}")),
+            Err(e) => Err(format!("cannot read the answer: {e}").into()),
         }
     };
     loop {

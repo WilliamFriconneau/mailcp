@@ -202,7 +202,11 @@ fn graph_id(r: &str) -> Res<&str> {
     r.trim()
         .strip_prefix("graph:")
         .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_=+.".contains(c)))
-        .ok_or_else(|| "`ref` must be the reference given by search_contacts".to_string())
+        .ok_or_else(|| {
+            "`ref` must be the reference given by search_contacts"
+                .to_string()
+                .into()
+        })
 }
 
 fn card_of(c: &serde_json::Value, book: &str) -> Card {
@@ -236,7 +240,7 @@ fn book(mb: &Mailbox, name: &str) -> Res<(String, String)> {
     books
         .into_iter()
         .find(|(_, n)| n.trim().eq_ignore_ascii_case(name.trim()))
-        .ok_or_else(|| format!("unknown address book: {name}. Existing: {}", names.join(", ")))
+        .ok_or_else(|| format!("unknown address book: {name}. Existing: {}", names.join(", ")).into())
 }
 
 fn cards(mb: &Mailbox, href: &str, name: &str, text: &str) -> Res<Vec<Card>> {
@@ -428,7 +432,7 @@ fn address_books(mb: &Mailbox, _a: &Args) -> Res<Value> {
         // A book that cannot be counted says why, instead of a count that looks like zero.
         match cards(mb, &href, &name, "") {
             Ok(c) => out.push(json!({"book": name, "ref": href, "contacts": c.len()})),
-            Err(e) => out.push(json!({"book": name, "ref": href, "contacts": null, "error": e})),
+            Err(e) => out.push(json!({"book": name, "ref": href, "contacts": null, "error": e.to_string()})),
         }
     }
     Ok(Value::Array(out))
@@ -624,7 +628,8 @@ fn relation_lines(items: &Value) -> Res<Vec<String>> {
             return Err(format!(
                 "relation type `{kind}` is not known. Use one of: {}",
                 RELATION_TYPES.join(", ")
-            ));
+            )
+            .into());
         }
         let name = it["name"]
             .as_str()
@@ -636,7 +641,7 @@ fn relation_lines(items: &Value) -> Res<Vec<String>> {
             (Some(n), None) => out.push(format!("X-RELATED;TYPE={kind};VALUE=text:{}", escape_text(n))),
             (None, Some(u)) if u.contains(':') => out.push(format!("X-RELATED;TYPE={kind}:{u}")),
             (None, Some(u)) => out.push(format!("X-RELATED;TYPE={kind}:urn:uuid:{u}")),
-            _ => return Err(format!("the {kind} relation needs exactly one of `name` or `uid`")),
+            _ => return Err(format!("the {kind} relation needs exactly one of `name` or `uid`").into()),
         }
     }
     Ok(out)
@@ -658,7 +663,7 @@ fn check_graph_relations(lines: &[String]) -> Res<()> {
         if !["spouse", "child", "manager", "assistant"].contains(&kind.as_str()) {
             return Err(format!(
                 "a Microsoft contact keeps only a spouse, children, a manager and an assistant: the `{kind}` relation cannot be stored. Put it in the note instead"
-            ));
+            ).into());
         }
         if *how != "name" {
             return Err("a Microsoft contact keeps the name of a relative, not a reference: give `name`".into());
@@ -666,7 +671,7 @@ fn check_graph_relations(lines: &[String]) -> Res<()> {
     }
     for single in ["spouse", "manager", "assistant"] {
         if rel.iter().filter(|(k, _, _)| k == single).count() > 1 {
-            return Err(format!("a Microsoft contact has one {single}"));
+            return Err(format!("a Microsoft contact has one {single}").into());
         }
     }
     Ok(())

@@ -338,7 +338,7 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
     let given = a.int("days");
     let days = given.unwrap_or(7);
     if !(1..=30).contains(&days) {
-        return Err(format!("`days` must be between 1 and 30 (got {days})"));
+        return Err(format!("`days` must be between 1 and 30 (got {days})").into());
     }
     let awaiting_days = awaiting_window(given);
     let me = mb.user.to_lowercase();
@@ -363,7 +363,7 @@ pub fn today(mb: &Mailbox, a: &Args) -> Res<Value> {
     out["important_unread"] = json!(cap(important_unread(&mut c, &me, days, known.as_ref())?, 15));
     match awaiting(&mut c, &me, awaiting_days) {
         Ok(v) => out["awaiting_reply"] = json!(cap(v, 15)),
-        Err(e) => notes.push(e),
+        Err(e) => notes.push(e.to_string()),
     }
     drop(c);
     if mb.with_events {

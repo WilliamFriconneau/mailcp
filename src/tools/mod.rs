@@ -172,7 +172,7 @@ impl Mailbox {
         let session = match crate::auth::session_for(a, cfg, store) {
             Ok(s) => s,
             Err(e) => {
-                self.setup_error = Some(e);
+                self.setup_error = Some(e.to_string());
                 return;
             }
         };
@@ -228,7 +228,7 @@ impl Mailbox {
     /// The login for IMAP: the password, or a fresh access token for a signed-in mailbox.
     pub fn mail_login(&self) -> Res<Login> {
         if let Some(e) = &self.setup_error {
-            return Err(e.clone());
+            return Err(e.clone().into());
         }
         let mut l = self.login.clone();
         if let Some(s) = &self.session {
@@ -239,7 +239,7 @@ impl Mailbox {
 
     pub fn imap(&self) -> Res<Lease> {
         if let Some(e) = &self.setup_error {
-            return Err(e.clone());
+            return Err(e.clone().into());
         }
         pool().get(&self.mail_login()?)
     }
@@ -264,15 +264,15 @@ impl Mailbox {
             })
             .take(80)
             .collect();
-        let fail = |e: String| {
-            format!(
+        let fail = |e: crate::util::Error| {
+            crate::util::Error::from(format!(
                 "the safety copy could not be written ({e}); nothing was changed. Check that the backups folder is writable on the server"
-            )
+            ))
         };
         let key = self
             .backup_key
             .as_ref()
-            .ok_or_else(|| fail("no encryption key".to_string()))?;
+            .ok_or_else(|| fail("no encryption key".into()))?;
         crate::backups::write(
             &self.backups,
             &self.person,
@@ -379,7 +379,7 @@ impl Args<'_> {
     }
 
     pub fn need(&self, key: &str) -> Res<&str> {
-        self.str(key).ok_or_else(|| format!("`{key}` is required"))
+        self.str(key).ok_or_else(|| format!("`{key}` is required").into())
     }
 
     pub fn or<'x>(&'x self, key: &str, default: &'x str) -> &'x str {
@@ -427,13 +427,16 @@ impl Args<'_> {
     }
 
     pub fn uid(&self, key: &str) -> Res<u32> {
-        let v = self.0.get(key).ok_or_else(|| format!("`{key}` is required"))?;
+        let v = self
+            .0
+            .get(key)
+            .ok_or_else(|| crate::util::Error::from(format!("`{key}` is required")))?;
         match v {
             Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
             Value::String(s) => s.trim().parse().ok(),
             _ => None,
         }
-        .ok_or_else(|| format!("`{key}` must be the numeric uid of a mail"))
+        .ok_or_else(|| format!("`{key}` must be the numeric uid of a mail").into())
     }
 
     pub fn value(&self, key: &str) -> Option<&Value> {

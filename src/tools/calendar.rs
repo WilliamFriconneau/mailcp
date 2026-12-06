@@ -145,18 +145,16 @@ pub fn parse_when(s: &str, tz: Tz) -> Res<DateTime<Tz>> {
             return tz
                 .from_local_datetime(&n)
                 .earliest()
-                .ok_or_else(|| format!("`{s}` does not exist in {tz} (clock change)"));
+                .ok_or_else(|| format!("`{s}` does not exist in {tz} (clock change)").into());
         }
     }
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return tz
             .from_local_datetime(&d.and_time(NaiveTime::MIN))
             .earliest()
-            .ok_or_else(|| format!("bad date {s}"));
+            .ok_or_else(|| format!("bad date {s}").into());
     }
-    Err(format!(
-        "`{s}` is not a date (use YYYY-MM-DDTHH:MM, or YYYY-MM-DD for a whole day)"
-    ))
+    Err(format!("`{s}` is not a date (use YYYY-MM-DDTHH:MM, or YYYY-MM-DD for a whole day)").into())
 }
 
 /// The value of DTSTART, DTEND, DUE… as a date-time in `tz`, and whether it is a whole day.
@@ -320,7 +318,7 @@ pub fn fetch_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
         }
         match crate::ics::events(src, from, to, mb.tz) {
             Ok(e) => events.extend(e),
-            Err(reason) => skipped.push(json!({"id": src.name, "reason": reason})),
+            Err(reason) => skipped.push(json!({"id": src.name, "reason": reason.to_string()})),
         }
     }
     Ok((events, skipped))
@@ -344,7 +342,9 @@ fn fetch_own_events(mb: &Mailbox, from: DateTime<Utc>, to: DateTime<Utc>, only: 
             for v in &items {
                 match graph::event_from_graph(v, &name, mb.tz) {
                     Ok(e) => out.push(e),
-                    Err(reason) => skipped.push(json!({"id": v["id"].as_str().unwrap_or(""), "reason": reason})),
+                    Err(reason) => {
+                        skipped.push(json!({"id": v["id"].as_str().unwrap_or(""), "reason": reason.to_string()}))
+                    }
                 }
             }
         }
@@ -398,9 +398,7 @@ fn calendars(mb: &Mailbox, _a: &Args) -> Res<Value> {
 fn list_events(mb: &Mailbox, a: &Args) -> Res<Value> {
     let past = a.int("past_days").unwrap_or(0);
     if !(0..=30).contains(&past) {
-        return Err(format!(
-            "past_days must be a whole number between 0 and 30 (got {past})"
-        ));
+        return Err(format!("past_days must be a whole number between 0 and 30 (got {past})").into());
     }
     let days = a.int("days").unwrap_or(14).clamp(0, 60);
     let details = a.bool("details").unwrap_or(false);
@@ -562,13 +560,13 @@ fn pick_graph_calendar(g: &graph::Graph, name: Option<&str>) -> Res<(String, Str
             .find(|c| c.2)
             .or(cals.first())
             .map(|c| (c.0.clone(), c.1.clone()))
-            .ok_or_else(|| "no calendar".to_string()),
+            .ok_or_else(|| "no calendar".to_string().into()),
         Some(w) => {
             let names: Vec<String> = cals.iter().map(|c| c.1.clone()).collect();
             cals.into_iter()
                 .find(|c| c.1.trim().eq_ignore_ascii_case(w.trim()))
                 .map(|c| (c.0, c.1))
-                .ok_or_else(|| format!("unknown calendar: {w}. Existing: {}", names.join(", ")))
+                .ok_or_else(|| format!("unknown calendar: {w}. Existing: {}", names.join(", ")).into())
         }
     }
 }
@@ -580,12 +578,12 @@ fn pick_calendar(mb: &Mailbox, name: Option<&str>) -> Res<(String, String)> {
         None => cals
             .into_iter()
             .find(|(_, n)| !tasks(n))
-            .ok_or_else(|| "no calendar".to_string()),
+            .ok_or_else(|| "no calendar".to_string().into()),
         Some(w) => {
             let names: Vec<String> = cals.iter().map(|(_, n)| n.clone()).collect();
             cals.into_iter()
                 .find(|(_, n)| n.trim().eq_ignore_ascii_case(w.trim()))
-                .ok_or_else(|| format!("unknown calendar: {w}. Existing: {}", names.join(", ")))
+                .ok_or_else(|| format!("unknown calendar: {w}. Existing: {}", names.join(", ")).into())
         }
     }
 }
@@ -681,7 +679,7 @@ pub fn find_event(mb: &Mailbox, uid: &str) -> Res<(String, Option<String>, Strin
             }
         }
     }
-    Err(format!("event not found: {uid}"))
+    Err(format!("event not found: {uid}").into())
 }
 
 /// Removes the lines of the event whose property is in `drop` and adds `add` before END:VEVENT.
@@ -807,7 +805,7 @@ fn hhmm(s: &str, default: (u32, u32)) -> Res<(u32, u32)> {
         .ok_or_else(|| format!("`{s}` is not a time (HH:MM)"))?;
     match (h.trim().parse::<u32>(), m.trim().parse::<u32>()) {
         (Ok(h), Ok(m)) if h < 24 && m < 60 => Ok((h, m)),
-        _ => Err(format!("`{s}` is not a time (HH:MM)")),
+        _ => Err(format!("`{s}` is not a time (HH:MM)").into()),
     }
 }
 
@@ -892,10 +890,10 @@ fn valid_attendees(list: &[String]) -> Res<Vec<String>> {
         .map(|p| {
             let t = p.trim();
             let bad = |why: &str| {
-                format!(
+                crate::util::Error::from(format!(
                     "`{}` is not a valid address ({why}): nothing was sent",
                     p.escape_debug()
-                )
+                ))
             };
             // A quoted local part such as "a,b"@x.fr is a valid address for lettre, but the comma, the semicolon, the
             // quote and spaces would split or alter the property and the mail recipients: refused.

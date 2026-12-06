@@ -14,7 +14,7 @@ use crate::imap::Imap;
 use crate::provider::{self, Kind, Servers, Source};
 use crate::state::{Account, Connection, KEY_DAYS, KEY_DAYS_DEFAULT, Level, OAuthLink, Rights, ZONES, now};
 use crate::tr;
-use crate::util::{html_escape, truncate};
+use crate::util::{Res, html_escape, truncate};
 use chrono::TimeZone;
 use std::collections::HashMap;
 
@@ -1457,16 +1457,16 @@ fn account_from_form(l: Lang, person: &str, f: &HashMap<String, String>) -> Resu
 /// What a test found out.
 struct Check {
     /// Signing in to the mail server.
-    mail: Result<(), String>,
+    mail: Res<()>,
     /// How many calendars were found.
-    calendars: Result<usize, String>,
+    calendars: Res<usize>,
 }
 
 /// Tries to sign in to the mail server and to find the calendars: what the person needs to know before saving.
-fn check(a: &Account, app: &App) -> Result<Check, String> {
+fn check(a: &Account, app: &App) -> Res<Check> {
     let mb = app.mailbox(a);
     if let Some(e) = &mb.setup_error {
-        return Err(e.clone());
+        return Err(e.clone().into());
     }
     let mail = mb
         .mail_login()
@@ -1493,7 +1493,7 @@ fn check_line(l: Lang, c: &Check) -> String {
 }
 
 /// The result of a test, as a card a person can read: one line per thing tried.
-fn check_card(l: Lang, a: &Account, c: &Result<Check, String>) -> String {
+fn check_card(l: Lang, a: &Account, c: &Res<Check>) -> String {
     let line = |ok: bool, text: String| {
         format!(
             "<li class={}><b>{}</b> {}</li>",
@@ -1503,7 +1503,7 @@ fn check_card(l: Lang, a: &Account, c: &Result<Check, String>) -> String {
         )
     };
     let items = match c {
-        Err(e) => line(false, e.clone()),
+        Err(e) => line(false, e.to_string()),
         Ok(c) => {
             let mail = match &c.mail {
                 Ok(()) => line(
@@ -1596,7 +1596,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
                             "Calendar read: {n} event(s) in the next 30 days."
                         ),
                     ),
-                    Err(e) => (false, e),
+                    Err(e) => (false, e.to_string()),
                 };
                 let card = format!(
                     "<section class=\"card result\" role=status><div class=title>{}</div><ul><li class={}><b>{}</b> {}</li></ul></section>",
@@ -1924,7 +1924,7 @@ fn servers_values(s: &Servers) -> HashMap<String, String> {
 
 /// Step two for a password mailbox: it is tried before it is saved, and a failure shows the form again, filled in.
 /// How many events a subscription has in the next 30 days (reads it afresh).
-fn ics_events_soon(app: &App, a: &Account) -> Result<usize, String> {
+fn ics_events_soon(app: &App, a: &Account) -> Res<usize> {
     let tz = a.timezone.parse().unwrap_or(app.cfg.timezone);
     let now = chrono::Utc::now();
     crate::ics::events(
@@ -2032,7 +2032,7 @@ fn add_mailbox(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, 
             };
         }
         Ok(c) => check_line(l, &c),
-        Err(e) => e,
+        Err(e) => e.to_string(),
     };
     let mut values = f.clone();
     values.remove("password");

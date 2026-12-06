@@ -6,7 +6,7 @@
 use crate::app::App;
 use crate::http::{Req, Resp};
 use crate::state::now;
-use crate::util::{self, Res};
+use crate::util::{self, Error, Res, coded};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -292,20 +292,26 @@ fn pending(dir: &Path, person: &str) -> usize {
 }
 
 /// Keeps a file for `person`. The error carries the HTTP status to answer.
-pub fn save(dir: &Path, person: &str, filename: &str, data: &[u8]) -> Result<Stored, (u16, String)> {
+pub fn save(dir: &Path, person: &str, filename: &str, data: &[u8]) -> Result<Stored, (u16, Error)> {
     if data.is_empty() {
         return Err((400, "the file is empty".into()));
     }
     if data.len() > MAX_FILE {
-        return Err((413, format!("the file is over {} MB", MAX_FILE / 1024 / 1024)));
+        return Err((
+            413,
+            coded(
+                "attachment_too_big",
+                format!("the file is over {} MB", MAX_FILE / 1024 / 1024),
+            ),
+        ));
     }
-    let io = |e: std::io::Error| (500, format!("cannot keep the file: {e}"));
+    let io = |e: std::io::Error| (500, Error::from(format!("cannot keep the file: {e}")));
     std::fs::create_dir_all(dir).map_err(io)?;
     sweep(dir);
     if pending(dir, person) >= MAX_PENDING {
         return Err((
             429,
-            format!("{MAX_PENDING} files are already waiting: send them, or wait for them to expire"),
+            format!("{MAX_PENDING} files are already waiting: send them, or wait for them to expire").into(),
         ));
     }
     let filename = sanitize_filename(filename);
@@ -319,7 +325,7 @@ pub fn save(dir: &Path, person: &str, filename: &str, data: &[u8]) -> Result<Sto
     };
     // The content first: an id exists only once its sidecar does.
     util::write_private_atomic(&data_path(dir, &id), data).map_err(|e| (500, e))?;
-    let side = serde_json::to_vec(&meta).map_err(|e| (500, e.to_string()))?;
+    let side = serde_json::to_vec(&meta).map_err(|e| (500, Error::from(e.to_string())))?;
     if let Err(e) = util::write_private_atomic(&meta_path(dir, &id), &side) {
         remove_all(dir, &id);
         return Err((500, e));
@@ -368,15 +374,15 @@ pub fn claim(dir: &Path, person: &str, id: &str) -> Res<Claim> {
         )
     };
     if dir.as_os_str().is_empty() || !valid_id(id) {
-        return Err(unknown());
+        return Err(unknown().into());
     }
     let meta = read_meta(&meta_path(dir, id)).ok_or_else(unknown)?;
     if meta.person != person {
-        return Err(unknown());
+        return Err(unknown().into());
     }
     if meta.expires <= now() {
         remove_all(dir, id);
-        return Err(unknown());
+        return Err(unknown().into());
     }
     // Only one taker wins the rename.
     std::fs::rename(meta_path(dir, id), claim_path(dir, id)).map_err(|_| unknown())?;

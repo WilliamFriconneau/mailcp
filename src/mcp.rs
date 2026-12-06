@@ -171,7 +171,9 @@ fn pick(app: &App, conn: &Connection, wanted: Option<&str>) -> Res<Account> {
             let w = w.trim().to_lowercase();
             mine.into_iter()
                 .find(|a| a.id == w || a.label.to_lowercase() == w || a.user.to_lowercase() == w)
-                .ok_or_else(|| format!("unknown mailbox `{w}`: see list_accounts"))
+                .ok_or_else(|| {
+                    crate::util::coded("unknown_mailbox", format!("unknown mailbox `{w}`: see list_accounts"))
+                })
         }
         // Calendar subscriptions are not mailboxes: they never make a choice necessary.
         (None, _) => {
@@ -288,7 +290,7 @@ fn outer_cursor(a: &Args) -> Res<serde_json::Map<String, Value>> {
         .map_err(|_| bad())?;
     match serde_json::from_slice::<Value>(&raw) {
         Ok(Value::Object(m)) => Ok(m),
-        _ => Err(bad()),
+        _ => Err(bad().into()),
     }
 }
 
@@ -298,7 +300,15 @@ fn fanout(app: &App, conn: &Connection, tool: &Tool, args: &Value, boxes: &[Acco
     let a = Args(args);
     let outer = match outer_cursor(&a) {
         Ok(o) => o,
-        Err(e) => return journal(app, conn, (tool.name, "*", ""), text_result(e, true), "failed"),
+        Err(e) => {
+            return journal(
+                app,
+                conn,
+                (tool.name, "*", ""),
+                text_result(e.to_string(), true),
+                "failed",
+            );
+        }
     };
     let jobs: Vec<(&Account, Option<String>)> = boxes
         .iter()
@@ -324,7 +334,7 @@ fn fanout(app: &App, conn: &Connection, tool: &Tool, args: &Value, boxes: &[Acco
                         };
                     }
                     match &mb.setup_error {
-                        Some(e) => Err(e.clone()),
+                        Some(e) => Err(e.clone().into()),
                         None => (tool.run)(&mb, &Args(&one)),
                     }
                 })
@@ -345,7 +355,7 @@ fn fanout(app: &App, conn: &Connection, tool: &Tool, args: &Value, boxes: &[Acco
     for (b, cur, r) in answers {
         match r {
             Ok(v) => ok.push((b, cur, v)),
-            Err(e) => errors.push(json!({"mailbox": b.id, "error": with_hint(e)})),
+            Err(e) => errors.push(json!({"mailbox": b.id, "error": with_hint(e.to_string())})),
         }
     }
     if ok.is_empty() && !errors.is_empty() {
@@ -462,7 +472,15 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
     }
     let account = match pick(app, conn, a.str("account")) {
         Ok(x) => x,
-        Err(e) => return journal(app, conn, (name, "", ""), text_result(e, true), "no-mailbox"),
+        Err(e) => {
+            return journal(
+                app,
+                conn,
+                (name, "", ""),
+                text_result(e.to_string(), true),
+                "no-mailbox",
+            );
+        }
     };
     // A calendar subscription only has what reads calendars: everything else says why it does not apply.
     if account.is_ics() && !ICS_TOOLS.contains(&name) {
@@ -530,7 +548,7 @@ fn call(app: &App, conn: &Connection, params: &Value) -> Value {
     let (r, detail) = match (tool.run)(&mb, &a) {
         Ok(Value::String(s)) => (text_result(s, false), ""),
         Ok(v) => (text_result(serde_json::to_string(&v).unwrap_or_default(), false), ""),
-        Err(e) => (text_result(with_hint(e), true), "failed"),
+        Err(e) => (text_result(with_hint(e.to_string()), true), "failed"),
     };
     if !keys.is_empty() {
         if r["isError"] == json!(true) {

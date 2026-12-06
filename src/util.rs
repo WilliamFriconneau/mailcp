@@ -7,8 +7,75 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
-/// Result type of everything a tool does: the error text is shown to the assistant.
-pub type Res<T> = Result<T, String>;
+/// A failure with a stable machine code and a text for the assistant.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Error {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// A failure that says what went wrong and gives it a code a client can test.
+pub fn coded(code: &'static str, message: impl Into<String>) -> Error {
+    Error {
+        code,
+        message: message.into(),
+    }
+}
+
+impl Error {
+    pub fn as_str(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Error")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl std::ops::Deref for Error {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Error {
+        Error { code: "error", message }
+    }
+}
+
+impl From<&str> for Error {
+    fn from(message: &str) -> Error {
+        Error {
+            code: "error",
+            message: message.to_string(),
+        }
+    }
+}
+
+impl From<Error> for String {
+    fn from(e: Error) -> String {
+        e.message
+    }
+}
+
+/// Result type of everything a tool does: the error text is shown to the assistant, its code to the client.
+pub type Res<T> = Result<T, Error>;
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
@@ -72,7 +139,7 @@ pub fn retry_transient<T>(attempts: usize, mut f: impl FnMut() -> Res<T>) -> Res
                 std::thread::sleep(wait);
                 wait *= 3;
             }
-            Err(e) if tries > 1 => return Err(format!("{e} (after {tries} attempts)")),
+            Err(e) if tries > 1 => return Err(format!("{e} (after {tries} attempts)").into()),
             other => return other,
         }
     }
@@ -632,7 +699,7 @@ mod tests {
             calls += 1;
             Err("login refused by x".into())
         });
-        assert_eq!((calls, r), (1, Err("login refused by x".to_string())));
+        assert_eq!((calls, r), (1, Err("login refused by x".into())));
         let mut calls = 0;
         let e = retry_transient::<u8>(2, || {
             calls += 1;
