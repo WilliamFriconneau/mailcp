@@ -591,7 +591,7 @@ fn meeting_notes(mb: &Mailbox, a: &Args) -> Res<Value> {
         None | Some("all" | "both") => vec![Source::Gemini, Source::Claude],
         Some("gemini") => vec![Source::Gemini],
         Some("claude") => vec![Source::Claude],
-        Some(other) => return Err(format!("`source` must be gemini, claude or all (got `{other}`)")),
+        Some(other) => return Err(format!("`source` must be gemini, claude or all (got `{other}`)").into()),
     };
     let mut notes: Vec<String> = Vec::new();
     if mb.provider != Some(Provider::Google) && wanted.contains(&Source::Gemini) {

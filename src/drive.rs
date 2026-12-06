@@ -172,7 +172,10 @@ impl Drive {
         );
         let mut renewed = false;
         loop {
-            let token = self.session.token(Resource::Drive).map_err(DriveError::Failed)?;
+            let token = self
+                .session
+                .token(Resource::Drive)
+                .map_err(|e| DriveError::Failed(e.to_string()))?;
             let a = httpc::request_capped(
                 &url,
                 &[
@@ -186,7 +189,7 @@ impl Drive {
                 if e.contains("too large") {
                     DriveError::TooLarge
                 } else {
-                    DriveError::Failed(e)
+                    DriveError::Failed(e.to_string())
                 }
             })?;
             if a.status == 401 && !renewed {

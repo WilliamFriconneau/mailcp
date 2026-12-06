@@ -679,7 +679,7 @@ impl Store {
                 }
             }
             if d.clients.len() >= MAX_CLIENTS {
-                return Err("too many registered clients".to_string());
+                return Err("too many registered clients".to_string().into());
             }
             let id = format!("mcp_{}", &util::token()[..24]);
             d.clients.insert(
@@ -796,7 +796,7 @@ impl Store {
     /// connection. Once expired it is refused like any expired token, and its connection stays to be renewed or revoked.
     pub fn issue_key(&self, person: &str, name: &str, rights: Rights, days: i64) -> Res<String> {
         if !KEY_DAYS.contains(&days) {
-            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})"));
+            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})").into());
         }
         self.write(|d| {
             let t = now();
@@ -855,7 +855,7 @@ impl Store {
     /// Returns the new expiry.
     pub fn renew_key(&self, conn_id: &str, person: &str, all: bool, days: i64) -> Res<Option<i64>> {
         if !KEY_DAYS.contains(&days) {
-            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})"));
+            return Err(format!("a key lasts 30, 90, 180 or 365 days (got {days})").into());
         }
         self.write(|d| {
             let c = d.connections.get_mut(conn_id)?;

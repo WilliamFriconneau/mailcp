@@ -4,7 +4,7 @@ use super::{Args, Kind, MAIL_WARNING, Mailbox, P, Tool, idempotency, opt, req};
 use crate::auth::Provider;
 use crate::imap::{self, Imap, Seg, string, t};
 use crate::uploads;
-use crate::util::{self, Res};
+use crate::util::{self, Res, coded};
 use base64::Engine as _;
 use lettre::address::Envelope;
 use lettre::message::header::{self, ContentType};
@@ -67,7 +67,17 @@ pub fn tools() -> Vec<Tool> {
                 opt("cursor", "string", "The cursor given by the previous page"),
                 opt("has_attachments", "boolean", "Only mails with attachments"),
                 opt("folder", "string", "Folder name, INBOX by default"),
-                opt("limit", "integer", "At most this many, 30 by default, 100 at most")
+                opt("limit", "integer", "At most this many, 30 by default, 100 at most"),
+                opt(
+                    "fields",
+                    "strings",
+                    "Only these keys of each result: id, date, from, subject, preview, unread, starred"
+                ),
+                opt(
+                    "max_body_chars",
+                    "integer",
+                    "Longest preview, 100 characters by default; 0 leaves it out"
+                )
             ],
             search_mails
         ),
@@ -78,7 +88,17 @@ pub fn tools() -> Vec<Tool> {
             [
                 req("uid", "string", "The id from list_mails or search_mails"),
                 opt("full", "boolean", "true: the whole text, quoted history included"),
-                opt("folder", "string", "Folder name, INBOX by default")
+                opt("folder", "string", "Folder name, INBOX by default"),
+                opt(
+                    "fields",
+                    "strings",
+                    "Only these keys in a JSON object: uid, from, to, cc, date, subject, attachments, body"
+                ),
+                opt(
+                    "max_body_chars",
+                    "integer",
+                    "Longest body, 6000 characters by default (12000 with full)"
+                )
             ],
             read_mail
         ),
@@ -302,7 +322,7 @@ pub(super) fn open(mb: &Mailbox, folder: &str, write: bool) -> Res<crate::imap::
 fn parse(raw: &[u8]) -> Res<mail_parser::Message<'_>> {
     MessageParser::new()
         .parse(raw)
-        .ok_or_else(|| "this mail cannot be read".to_string())
+        .ok_or_else(|| "this mail cannot be read".to_string().into())
 }
 
 fn display(l: Option<mail_parser::AddressList<'_>>) -> String {
@@ -373,9 +393,25 @@ pub(super) fn first_sender(m: &mail_parser::Message<'_>) -> String {
     util::clean_name(&s, 80)
 }
 
+/// How a list of mails is shown: the keys kept, and the length of a preview. Both defaults are the old answer.
+#[derive(Clone, Default)]
+pub(super) struct ListOpts {
+    pub fields: Option<Vec<String>>,
+    pub preview_chars: usize,
+}
+
+impl ListOpts {
+    pub fn standard() -> ListOpts {
+        ListOpts {
+            fields: None,
+            preview_chars: 100,
+        }
+    }
+}
+
 /// The compact summary of mails: id, date, sender, subject, a one-line preview; `unread` and `starred` only when true.
-fn summaries(c: &mut Imap, uids: &[u32]) -> Res<Vec<Value>> {
-    let mut out = Vec::new();
+fn summaries(c: &mut Imap, uids: &[u32], o: &ListOpts) -> Res<Vec<Value>> {
+    let mut out: Vec<(u32, Value)> = Vec::new();
     for h in c.fetch_previews(uids)? {
         let m = MessageParser::new().parse(&h.raw);
         let flag = |f: &str| h.flags.iter().any(|x| x.eq_ignore_ascii_case(f));
@@ -384,7 +420,9 @@ fn summaries(c: &mut Imap, uids: &[u32]) -> Res<Vec<Value>> {
             r["date"] = json!(short_date(m));
             r["from"] = json!(first_sender(m));
             r["subject"] = json!(util::clean_name(m.subject().unwrap_or(""), 120));
-            r["preview"] = json!(util::preview(&body_of(m), 100));
+            if o.preview_chars > 0 {
+                r["preview"] = json!(util::preview(&body_of(m), o.preview_chars));
+            }
         }
         if !flag("\\Seen") {
             r["unread"] = json!(true);
@@ -392,10 +430,19 @@ fn summaries(c: &mut Imap, uids: &[u32]) -> Res<Vec<Value>> {
         if flag("\\Flagged") {
             r["starred"] = json!(true);
         }
-        out.push(r);
+        if let Some(fields) = &o.fields {
+            let mut kept = serde_json::Map::new();
+            for f in fields {
+                if let Some(v) = r.get(f) {
+                    kept.insert(f.clone(), v.clone());
+                }
+            }
+            r = Value::Object(kept);
+        }
+        out.push((h.uid, r));
     }
-    out.sort_by_key(|r| std::cmp::Reverse(r["id"].as_u64().unwrap_or(0)));
-    Ok(out)
+    out.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+    Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
 /// How many of the items fit in `max` characters (at least one).
@@ -412,10 +459,10 @@ pub fn fit(items: &[Value], max: usize) -> usize {
 
 /// A page of a list: the newest `limit` uids below `before`, summarised, cut at the size cap, with the cursor of the
 /// next page when there is one.
-fn page(c: &mut Imap, uids: Vec<u32>, limit: usize, before: Option<u32>) -> Res<Value> {
+fn page(c: &mut Imap, uids: Vec<u32>, limit: usize, before: Option<u32>, o: &ListOpts) -> Res<Value> {
     let below: Vec<u32> = uids.into_iter().filter(|u| before.is_none_or(|b| *u < b)).collect();
     let chosen = last_n(below.clone(), limit);
-    let mut items = summaries(c, &chosen)?;
+    let mut items = summaries(c, &chosen, o)?;
     let kept = fit(&items, MAX_REPLY);
     let cut = kept < items.len();
     items.truncate(kept);
@@ -437,7 +484,7 @@ fn page(c: &mut Imap, uids: Vec<u32>, limit: usize, before: Option<u32>) -> Res<
 /// "N days back" as an IMAP date. N is bounded: a huge value overflows the date arithmetic.
 pub(super) fn since_days(days: i64) -> Res<String> {
     if !(1..=3650).contains(&days) {
-        return Err(format!("`days` must be between 1 and 3650 (got {days})"));
+        return Err(format!("`days` must be between 1 and 3650 (got {days})").into());
     }
     Ok((chrono::Utc::now() - chrono::Duration::days(days))
         .format("%d-%b-%Y")
@@ -474,7 +521,7 @@ fn list_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
         ""
     };
     let uids = c.uid_search(vec![imap::t(&format!("SINCE {since}{unread}"))])?;
-    page(&mut c, uids, limit_of(a, 25), cursor_of(a)?)
+    page(&mut c, uids, limit_of(a, 25), cursor_of(a)?, &ListOpts::standard())
 }
 
 fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
@@ -507,7 +554,43 @@ fn search_mails(mb: &Mailbox, a: &Args) -> Res<Value> {
         flag(&mut crit, "ALL");
     }
     let uids = c.uid_search(crit)?;
-    page(&mut c, uids, limit_of(a, 30), cursor_of(a)?)
+    let o = ListOpts {
+        fields: fields_arg(a, &SEARCH_FIELDS)?,
+        preview_chars: max_chars(a, 100)?,
+    };
+    page(&mut c, uids, limit_of(a, 30), cursor_of(a)?, &o)
+}
+
+/// The fields a caller may ask for, in order; an unknown one is refused with the list.
+const READ_FIELDS: [&str; 8] = ["uid", "from", "to", "cc", "date", "subject", "attachments", "body"];
+const SEARCH_FIELDS: [&str; 7] = ["id", "date", "from", "subject", "preview", "unread", "starred"];
+
+fn fields_arg(a: &Args, accepted: &[&str]) -> Res<Option<Vec<String>>> {
+    let Some(fields) = a.strings("fields") else {
+        return Ok(None);
+    };
+    let mut out: Vec<String> = Vec::new();
+    for f in fields {
+        if !accepted.contains(&f.as_str()) {
+            return Err(coded(
+                "invalid_field",
+                format!("unknown field `{f}`: accepted fields are {}", accepted.join(", ")),
+            ));
+        }
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A character cap: absent gives the old default, a negative one is refused.
+fn max_chars(a: &Args, default: usize) -> Res<usize> {
+    match a.int("max_body_chars") {
+        None => Ok(default),
+        Some(n) if n >= 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
+        Some(n) => Err(format!("`max_body_chars` must be 0 or more (got {n})").into()),
+    }
 }
 
 pub(super) fn body_of(m: &mail_parser::Message<'_>) -> String {
@@ -524,21 +607,53 @@ fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let mut c = open(mb, folder, false)?;
     let h = c
         .fetch_message(uid)?
-        .ok_or_else(|| format!("mail {uid} not found in {folder}"))?;
+        .ok_or_else(|| coded("not_found", format!("mail {uid} not found in {folder}")))?;
     let m = parse(&h.raw)?;
-    let names: Vec<String> = attachments_of(&m)
+    let fields = fields_arg(a, &READ_FIELDS)?;
+    let atts: Vec<(String, u64)> = attachments_of(&m)
         .iter()
         .filter_map(|p| {
             p.attachment_name()
-                .map(|n| format!("{n} ({} KB)", p.decoded().len().div_ceil(1000)))
+                .map(|n| (n.to_string(), p.decoded().len().div_ceil(1000) as u64))
         })
         .collect();
+    let full = a.bool("full").unwrap_or(false);
+    let source = if full {
+        body_of(&m)
+    } else {
+        util::without_quoted(&body_of(&m))
+    };
+    let body = util::plain_text(&source, max_chars(a, if full { 12000 } else { 6000 })?);
+    let date = m.date().map(|d| d.to_rfc822()).unwrap_or_default();
+    if let Some(fields) = fields {
+        let mut out = serde_json::Map::new();
+        for f in fields {
+            let v = match f.as_str() {
+                "uid" => json!(uid),
+                "from" => json!(display(m.from())),
+                "to" => json!(display(m.to())),
+                "cc" => json!(display(m.cc())),
+                "date" => json!(date),
+                "subject" => json!(m.subject().unwrap_or("")),
+                "attachments" => json!(
+                    atts.iter()
+                        .map(|(name, size_kb)| json!({"name": name, "size_kb": size_kb}))
+                        .collect::<Vec<_>>()
+                ),
+                "body" => json!(body),
+                _ => unreachable!("fields_arg checked `{f}`"),
+            };
+            out.insert(f, v);
+        }
+        return Ok(Value::Object(out));
+    }
+    let names: Vec<String> = atts.iter().map(|(n, kb)| format!("{n} ({kb} KB)")).collect();
     let text = [
         MAIL_WARNING.to_string(),
         format!("From: {}", display(m.from())),
         format!("To: {}", display(m.to())),
         format!("Cc: {}", display(m.cc())),
-        format!("Date: {}", m.date().map(|d| d.to_rfc822()).unwrap_or_default()),
+        format!("Date: {date}"),
         format!("Subject: {}", m.subject().unwrap_or("")),
         format!(
             "Attachments: {}",
@@ -549,11 +664,7 @@ fn read_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
             }
         ),
         String::new(),
-        if a.bool("full").unwrap_or(false) {
-            util::plain_text(&body_of(&m), 12000)
-        } else {
-            util::plain_text(&util::without_quoted(&body_of(&m)), 6000)
-        },
+        body,
     ]
     .join("\n");
     Ok(Value::String(text))
@@ -563,7 +674,9 @@ fn get_attachments(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let wanted = a.str("name");
     let mut c = open(mb, folder_arg(a), false)?;
-    let h = c.fetch_message(uid)?.ok_or_else(|| format!("mail {uid} not found"))?;
+    let h = c
+        .fetch_message(uid)?
+        .ok_or_else(|| coded("not_found", format!("mail {uid} not found")))?;
     drop(c);
     let m = parse(&h.raw)?;
     let mut out = Vec::new();
@@ -624,9 +737,9 @@ fn attachments_arg(mb: &Mailbox, a: &Args) -> Res<Vec<Att>> {
                 .decode(b64.trim())
                 .map_err(|_| format!("`content_base64` of {name} is not valid base64"))?;
             if data.len() > mb.max_attachment {
-                return Err(format!(
-                    "attachment too big (over {} MB): {name}",
-                    mb.max_attachment / 1_000_000
+                return Err(coded(
+                    "attachment_too_big",
+                    format!("attachment too big (over {} MB): {name}", mb.max_attachment / 1_000_000),
                 ));
             }
             out.push(Att {
@@ -663,20 +776,23 @@ fn uploaded(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>)> {
         Some(_) => return Err("attachment_ids must be a list of ids (strings)".into()),
     };
     if ids.len() > uploads::MAX_IDS {
-        return Err(format!("at most {} attachment_ids per mail", uploads::MAX_IDS));
+        return Err(format!("at most {} attachment_ids per mail", uploads::MAX_IDS).into());
     }
     let mut claims: Vec<uploads::Claim> = Vec::new();
     let mut total = 0;
     for (i, id) in ids.iter().enumerate() {
         if ids[..i].contains(id) {
-            return Err(format!("attachment_id `{id}` is listed twice"));
+            return Err(format!("attachment_id `{id}` is listed twice").into());
         }
         let c = uploads::claim(&mb.uploads, &mb.person, id)?;
         total += c.data.len();
         if total > uploads::MAX_FILE {
-            return Err(format!(
-                "the attached files are over {} MB together",
-                uploads::MAX_FILE / 1024 / 1024
+            return Err(coded(
+                "attachment_too_big",
+                format!(
+                    "the attached files are over {} MB together",
+                    uploads::MAX_FILE / 1024 / 1024
+                ),
             ));
         }
         claims.push(c);
@@ -719,7 +835,7 @@ fn all_attachments(mb: &Mailbox, a: &Args) -> Res<(Vec<Att>, Vec<uploads::Claim>
 }
 
 fn mailboxes(s: &str) -> Res<Mailboxes> {
-    Mailboxes::from_str(s).map_err(|e| format!("bad address list `{s}`: {e}"))
+    Mailboxes::from_str(s).map_err(|e| format!("bad address list `{s}`: {e}").into())
 }
 
 fn sender(mb: &Mailbox) -> Res<lettre::message::Mailbox> {
@@ -888,7 +1004,7 @@ fn reachable(host: &str, port: u16) -> Res<()> {
             .ok_or_else(|| format!("no address for {host}"))?;
         std::net::TcpStream::connect_timeout(&addr, util::net_timeout(15))
             .map(|_| ())
-            .map_err(|e| format!("cannot reach the SMTP server {host}:{port}: {e}. Nothing was sent"))
+            .map_err(|e| format!("cannot reach the SMTP server {host}:{port}: {e}. Nothing was sent").into())
     })
 }
 
@@ -1010,7 +1126,9 @@ fn prefixed(subject: &str, prefixes: &[&str], add: &str) -> String {
 fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = open(mb, folder_arg(a), true)?;
-    let h = c.fetch_message(uid)?.ok_or_else(|| format!("mail {uid} not found"))?;
+    let h = c
+        .fetch_message(uid)?
+        .ok_or_else(|| coded("not_found", format!("mail {uid} not found")))?;
     let m = parse(&h.raw)?;
     let reply_to = addresses(m.reply_to());
     let to = if reply_to.is_empty() {
@@ -1070,7 +1188,9 @@ fn reply_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
 fn forward_mail(mb: &Mailbox, a: &Args) -> Res<Value> {
     let uid = a.uid("uid")?;
     let mut c = open(mb, folder_arg(a), true)?;
-    let h = c.fetch_message(uid)?.ok_or_else(|| format!("mail {uid} not found"))?;
+    let h = c
+        .fetch_message(uid)?
+        .ok_or_else(|| coded("not_found", format!("mail {uid} not found")))?;
     let m = parse(&h.raw)?;
     let mut atts = Vec::new();
     for p in attachments_of(&m) {
@@ -1172,7 +1292,8 @@ fn draft_recipients(m: &mail_parser::Message<'_>) -> Res<Vec<Address>> {
                     return Err(format!(
                         "the draft has a recipient without an address in {field} (`{}`): nothing was sent",
                         mailbox.name().unwrap_or("").escape_debug()
-                    ));
+                    )
+                    .into());
                 }
             }
         }
@@ -1185,6 +1306,7 @@ fn draft_recipients(m: &mail_parser::Message<'_>) -> Res<Vec<Address>> {
                     "the draft has an invalid recipient `{}` ({e}): nothing was sent",
                     x.escape_debug()
                 )
+                .into()
             })
         })
         .collect::<Res<Vec<_>>>()?;
@@ -1201,7 +1323,7 @@ fn send_draft(mb: &Mailbox, a: &Args) -> Res<Value> {
     c.select(&drafts, true)?;
     let h = c
         .fetch_message(uid)?
-        .ok_or_else(|| format!("draft {uid} not found in {drafts}"))?;
+        .ok_or_else(|| coded("not_found", format!("draft {uid} not found in {drafts}")))?;
     let m = parse(&h.raw)?;
     let to = draft_recipients(&m)?;
     let from = Address::from_str(&mb.user).map_err(|e| e.to_string())?;
@@ -1305,7 +1427,8 @@ fn guard_system_folder(mb: &Mailbox, c: &mut Imap, name: &str, what: &str) -> Re
     if mb.provider == Some(Provider::Google) && gmail_system_folder(c, name)? {
         return Err(format!(
             "{what} refused: \"{name}\" is a system folder of Gmail (only your own labels can be changed)"
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -1314,7 +1437,7 @@ fn create_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
     let name = a.need("name")?;
     let mut c = mb.imap()?;
     if mb.provider == Some(Provider::Google) && (name.starts_with('[') || name.eq_ignore_ascii_case("INBOX")) {
-        return Err(format!("\"{name}\" is reserved by Gmail: choose another label name"));
+        return Err(format!("\"{name}\" is reserved by Gmail: choose another label name").into());
     }
     c.create(name)?;
     Ok(json!(format!("folder created: {name}")))
@@ -1333,9 +1456,11 @@ fn delete_folder(mb: &Mailbox, a: &Args) -> Res<Value> {
     let name = a.need("name")?;
     let mut c = mb.imap()?;
     guard_system_folder(mb, &mut c, name, "deletion")?;
-    let (n, _) = c.status(name).map_err(|_| format!("folder not found: {name}"))?;
+    let (n, _) = c
+        .status(name)
+        .map_err(|_| coded("invalid_folder", format!("folder not found: {name}")))?;
     if n > 0 {
-        return Err(format!("folder \"{name}\" is not empty ({n} mails): refused"));
+        return Err(format!("folder \"{name}\" is not empty ({n} mails): refused").into());
     }
     c.delete_folder(name)?;
     Ok(json!(format!("empty folder deleted: {name}")))
@@ -1406,7 +1531,7 @@ fn batch(mb: &Mailbox, a: &Args, one: fn(&Mailbox, &Args) -> Res<Value>) -> Res<
         }
         match one(mb, &Args(&args)) {
             Ok(v) => results.push(json!({"id": id, "ok": true, "result": v})),
-            Err(e) => results.push(json!({"id": id, "ok": false, "error": e})),
+            Err(e) => results.push(json!({"id": id, "ok": false, "code": e.code, "error": e.message})),
         }
     }
     let failed = results.iter().filter(|r| r["ok"] == json!(false)).count();
@@ -1452,7 +1577,7 @@ fn archive_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
         }
     };
     if gmail && folder_arg(a) == archive {
-        return Err(format!("mail {uid} is already in {archive}: nothing to archive"));
+        return Err(format!("mail {uid} is already in {archive}: nothing to archive").into());
     }
     move_to(mb, uid, folder_arg(a), &archive)?;
     Ok(json!(format!("mail {uid} archived in {archive}")))
@@ -1507,7 +1632,7 @@ fn tag_mail_one(mb: &Mailbox, a: &Args) -> Res<Value> {
 fn gmail_label(mb: &Mailbox, uid: u32, folder: &str, label: &str, remove: bool) -> Res<Value> {
     let mut c = open(mb, folder, true)?;
     if gmail_system_folder(&mut c, label)? {
-        return Err(format!("\"{label}\" is a system folder of Gmail, not a label of yours"));
+        return Err(format!("\"{label}\" is a system folder of Gmail, not a label of yours").into());
     }
     if !remove {
         if c.status(label).is_err() {
@@ -1522,7 +1647,8 @@ fn gmail_label(mb: &Mailbox, uid: u32, folder: &str, label: &str, remove: bool) 
         .parse_headers(&raw)
         .and_then(|m| m.message_id().map(str::to_string))
         .ok_or("this mail has no Message-ID: its label cannot be found")?;
-    c.select(label, true).map_err(|_| format!("label not found: {label}"))?;
+    c.select(label, true)
+        .map_err(|_| coded("invalid_folder", format!("label not found: {label}")))?;
     let mut crit = vec![t("HEADER Message-ID ")];
     crit.extend(string(&format!("<{}>", id.trim_matches(['<', '>']))));
     let found = c.uid_search(crit)?;
@@ -1726,7 +1852,7 @@ mod tests {
         fn one(_: &Mailbox, a: &Args) -> Res<Value> {
             let id = a.uid("uid")?;
             if id == 2 {
-                Err(format!("mail {id} not found"))
+                Err(format!("mail {id} not found").into())
             } else {
                 Ok(json!(format!("mail {id} done")))
             }

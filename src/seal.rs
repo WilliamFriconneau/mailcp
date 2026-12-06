@@ -81,7 +81,7 @@ pub fn unseal(key: &SealKey, aad: &str, v: &str) -> Res<String> {
     };
     let blob = STANDARD.decode(b64).map_err(|_| wrong())?;
     if blob.len() < 24 + 16 {
-        return Err(wrong());
+        return Err(wrong().into());
     }
     let (nonce, ct) = blob.split_at(24);
     let plain = XChaCha20Poly1305::new(Key::from_slice(key))
@@ -93,7 +93,7 @@ pub fn unseal(key: &SealKey, aad: &str, v: &str) -> Res<String> {
             },
         )
         .map_err(|_| wrong())?;
-    String::from_utf8(plain).map_err(|_| wrong())
+    String::from_utf8(plain).map_err(|_| wrong().into())
 }
 
 /// Where the key lives and what to do about it at the start.
@@ -133,7 +133,7 @@ pub fn ensure_private_dir(dir: &Path) -> Res<()> {
         b.mode(0o700);
     }
     b.create(dir)
-        .map_err(|e| format!("cannot create {}: {e}", dir.display()))
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()).into())
 }
 
 fn sync_dir(path: &Path) {
@@ -322,7 +322,7 @@ fn migrate_legacy(plan: &KeyPlan, probe: &Probe) -> Res<()> {
         let new_raw = read(&plan.file)?;
         if let Ok(new_key) = SealKey::try_from(new_raw.as_slice()) {
             if new_raw != old_raw {
-                return Err(two_keys_error(plan, old, &old_key, &new_key, probe));
+                return Err(two_keys_error(plan, old, &old_key, &new_key, probe).into());
             }
             std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
             sync_dir(old);
@@ -348,7 +348,8 @@ fn migrate_legacy(plan: &KeyPlan, probe: &Probe) -> Res<()> {
         return Err(format!(
             "the copy of the key to {} did not read back the same: nothing was changed",
             plan.file.display()
-        ));
+        )
+        .into());
     }
     std::fs::remove_file(old).map_err(|e| format!("cannot remove {}: {e}", old.display()))?;
     sync_dir(old);
@@ -468,14 +469,16 @@ fn load_key_for(path: &Path, sealed: Option<&str>) -> Res<SealKey> {
                 path.display(),
                 raw.len(),
                 how(&kept_next_to(path))
-            ));
+            )
+            .into());
         }
     } else if let Some(what) = sealed {
         return Err(format!(
             "{} is missing but {what} are encrypted: {}",
             path.display(),
             how(&kept_next_to(path))
-        ));
+        )
+        .into());
     }
     write_new_key(path)
 }
@@ -483,7 +486,7 @@ fn load_key_for(path: &Path, sealed: Option<&str>) -> Res<SealKey> {
 /// The key of an existing file, never making one (to read a safety copy by hand).
 pub fn read_key(path: &Path) -> Res<SealKey> {
     let raw = std::fs::read(path).map_err(|e| format!("cannot read the key file {}: {e}", path.display()))?;
-    SealKey::try_from(raw.as_slice()).map_err(|_| format!("{} does not hold exactly 32 bytes", path.display()))
+    SealKey::try_from(raw.as_slice()).map_err(|_| format!("{} does not hold exactly 32 bytes", path.display()).into())
 }
 
 #[cfg(test)]

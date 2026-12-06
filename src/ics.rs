@@ -161,7 +161,7 @@ fn download(first: &str) -> Res<String> {
                     normalize_url(loc)?
                 };
             }
-            s => return Err(format!("the calendar server answered {s}")),
+            s => return Err(format!("the calendar server answered {s}").into()),
         }
     }
     Err("too many redirections".into())

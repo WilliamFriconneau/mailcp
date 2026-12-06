@@ -27,7 +27,7 @@ impl Resp {
         if (200..300).contains(&self.status) {
             Ok(self)
         } else {
-            Err(format!("{what}: the server answered {}", self.status))
+            Err(format!("{what}: the server answered {}", self.status).into())
         }
     }
 }
@@ -109,12 +109,12 @@ impl Dav {
             if path == origin || path.starts_with(&format!("{origin}/")) {
                 Ok(path.to_string())
             } else {
-                Err(format!("refused: {path} is not on the server of this mailbox"))
+                Err(format!("refused: {path} is not on the server of this mailbox").into())
             }
         } else if path.starts_with('/') {
             Ok(format!("{}{}", self.base, path))
         } else {
-            Err(format!("refused: `{path}` is not a path of the server"))
+            Err(format!("refused: `{path}` is not a path of the server").into())
         }
     }
 
@@ -137,7 +137,7 @@ impl Dav {
             hs.push(("Depth".into(), d.into()));
         }
         hs.extend(extra.iter().map(|(k, v)| ((*k).to_string(), v.clone())));
-        let mut last = Err("no attempt".to_string());
+        let mut last = Err(crate::util::Error::from("no attempt"));
         let mut renewed = false;
         for attempt in 0..5u64 {
             let a = httpc::request(

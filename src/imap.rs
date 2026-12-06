@@ -1,7 +1,7 @@
 //! A small IMAP4rev1 client over TLS: just the commands the tools need, with literals both ways, folder names in
 //! modified UTF-7, and a pool that keeps a few connections open between two calls.
 
-use crate::util::Res;
+use crate::util::{Res, coded};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -194,7 +194,7 @@ impl Imap {
         };
         let greeting = c.read_line()?;
         if !greeting.text.starts_with("* OK") && !greeting.text.starts_with("* PREAUTH") {
-            return Err(format!("unexpected greeting from {}: {}", l.host, greeting.text));
+            return Err(format!("unexpected greeting from {}: {}", l.host, greeting.text).into());
         }
         if l.xoauth {
             c.authenticate_xoauth2(&l.user, &l.password)
@@ -252,7 +252,7 @@ impl Imap {
             }
             Err(e) => {
                 self.broken = true;
-                Err(format!("connection error: {e}"))
+                Err(format!("connection error: {e}").into())
             }
         }
     }
@@ -306,7 +306,7 @@ impl Imap {
     fn write(&mut self, b: &[u8]) -> Res<()> {
         self.stream.write_all(b).and_then(|_| self.stream.flush()).map_err(|e| {
             self.broken = true;
-            format!("connection error: {e}")
+            format!("connection error: {e}").into()
         })
     }
 
@@ -329,7 +329,7 @@ impl Imap {
                             break;
                         }
                         if let Some(rest) = l.text.strip_prefix(&format!("{tag} ")) {
-                            return Err(rest.to_string());
+                            return Err(rest.to_string().into());
                         }
                     }
                     pending.extend_from_slice(&b);
@@ -346,7 +346,7 @@ impl Imap {
                 return if status.eq_ignore_ascii_case("OK") {
                     Ok((untagged, text.to_string()))
                 } else {
-                    Err(format!("{status} {text}"))
+                    Err(format!("{status} {text}").into())
                 };
             }
             if l.text.starts_with("* BYE") {
@@ -373,7 +373,10 @@ impl Imap {
             }
             Err(e) => {
                 self.selected = None;
-                Err(format!("folder not found or not readable: {name} ({e})"))
+                Err(coded(
+                    "invalid_folder",
+                    format!("folder not found or not readable: {name} ({e})"),
+                ))
             }
         }
     }
@@ -458,8 +461,11 @@ impl Imap {
                 .as_ref()
                 .map_or("the folder", |(n, _)| n.as_str())
                 .to_string();
-            Err(format!(
-                "mail {uid} not found in {folder}: it may have been moved or deleted; list the folder again for the current ids"
+            Err(coded(
+                "not_found",
+                format!(
+                    "mail {uid} not found in {folder}: it may have been moved or deleted; list the folder again for the current ids"
+                ),
             ))
         }
     }
@@ -496,7 +502,7 @@ impl Imap {
             return self
                 .run(vec![Seg::T(format!("UID MOVE {uid} ")), folder(to)])
                 .map(|_| ())
-                .map_err(|e| format!("move to {to} refused: {e}"));
+                .map_err(|e| format!("move to {to} refused: {e}").into());
         }
         let caps = self.caps.clone();
         let this = std::cell::RefCell::new(self);
@@ -517,7 +523,7 @@ impl Imap {
     pub fn copy_uid(&mut self, uid: u32, to: &str) -> Res<()> {
         self.run(vec![Seg::T(format!("UID COPY {uid} ")), folder(to)])
             .map(|_| ())
-            .map_err(|e| format!("copy to {to} refused: {e}"))
+            .map_err(|e| format!("copy to {to} refused: {e}").into())
     }
 
     /// Removes a message from the selected folder (on Gmail, from a label folder this removes the label only).
@@ -581,7 +587,7 @@ impl Imap {
     pub fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.run(vec![t("RENAME "), folder(from), t(" "), folder(to)])
             .map(|_| ())
-            .map_err(|e| format!("rename refused: {e}"))
+            .map_err(|e| format!("rename refused: {e}").into())
     }
 
     pub fn delete_folder(&mut self, name: &str) -> Res<()> {
@@ -589,7 +595,7 @@ impl Imap {
         let _ = self.run(vec![t("UNSELECT")]);
         self.run(vec![t("DELETE "), folder(name)])
             .map(|_| ())
-            .map_err(|e| format!("deletion refused: {e}"))
+            .map_err(|e| format!("deletion refused: {e}").into())
     }
 
     pub fn append(&mut self, name: &str, flags: &str, message: &[u8]) -> Res<()> {
@@ -600,7 +606,7 @@ impl Imap {
             Seg::L(message.to_vec()),
         ])
         .map(|_| ())
-        .map_err(|e| format!("cannot store the message in {name}: {e}"))
+        .map_err(|e| format!("cannot store the message in {name}: {e}").into())
     }
 
     /// (used KB, total KB) of the storage quota, if the server tells.
@@ -651,13 +657,11 @@ fn auth_dialogue(tag: &str, read: &mut dyn FnMut() -> Res<String>, write: &mut d
             return if status.eq_ignore_ascii_case("OK") {
                 Ok(())
             } else {
-                Err(format!("{status} {text}"))
+                Err(format!("{status} {text}").into())
             };
         }
     }
-    Err(format!(
-        "the server sent more than {MAX_AUTH_LINES} lines during the sign-in without answering"
-    ))
+    Err(format!("the server sent more than {MAX_AUTH_LINES} lines during the sign-in without answering").into())
 }
 
 fn count_turn(turns: &mut u8) -> Res<()> {
@@ -892,7 +896,8 @@ fn delete_one(caps: &[String], uid: u32, exec: &mut dyn FnMut(&str) -> Res<()>) 
             } else {
                 "it is still in place and may still carry the \\Deleted flag"
             }
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -908,7 +913,7 @@ fn move_by_copy(
 ) -> Res<()> {
     uid_expunge(caps, uid)?;
     copy().map_err(|e| format!("copy to {to} refused: {e}"))?;
-    delete_one(caps, uid, exec).map_err(|e| format!("copied to {to}, but not removed from this folder: {e}"))
+    delete_one(caps, uid, exec).map_err(|e| format!("copied to {to}, but not removed from this folder: {e}").into())
 }
 
 #[cfg(test)]

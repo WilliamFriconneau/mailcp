@@ -52,7 +52,7 @@ pub fn interpret(status: u16, body: &[u8]) -> Res<Value> {
     if (200..300).contains(&status) {
         Ok(v)
     } else {
-        Err(graph_error(status, &v))
+        Err(graph_error(status, &v).into())
     }
 }
 
@@ -75,12 +75,12 @@ impl Graph {
             if path.starts_with(&format!("{origin}/")) {
                 Ok(path.to_string())
             } else {
-                Err(format!("refused: {path} is not on Microsoft Graph"))
+                Err(format!("refused: {path} is not on Microsoft Graph").into())
             }
         } else if path.starts_with('/') {
             Ok(format!("{}{}", self.base, path))
         } else {
-            Err(format!("refused: `{path}` is not a path of Microsoft Graph"))
+            Err(format!("refused: `{path}` is not a path of Microsoft Graph").into())
         }
     }
 
@@ -102,7 +102,7 @@ impl Graph {
         };
         let mut hs = headers()?;
         let payload = body.map(Value::to_string).unwrap_or_default();
-        let mut last = Err("no attempt".to_string());
+        let mut last = Err(crate::util::Error::from("no attempt"));
         let mut renewed = false;
         for attempt in 0..4u64 {
             let a = httpc::request_oauth(
@@ -150,7 +150,8 @@ impl Graph {
         }
         Err(format!(
             "too many results (more than {MAX_PAGES} pages): refused rather than cut short; narrow the request"
-        ))
+        )
+        .into())
     }
 
     // ---- calendars ----
@@ -356,7 +357,7 @@ pub fn zone_of(name: &str) -> Res<Tz> {
         .map(|(_, i)| *i)
         .ok_or_else(|| format!("the time zone `{n}` of this item is not known to this server"))?;
     iana.parse::<Tz>()
-        .map_err(|_| format!("the time zone `{n}` is not known to this server"))
+        .map_err(|_| format!("the time zone `{n}` is not known to this server").into())
 }
 
 /// A Graph `dateTimeTimeZone`: the local date-time, and the name of the zone it is written in.
@@ -378,7 +379,7 @@ fn local(z: Tz, n: &NaiveDateTime) -> Res<DateTime<Tz>> {
         .earliest()
         .or_else(|| z.from_local_datetime(n).latest())
         .or_else(|| z.from_local_datetime(&(*n + Duration::hours(1))).earliest())
-        .ok_or_else(|| format!("{n} cannot be placed in {z}"))
+        .ok_or_else(|| format!("{n} cannot be placed in {z}").into())
 }
 
 /// The moment of a `dateTimeTimeZone`, in `tz`.

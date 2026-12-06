@@ -215,7 +215,7 @@ fn backup_text_with(cfg: &Config, file: &str, addon_key: &std::path::Path) -> Re
     let key_file = backup_key_file(cfg, addon_key);
     let key = seal::read_key(&key_file).map_err(|e| {
         if key_file.exists() {
-            e
+            e.to_string()
         } else {
             format!(
                 "{e}. Point the command at the key file: in the Home Assistant add-on run `MAILCP_KEY_FILE={} mailcp backup-show /data/backups/<person>/<mailbox>/<file>`; elsewhere set MAILCP_KEY_FILE to the key file, or key_file in the options",
@@ -226,7 +226,7 @@ fn backup_text_with(cfg: &Config, file: &str, addon_key: &std::path::Path) -> Re
     backups::show(std::path::Path::new(file), &key).map_err(|e| {
         match other_key_hint(cfg, &key_file, &key, addon_key, file) {
             Some(hint) => format!("{e}. {hint}"),
-            None => e,
+            None => e.to_string(),
         }
     })
 }

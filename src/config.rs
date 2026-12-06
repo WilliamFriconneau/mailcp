@@ -180,13 +180,10 @@ impl Config {
         // A calendar and contacts server is reached over HTTPS only: the login travels to it.
         let plain = |u: &str| !u.is_empty() && !u.starts_with("https://");
         if plain(&defaults.dav_url) {
-            return Err(format!("dav_url must start with https:// (got {})", defaults.dav_url));
+            return Err(format!("dav_url must start with https:// (got {})", defaults.dav_url).into());
         }
         if let Some(s) = seeds.iter().find(|s| plain(&s.dav_url)) {
-            return Err(format!(
-                "the dav_url of the mailbox `{}` must start with https://",
-                s.label
-            ));
+            return Err(format!("the dav_url of the mailbox `{}` must start with https://", s.label).into());
         }
         let tailnet_users = get_list("tailnet_users")
             .into_iter()

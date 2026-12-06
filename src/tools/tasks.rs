@@ -80,7 +80,7 @@ fn graph_default_list(g: &graph::Graph) -> Res<String> {
         .find(|l| l.2)
         .or(lists.first())
         .map(|l| l.0.clone())
-        .ok_or_else(|| "no task list was found".to_string())
+        .ok_or_else(|| "no task list was found".to_string().into())
 }
 
 fn task_list(mb: &Mailbox) -> Res<(String, String)> {
@@ -88,7 +88,7 @@ fn task_list(mb: &Mailbox) -> Res<(String, String)> {
         .calendars()?
         .into_iter()
         .find(|(_, n)| ["tasks", "tâches", "taches"].contains(&n.trim().to_lowercase().as_str()))
-        .ok_or_else(|| "no calendar named Tasks was found".to_string())
+        .ok_or_else(|| "no calendar named Tasks was found".to_string().into())
 }
 
 /// (href, unfolded ics, etag) of every task.
@@ -106,7 +106,7 @@ fn find(mb: &Mailbox, uid: &str) -> Res<(String, String, Option<String>)> {
     all_tasks(mb)?
         .into_iter()
         .find(|(_, ics, _)| fields(ics, "UID").first().is_some_and(|u| u.trim() == uid))
-        .ok_or_else(|| format!("task not found: {uid}"))
+        .ok_or_else(|| format!("task not found: {uid}").into())
 }
 
 fn due_text(ics: &str, mb: &Mailbox) -> String {
@@ -150,9 +150,9 @@ fn list_tasks(mb: &Mailbox, a: &Args) -> Res<Value> {
         {
             match graph::task_from_graph(t, l, mb.tz) {
                 Ok(v) => out.push(v),
-                Err(reason) => {
-                    skipped.push(json!({"id": format!("{l}~{}", t["id"].as_str().unwrap_or("")), "reason": reason}))
-                }
+                Err(reason) => skipped.push(
+                    json!({"id": format!("{l}~{}", t["id"].as_str().unwrap_or("")), "reason": reason.to_string()}),
+                ),
             }
         }
         sort_tasks(&mut out);

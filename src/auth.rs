@@ -333,7 +333,7 @@ fn token_call(url: &str, form: &[(&str, &str)]) -> Result<Tokens, TokenError> {
         form_body(form).as_bytes(),
         Duration::from_secs(30),
     )
-    .map_err(TokenError::Other)?;
+    .map_err(|e| TokenError::Other(e.to_string()))?;
     let v: Value = serde_json::from_slice(&a.body).unwrap_or(Value::Null);
     if a.status == 200
         && let Some(t) = v["access_token"].as_str()
@@ -456,7 +456,8 @@ pub fn account_emails(p: Provider, ep: &Endpoints, access_token: &str) -> Res<Ve
         return Err(format!(
             "cannot read the address of the account (the provider answered {})",
             a.status
-        ));
+        )
+        .into());
     }
     let v: Value = serde_json::from_slice(&a.body).map_err(|_| "unreadable answer from the provider".to_string())?;
     let v = emails_from_userinfo(p, &v);
@@ -594,9 +595,9 @@ impl Session {
                     eprintln!("cannot flag {} to reconnect: {e}", self.id);
                 }
                 eprintln!("mailbox {} of {} must be reconnected: {m}", self.id, self.person);
-                Err(format!("{RECONNECT} ({m})"))
+                Err(format!("{RECONNECT} ({m})").into())
             }
-            Err(TokenError::Other(m)) => Err(m),
+            Err(TokenError::Other(m)) => Err(m.into()),
         }
     }
 }
