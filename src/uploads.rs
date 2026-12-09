@@ -521,7 +521,8 @@ pub fn handle(app: &App, req: &Req, person: Option<&str>) -> Resp {
         owner
     } else {
         let Some(conn) = req.bearer().and_then(|t| app.store.authenticate(&t)) else {
-            return error(401, "unauthorized").with("WWW-Authenticate", &crate::mcp::challenge(app, req, person.as_deref()));
+            return error(401, "unauthorized")
+                .with("WWW-Authenticate", &crate::mcp::challenge(app, req, person.as_deref()));
         };
         if person.as_ref().is_some_and(|p| *p != conn.person) {
             return error(403, "this connection belongs to another person");

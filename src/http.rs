@@ -51,7 +51,11 @@ impl Req {
     /// The address the visitor typed (X-Forwarded-Host if a proxy set it, else Host).
     pub fn host(&self) -> &str {
         let f = self.header("x-forwarded-host");
-        if f.is_empty() { self.header("host") } else { f.split(',').next().unwrap_or("").trim() }
+        if f.is_empty() {
+            self.header("host")
+        } else {
+            f.split(',').next().unwrap_or("").trim()
+        }
     }
 
     pub fn form(&self) -> HashMap<String, String> {

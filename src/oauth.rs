@@ -759,14 +759,23 @@ mod tests {
         assert_eq!(m["issuer"], "https://old.example.net");
         assert_eq!(m["token_endpoint"], "https://old.example.net/oauth/token");
         // The new one: Host, or X-Forwarded-Host behind a proxy.
-        for (h, f) in [("mail.example.org", ""), ("127.0.0.1:8795", "mail.example.org"), ("MAIL.example.org", "")] {
+        for (h, f) in [
+            ("mail.example.org", ""),
+            ("127.0.0.1:8795", "mail.example.org"),
+            ("MAIL.example.org", ""),
+        ] {
             let m = meta(h, f);
             assert_eq!(m["issuer"], "https://mail.example.org", "{h} {f}");
             assert_eq!(m["authorization_endpoint"], "https://mail.example.org/oauth/authorize");
             assert_eq!(m["registration_endpoint"], "https://mail.example.org/oauth/register");
         }
         // A forged or unknown host is never echoed.
-        for (h, f) in [("evil.example", ""), ("x", "evil.example"), ("mail.example.org:80", ""), ("", "")] {
+        for (h, f) in [
+            ("evil.example", ""),
+            ("x", "evil.example"),
+            ("mail.example.org:80", ""),
+            ("", ""),
+        ] {
             assert_eq!(meta(h, f)["issuer"], "https://old.example.net", "{h} {f}");
         }
         // The protected resource and the 401 challenge follow the address too.
@@ -775,7 +784,10 @@ mod tests {
         assert_eq!(v["resource"], "https://mail.example.org/mcp/ann");
         assert_eq!(v["authorization_servers"][0], "https://mail.example.org");
         let c = crate::mcp::challenge(&a, &get_with_host("/mcp", "mail.example.org", ""), Some("ann"));
-        assert!(c.contains("https://mail.example.org/.well-known/oauth-protected-resource/mcp/ann"), "{c}");
+        assert!(
+            c.contains("https://mail.example.org/.well-known/oauth-protected-resource/mcp/ann"),
+            "{c}"
+        );
         let c = crate::mcp::challenge(&a, &get_with_host("/mcp", "old.example.net", ""), Some("ann"));
         assert!(c.contains("https://old.example.net/.well-known/"), "{c}");
     }

@@ -203,7 +203,11 @@ impl Config {
             defaults,
             timezone,
             public_url: get("public_url").unwrap_or_default().trim_end_matches('/').to_string(),
-            extra_public_urls: get_list("extra_public_urls").into_iter().map(|u| u.trim_end_matches('/').to_string()).filter(|u| u.starts_with("https://")).collect(),
+            extra_public_urls: get_list("extra_public_urls")
+                .into_iter()
+                .map(|u| u.trim_end_matches('/').to_string())
+                .filter(|u| u.starts_with("https://"))
+                .collect(),
             consent_url: get("consent_url").unwrap_or_default().trim_end_matches('/').to_string(),
             listen: get("listen").unwrap_or_else(|| "0.0.0.0:8795".into()),
             consent_listen: get("consent_listen").unwrap_or_else(|| "0.0.0.0:8796".into()),
