@@ -26,6 +26,9 @@ configuration:
   admins:
     name: Administrateurs
     description: Les personnes (noms d'utilisateur Home Assistant) qui voient et peuvent révoquer toutes les connexions.
+  extra_public_urls:
+    name: Autres adresses publiques
+    description: Autres adresses https (par exemple https://mail.example.org) sur lesquelles ce serveur répond aussi, derrière votre propre proxy. L adresse principale continue de fonctionner.
   extra_redirects:
     name: Autres adresses de retour
     description: Les adresses de retour d'autres assistants autorisés à s'inscrire, en plus de Claude, ChatGPT et Le Chat.

@@ -52,21 +52,21 @@ fn oauth_error(status: u16, code: &str, desc: &str) -> Resp {
     Resp::json(status, &json!({"error": code, "error_description": desc}))
 }
 
-fn public(app: &App) -> String {
-    app.cfg.public_url()
+fn public(app: &App, req: &Req) -> String {
+    app.cfg.public_url_for(req.host())
 }
 
-pub fn protected_resource(app: &App, person: Option<&str>) -> Resp {
+pub fn protected_resource(app: &App, req: &Req, person: Option<&str>) -> Resp {
     let suffix = person.map(|p| format!("/{}", p.to_lowercase())).unwrap_or_default();
     Resp::json(
         200,
-        &json!({"resource": format!("{}/mcp{suffix}", public(app)), "authorization_servers": [public(app)],
+        &json!({"resource": format!("{}/mcp{suffix}", public(app, req)), "authorization_servers": [public(app, req)],
                 "bearer_methods_supported": ["header"], "scopes_supported": ["mail"]}),
     )
 }
 
-pub fn authorization_server(app: &App) -> Resp {
-    let p = public(app);
+pub fn authorization_server(app: &App, req: &Req) -> Resp {
+    let p = public(app, req);
     Resp::json(
         200,
         &json!({"issuer": p,
@@ -246,7 +246,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         Resp::redirect(&format!(
             "{redirect}{sep}{extra}&state={}&iss={}",
             percent_encode(get("state")),
-            percent_encode(&public(app))
+            percent_encode(&public(app, req))
         ))
     };
     if get("response_type") != "code" || get("code_challenge_method") != "S256" || get("code_challenge").len() < 43 {
@@ -400,7 +400,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
 
     // The first step: who is asking. A connector added with /mcp/<person> is for that person only.
     let wanted: Option<String> = get("resource")
-        .strip_prefix(&format!("{}/mcp/", public(app)))
+        .strip_prefix(&format!("{}/mcp/", public(app, req)))
         .map(|n| n.trim_end_matches('/').to_lowercase());
     let wrong_person = |p: &str| {
         wanted.as_ref().is_some_and(|w| w != p).then(|| {
@@ -730,6 +730,54 @@ mod tests {
             verifier.clone(),
             URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes())),
         )
+    }
+
+    fn get_with_host(path: &str, host: &str, forwarded: &str) -> Req {
+        let mut r = post(path, "", Origin::Public);
+        r.method = "GET".into();
+        if !host.is_empty() {
+            r.headers.insert("host".into(), host.into());
+        }
+        if !forwarded.is_empty() {
+            r.headers.insert("x-forwarded-host".into(), forwarded.into());
+        }
+        r
+    }
+
+    #[test]
+    fn two_public_addresses_each_get_their_own_metadata() {
+        let mut cfg = Config::load(None).expect("config");
+        cfg.public_url = "https://old.example.net".into();
+        cfg.extra_public_urls = vec!["https://mail.example.org".into()];
+        let a = App::new(cfg, Store::open(None).expect("store"));
+        let meta = |host: &str, fwd: &str| -> Value {
+            let r = authorization_server(&a, &get_with_host("/.well-known/oauth-authorization-server", host, fwd));
+            serde_json::from_slice(&r.body).expect("json")
+        };
+        // The main address keeps working as before.
+        let m = meta("old.example.net", "");
+        assert_eq!(m["issuer"], "https://old.example.net");
+        assert_eq!(m["token_endpoint"], "https://old.example.net/oauth/token");
+        // The new one: Host, or X-Forwarded-Host behind a proxy.
+        for (h, f) in [("mail.example.org", ""), ("127.0.0.1:8795", "mail.example.org"), ("MAIL.example.org", "")] {
+            let m = meta(h, f);
+            assert_eq!(m["issuer"], "https://mail.example.org", "{h} {f}");
+            assert_eq!(m["authorization_endpoint"], "https://mail.example.org/oauth/authorize");
+            assert_eq!(m["registration_endpoint"], "https://mail.example.org/oauth/register");
+        }
+        // A forged or unknown host is never echoed.
+        for (h, f) in [("evil.example", ""), ("x", "evil.example"), ("mail.example.org:80", ""), ("", "")] {
+            assert_eq!(meta(h, f)["issuer"], "https://old.example.net", "{h} {f}");
+        }
+        // The protected resource and the 401 challenge follow the address too.
+        let r = protected_resource(&a, &get_with_host("/x", "mail.example.org", ""), Some("ann"));
+        let v: Value = serde_json::from_slice(&r.body).expect("json");
+        assert_eq!(v["resource"], "https://mail.example.org/mcp/ann");
+        assert_eq!(v["authorization_servers"][0], "https://mail.example.org");
+        let c = crate::mcp::challenge(&a, &get_with_host("/mcp", "mail.example.org", ""), Some("ann"));
+        assert!(c.contains("https://mail.example.org/.well-known/oauth-protected-resource/mcp/ann"), "{c}");
+        let c = crate::mcp::challenge(&a, &get_with_host("/mcp", "old.example.net", ""), Some("ann"));
+        assert!(c.contains("https://old.example.net/.well-known/"), "{c}");
     }
 
     #[test]
