@@ -1548,6 +1548,14 @@ pub fn handle(app: &App, req: &Req) -> Resp {
         );
     };
     let path = req.path.trim_end_matches('/');
+    // Read only, for administrators: counts and times, never what a mail says.
+    if req.method == "GET" && path == "/admin/summary" {
+        if !app.is_admin(&person) {
+            return Resp::text(403, "administrators only");
+        }
+        let last = crate::backups::newest_copy(&app.cfg.backups_dir());
+        return Resp::json(200, &app.store.summary(&app.cfg.admins, last));
+    }
     if req.method == "GET" && path.is_empty() {
         let note = req.query.get("note").cloned().unwrap_or_default();
         let kind = match req.query.get("k").map(String::as_str) {
@@ -2169,6 +2177,37 @@ mod tests {
             )
             .status,
             403
+        );
+    }
+
+    #[test]
+    fn the_summary_is_for_administrators_on_the_private_door_and_has_no_content() {
+        let mut a = app();
+        a.cfg.admins = vec!["boss".into()];
+        put(&a, "boss", "Main", "boss-login-secret");
+        put(&a, "anna", "Work", "anna-login-secret");
+        let get = |origin: Origin| handle(&a, &req("GET", "/admin/summary", "", origin));
+        assert_eq!(get(Origin::Public).status, 404);
+        assert_eq!(get(Origin::Ingress(Some("anna".into()))).status, 403);
+        let r = get(Origin::Ingress(Some("boss".into())));
+        assert_eq!(r.status, 200);
+        let b = body(&r);
+        let v: serde_json::Value = serde_json::from_str(&b).expect("json");
+        assert_eq!(v["people"]["boss"]["role"], "admin");
+        assert_eq!(v["people"]["anna"]["role"], "user");
+        assert_eq!(v["people"]["anna"]["mailboxes"], 1);
+        assert!(
+            !b.contains("login-secret") && !b.contains("Work"),
+            "no address, no label: {b}"
+        );
+        // Read only: a POST is not a route.
+        assert_eq!(
+            handle(
+                &a,
+                &req("POST", "/admin/summary", "", Origin::Ingress(Some("boss".into())))
+            )
+            .status,
+            404
         );
     }
 

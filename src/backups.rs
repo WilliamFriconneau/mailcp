@@ -221,6 +221,30 @@ pub fn show(path: &Path, key: &SealKey) -> Res<String> {
     seal::unseal(key, &place(&person, &account, &file), text.trim_end())
 }
 
+/// When the newest copy was written (its file time), or None. Names and contents are not read.
+pub fn newest_copy(root: &Path) -> Option<i64> {
+    fn walk(dir: &Path, best: &mut Option<i64>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                walk(&e.path(), best);
+            } else if let Ok(t) = m
+                .modified()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).map_err(std::io::Error::other))
+            {
+                let t = t.as_secs() as i64;
+                if best.is_none_or(|b| t > b) {
+                    *best = Some(t);
+                }
+            }
+        }
+    }
+    let mut best = None;
+    walk(root, &mut best);
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
