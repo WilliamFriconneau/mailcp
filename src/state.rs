@@ -1122,6 +1122,79 @@ impl Store {
         indexed.into_iter().map(|(_, e)| e).collect()
     }
 
+    /// For the administrator view: counts and times per person and per client, over the last 30 days of the journal.
+    /// No mailbox address, no tool argument, no mail content; a person is named by their identifier.
+    pub fn summary(&self, admins: &[String], last_backup: Option<i64>) -> serde_json::Value {
+        use std::collections::BTreeMap;
+        let d = self.lock();
+        let t = now();
+        let mut people: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        let mut names: Vec<&String> = d
+            .accounts
+            .iter()
+            .map(|a| &a.person)
+            .chain(d.connections.values().map(|c| &c.person))
+            .collect();
+        names.sort();
+        names.dedup();
+        for p in names {
+            let conns: Vec<&Connection> = d.connections.values().filter(|c| &c.person == p).collect();
+            let mine = d.accounts.iter().filter(|a| &a.person == p);
+            people.insert(
+                p.clone(),
+                serde_json::json!({
+                    "role": if admins.iter().any(|a| a == p) { "admin" } else { "user" },
+                    "mailboxes": mine.clone().filter(|a| !a.is_ics()).count(),
+                    "calendar_subscriptions": mine.clone().filter(|a| a.is_ics()).count(),
+                    "mailboxes_to_reconnect": mine.filter(|a| a.oauth.as_ref().is_some_and(|o| o.needs_reconnect)).count(),
+                    "connections": conns.iter().filter(|c| !c.is_key()).count(),
+                    "keys": conns.iter().filter(|c| c.is_key()).count(),
+                    "last_used": conns.iter().map(|c| c.last_used).max().unwrap_or(0),
+                }),
+            );
+        }
+        let oldest = t - AUDIT_KEEP;
+        let mut per_day: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        let mut per_client: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for e in d
+            .audit
+            .values()
+            .flatten()
+            .chain(d.oauth_log.iter())
+            .filter(|e| e.ts >= oldest)
+        {
+            let day = chrono::DateTime::from_timestamp(e.ts, 0)
+                .map(|x| x.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            let bad = usize::from(!e.ok);
+            let a = per_day.entry(day).or_default();
+            a.0 += 1;
+            a.1 += bad;
+            let c = per_client.entry(e.client.clone()).or_default();
+            c.0 += 1;
+            c.1 += bad;
+        }
+        let rows = |m: BTreeMap<String, (usize, usize)>, k: &str| -> Vec<serde_json::Value> {
+            m.into_iter()
+                .map(|(n, (calls, errors))| serde_json::json!({ k: n, "calls": calls, "errors": errors }))
+                .collect()
+        };
+        serde_json::json!({
+            "generated": t,
+            "version": env!("CARGO_PKG_VERSION"),
+            "people": people,
+            "calls_per_day": rows(per_day, "day"),
+            "calls_per_client": rows(per_client, "client"),
+            "active_tokens": {
+                "access": d.access.values().filter(|x| x.expires > t).count(),
+                "refresh": d.refresh.values().filter(|x| x.expires > t).count(),
+            },
+            "registered_clients": d.clients.len(),
+            "last_backup": last_backup,
+            "journal_note": "calls come from the journal: at most 200 lines per connection, 30 days",
+        })
+    }
+
     /// For the health check, with nothing personal: how many mailboxes, how many failed exchanges of tokens in the
     /// last 24 hours, and when a tool last worked (a call that reached a mailbox).
     pub fn health(&self) -> (usize, usize, Option<i64>) {
