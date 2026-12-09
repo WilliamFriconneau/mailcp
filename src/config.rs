@@ -14,6 +14,8 @@ pub struct Config {
     pub timezone: chrono_tz::Tz,
     /// Public address of the MCP listener (what clients see), for the OAuth metadata.
     pub public_url: String,
+    /// Other public addresses the same server answers on (each also a connector address of its own).
+    pub extra_public_urls: Vec<String>,
     /// Address of the consent and admin page, reachable only from the private network. Empty: the consent
     /// page is the public one and asks for an invitation code.
     pub consent_url: String,
@@ -201,6 +203,11 @@ impl Config {
             defaults,
             timezone,
             public_url: get("public_url").unwrap_or_default().trim_end_matches('/').to_string(),
+            extra_public_urls: get_list("extra_public_urls")
+                .into_iter()
+                .map(|u| u.trim_end_matches('/').to_string())
+                .filter(|u| u.starts_with("https://"))
+                .collect(),
             consent_url: get("consent_url").unwrap_or_default().trim_end_matches('/').to_string(),
             listen: get("listen").unwrap_or_else(|| "0.0.0.0:8795".into()),
             consent_listen: get("consent_listen").unwrap_or_else(|| "0.0.0.0:8796".into()),
@@ -226,6 +233,25 @@ impl Config {
     /// The public address: the option, or the one the add-on's own Tailscale node wrote once its Funnel was up.
     pub fn public_url(&self) -> String {
         self.or_file(&self.public_url, "public_url")
+    }
+
+    /// The public address to give back for a request: the one the visitor used if it is the main address or one of
+    /// `extra_public_urls` (a fixed list: a forged Host or X-Forwarded-Host is never echoed), else the main one.
+    pub fn public_url_for(&self, host: &str) -> String {
+        let main = self.public_url();
+        let host = host.trim().to_lowercase();
+        if host.is_empty() || host.contains(['/', '@', ' ']) {
+            return main;
+        }
+        let candidate = format!("https://{host}");
+        if candidate.eq_ignore_ascii_case(&main) {
+            return main;
+        }
+        self.extra_public_urls
+            .iter()
+            .find(|u| u.eq_ignore_ascii_case(&candidate))
+            .cloned()
+            .unwrap_or(main)
     }
 
     pub fn consent_url(&self) -> String {

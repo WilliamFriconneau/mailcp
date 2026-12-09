@@ -1,5 +1,5 @@
 name: mailCP
-version: "20261206.1"
+version: "20261209.1"
 slug: mailcp
 description: Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for Claude on the web
 url: https://github.com/WilliamFriconneau/mailcp
@@ -36,6 +36,7 @@ options:
   tailscale_hostname: mailcp
   timezone: UTC
   public_url: ""
+  extra_public_urls: []
   consent_url: ""
   identity_trust: []
   tailnet_users: []
@@ -53,6 +54,8 @@ schema:
   tailscale_authkey: password?
   timezone: str
   public_url: str?
+  extra_public_urls:
+    - str
   consent_url: str?
   identity_trust:
     - str

@@ -61,11 +61,11 @@ fn rpc_result(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-pub fn challenge(app: &App, person: Option<&str>) -> String {
+pub fn challenge(app: &App, req: &Req, person: Option<&str>) -> String {
     let suffix = person.map(|p| format!("/mcp/{p}")).unwrap_or_default();
     format!(
         "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource{suffix}\"",
-        app.cfg.public_url()
+        app.cfg.public_url_for(req.host())
     )
 }
 
@@ -74,7 +74,7 @@ pub fn handle(app: &App, req: &Req, person: Option<&str>) -> Resp {
     let person = person.map(str::to_lowercase);
     let Some(conn) = req.bearer().and_then(|t| app.store.authenticate(&t)) else {
         return Resp::json(401, &json!({"error": "unauthorized"}))
-            .with("WWW-Authenticate", &challenge(app, person.as_deref()));
+            .with("WWW-Authenticate", &challenge(app, req, person.as_deref()));
     };
     if person.as_ref().is_some_and(|p| *p != conn.person) {
         return Resp::json(403, &json!({"error": "this connection belongs to another person"}));

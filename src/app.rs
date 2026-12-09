@@ -123,16 +123,16 @@ pub fn route(app: &App, req: Req) -> Resp {
         return mcp::handle(app, &req, Some(name));
     }
     if let Some(name) = path.strip_prefix("/.well-known/oauth-protected-resource/mcp/") {
-        return oauth::protected_resource(app, Some(name));
+        return oauth::protected_resource(app, &req, Some(name));
     }
     match path {
         "/health" => health(app),
         "/mcp" => mcp::handle(app, &req, None),
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp" => {
-            oauth::protected_resource(app, None)
+            oauth::protected_resource(app, &req, None)
         }
         "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration" => {
-            oauth::authorization_server(app)
+            oauth::authorization_server(app, &req)
         }
         "/oauth/register" => oauth::register(app, &req),
         "/oauth/token" => oauth::token(app, &req),

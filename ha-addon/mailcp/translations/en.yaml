@@ -13,7 +13,7 @@ configuration:
     description: The time zone events and tasks are read and written in (for example Europe/Paris). A mailbox can override it.
   public_url:
     name: Public address
-    description: The address Claude on the web reaches this server at, without a path (for example https://mail.example.ts.net). Needed for sign-in.
+    description: The address Claude on the web reaches this server at, without a path (for example https://mail.example.net). Needed for sign-in.
   consent_url:
     name: Private address of the page
     description: Optional. The address of the page from your private network (Tailscale serve on port 8796). Shown on the page.
@@ -26,6 +26,9 @@ configuration:
   admins:
     name: Administrators
     description: People (Home Assistant user names) who also see and can revoke every connection.
+  extra_public_urls:
+    name: More public addresses
+    description: Other https addresses (for example https://mail.example.org) this server also answers on, behind your own proxy. The main address keeps working.
   extra_redirects:
     name: More redirect addresses
     description: Return addresses of other assistants allowed to register, besides Claude, ChatGPT and Le Chat.

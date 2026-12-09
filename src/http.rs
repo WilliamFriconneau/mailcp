@@ -48,6 +48,16 @@ impl Req {
         self.headers.get(name).map_or("", String::as_str)
     }
 
+    /// The address the visitor typed (X-Forwarded-Host if a proxy set it, else Host).
+    pub fn host(&self) -> &str {
+        let f = self.header("x-forwarded-host");
+        if f.is_empty() {
+            self.header("host")
+        } else {
+            f.split(',').next().unwrap_or("").trim()
+        }
+    }
+
     pub fn form(&self) -> HashMap<String, String> {
         util::form(&String::from_utf8_lossy(&self.body))
     }
