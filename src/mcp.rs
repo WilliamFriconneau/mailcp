@@ -45,25 +45,6 @@ const DESTRUCTIVE: [&str; 8] = [
     "delete_contact",
 ];
 
-/// Tools that delete (the others that send are the `Send` kind): their description tells the model to ask first.
-const DELETES: [&str; 5] = ["trash_mail", "delete_folder", "delete_event", "delete_task", "delete_contact"];
-
-/// The description as listed: for a tool that cannot be undone, a plain instruction to the model. The server does not
-/// ask anything itself (the person decided against a confirmation step); the model is told to.
-fn described(t: &Tool) -> String {
-    let verb = if t.kind == Kind::Send {
-        "send"
-    } else if DELETES.contains(&t.name) {
-        "delete"
-    } else {
-        return t.description.to_string();
-    };
-    format!(
-        "{} Before calling this tool, ask the user for explicit permission to {verb}, unless the user has already told you to proceed without asking.",
-        t.description
-    )
-}
-
 fn annotations(t: &Tool) -> Value {
     json!({
         "readOnlyHint": t.kind == Kind::Read,
@@ -170,7 +151,7 @@ fn list(app: &App, conn: &Connection) -> Vec<Value> {
         }
         out.push(json!({
             "name": t.name,
-            "description": described(t),
+            "description": t.description,
             "inputSchema": schema,
             "annotations": annotations(t),
         }));
@@ -621,39 +602,6 @@ mod tests {
         assert!(ro.contains(&"read_mail") && ro.contains(&"list_events"));
         assert!(!ro.contains(&"send_mail") && !ro.contains(&"trash_mail") && !ro.contains(&"delete_contact"));
         assert!(names(&conn(&[], false)).is_empty());
-    }
-
-    #[test]
-    fn irreversible_tools_tell_the_model_to_ask_first() {
-        let app = crate::app::App::new(
-            crate::config::Config::load(None).expect("config"),
-            crate::state::Store::open(None).expect("store"),
-        );
-        let c = conn(&["mail", "send", "calendar", "contacts"], false);
-        let listed = list(&app, &c);
-        let desc = |n: &str| {
-            listed
-                .iter()
-                .find(|t| t["name"] == n)
-                .and_then(|t| t["description"].as_str())
-                .unwrap_or_else(|| panic!("{n} listed"))
-                .to_string()
-        };
-        for n in ["send_mail", "reply_mail", "forward_mail", "send_draft", "invite"] {
-            assert!(desc(n).contains("ask the user for explicit permission to send"), "{n}");
-        }
-        for n in ["trash_mail", "delete_folder", "delete_event", "delete_task", "delete_contact"] {
-            assert!(desc(n).contains("ask the user for explicit permission to delete"), "{n}");
-        }
-        for n in ["read_mail", "create_draft", "move_mail"] {
-            assert!(!desc(n).contains("explicit permission"), "{n}");
-        }
-        // Every send or delete tool of the registry is covered, whatever is added later.
-        for t in registry().iter().filter(|t| allowed(t, &c)) {
-            if t.kind == Kind::Send || t.name.starts_with("delete_") || t.name == "trash_mail" {
-                assert!(desc(t.name).contains("explicit permission"), "{}", t.name);
-            }
-        }
     }
 
     #[test]
