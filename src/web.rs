@@ -544,6 +544,12 @@ fn mailbox_card(l: Lang, a: &Account, with_actions: bool) -> String {
         "<form method=post action=accounts/test><input type=hidden name=id value=\"{id}\"><button class=plain>{}</button></form>",
         l.t("Tester", "Test")
     ));
+    if !a.from_options {
+        h.push_str(&format!(
+            "<form method=post action=accounts/edit><input type=hidden name=id value=\"{id}\"><button class=plain>{}</button></form>",
+            l.t("Modifier", "Edit")
+        ));
+    }
     if a.from_options {
         h.push_str(&format!(
             "</div><p class=hint>{}</p>",
@@ -615,6 +621,13 @@ fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
         note_box(&banner.text, banner.kind),
         banner.extra
     );
+    h.push_str(&format!(
+        "<p class=hint>{}</p>",
+        l.t(
+            "Une boîte connectée donne à l'assistant que vous autorisez l'accès à ses mails, agendas et contacts, selon les droits choisis. Les mots de passe enregistrés ne sont jamais réaffichés : on ne peut que les remplacer.",
+            "A connected mailbox gives the assistant you allow access to its mail, calendars and contacts, within the rights you choose. Saved passwords are never shown again: they can only be replaced.",
+        )
+    ));
 
     // Mailboxes.
     h.push_str(&format!("<h2>{}</h2>", l.t("Vos boîtes", "Your mailboxes")));
@@ -727,7 +740,40 @@ fn dashboard(app: &App, req: &Req, person: &str, banner: &Banner) -> Resp {
         advanced_rights(l, &Choice::fresh(), &mine),
         l.t("Créer une clé", "Make a key"),
     ));
+    h.push_str(&settings_card(app, l, person));
     html(l, l.t("Boîtes mail des assistants", "Mail for assistants"), &h, req)
+}
+
+/// What is set for the whole add-on, read only: it is changed in the add-on options.
+fn settings_card(app: &App, l: Lang, person: &str) -> String {
+    let cfg = &app.cfg;
+    let mut addrs = vec![cfg.public_url().to_string()];
+    addrs.extend(cfg.extra_public_urls.iter().cloned());
+    addrs.retain(|a| !a.is_empty());
+    let addrs = if addrs.is_empty() {
+        l.t("(aucune)", "(none)").to_string()
+    } else {
+        addrs.iter().map(|a| html_escape(a)).collect::<Vec<_>>().join("<br>")
+    };
+    format!(
+        "<h2>{}</h2><section class=card><dl class=facts><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd><dt>{}</dt><dd>{}</dd></dl>\
+         <p class=hint>{}</p></section>",
+        l.t("Réglages", "Settings"),
+        l.t("Adresses publiques", "Public addresses"),
+        addrs,
+        l.t("Fuseau horaire par défaut", "Default time zone"),
+        html_escape(&cfg.timezone.to_string()),
+        l.t("Votre rôle", "Your role"),
+        if app.is_admin(person) {
+            l.t("administrateur", "administrator")
+        } else {
+            l.t("utilisateur", "user")
+        },
+        l.t(
+            "Ces réglages se changent dans les options de l'add-on.",
+            "These settings are changed in the add-on options."
+        ),
+    )
 }
 
 /// A moment, to the minute, in UTC.
@@ -1460,6 +1506,8 @@ struct Check {
     mail: Res<()>,
     /// How many calendars were found.
     calendars: Res<usize>,
+    /// How many address books were found (not asked of a Microsoft sign-in).
+    books: Option<Res<usize>>,
 }
 
 /// Tries to sign in to the mail server and to find the calendars: what the person needs to know before saving.
@@ -1476,7 +1524,12 @@ fn check(a: &Account, app: &App) -> Res<Check> {
         Some(g) => g.calendars().map(|c| c.len()),
         None => mb.dav.calendars().map(|c| c.len()),
     };
-    Ok(Check { mail, calendars })
+    let books = if mb.graph.is_some() {
+        None
+    } else {
+        Some(mb.dav.address_books().map(|c| c.len()))
+    };
+    Ok(Check { mail, calendars, books })
 }
 
 /// The result in one sentence, for the line shown after an addition.
@@ -1489,7 +1542,12 @@ fn check_line(l: Lang, c: &Check) -> String {
         Ok(n) => tr!(l, "{n} agenda(s)", "{n} calendar(s)"),
         Err(e) => tr!(l, "agendas injoignables ({e})", "calendars not reachable ({e})"),
     };
-    format!("{mail} ; {cal}.")
+    let books = match &c.books {
+        Some(Ok(n)) => format!(" ; {}", tr!(l, "{n} carnet(s)", "{n} address book(s)")),
+        Some(Err(_)) => format!(" ; {}", l.t("carnets injoignables", "address books not reachable")),
+        None => String::new(),
+    };
+    format!("{mail} ; {cal}{books}.")
 }
 
 /// The result of a test, as a card a person can read: one line per thing tried.
@@ -1523,7 +1581,22 @@ fn check_card(l: Lang, a: &Account, c: &Res<Check>) -> String {
                     tr!(l, "Agendas : injoignables ({e})", "Calendars: not reachable ({e})"),
                 ),
             };
-            format!("{mail}{cal}")
+            let books = match &c.books {
+                Some(Ok(n)) => line(
+                    true,
+                    tr!(l, "Carnets d'adresses : {n} trouvé(s).", "Address books: {n} found."),
+                ),
+                Some(Err(e)) => line(
+                    false,
+                    tr!(
+                        l,
+                        "Carnets d'adresses : injoignables ({e})",
+                        "Address books: not reachable ({e})"
+                    ),
+                ),
+                None => String::new(),
+            };
+            format!("{mail}{cal}{books}")
         }
     };
     format!(
@@ -1625,6 +1698,7 @@ pub fn handle(app: &App, req: &Req) -> Resp {
             }
             None => err(l.t("Boîte inconnue.", "Unknown mailbox.")),
         },
+        "/accounts/edit" => edit_account(app, req, l, &person, &f),
         "/accounts/remove" => match app.store.account(&person, id) {
             None => err(l.t("Boîte inconnue.", "Unknown mailbox.")),
             Some(a) if a.from_options => err(l.t(
@@ -1947,6 +2021,171 @@ fn ics_events_soon(app: &App, a: &Account) -> Res<usize> {
     .map(|e| e.len())
 }
 
+/// The form to change a mailbox (nothing secret is filled in: an empty password field keeps the saved one) and, when sent,
+/// the change: tried first, saved only if the login still works.
+fn edit_account(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, String>) -> Resp {
+    let err = |m: &str| back_kind(req, m, "err");
+    let id = f.get("id").map(String::as_str).unwrap_or("");
+    let Some(old) = app.store.account(person, id).filter(|a| !a.from_options) else {
+        return err(l.t(
+            "Cette boîte ne peut pas être modifiée ici.",
+            "This mailbox cannot be edited here.",
+        ));
+    };
+    let get = |k: &str| f.get(k).map(|s| s.trim().to_string()).unwrap_or_default();
+    let password_box = old.oauth.is_none() && !old.is_ics();
+    let form = |note: &str| -> Resp {
+        let v = |k: &str, cur: &str| html_escape(f.get(k).map(String::as_str).unwrap_or(cur));
+        let num = |n: u16| if n == 0 { String::new() } else { n.to_string() };
+        let mut h = format!(
+            "<h1>{}</h1>{note}<section class=card><div class=title>{}</div><form method=post action=accounts/edit>\
+             <input type=hidden name=id value=\"{}\"><input type=hidden name=save value=1>\
+             <label for=label>{}</label><input type=text id=label name=label maxlength=60 value=\"{}\">",
+            l.t("Modifier une boîte", "Edit a mailbox"),
+            html_escape(&old.user),
+            html_escape(&old.id),
+            l.t("Nom", "Name"),
+            v("label", &old.label),
+        );
+        if old.is_ics() {
+            h.push_str(&format!(
+                "<label for=url>{}</label><input type=password id=url name=url autocomplete=off placeholder=\"{}\">",
+                l.t("Nouvelle adresse de l'agenda", "New calendar address"),
+                l.t(
+                    "Vide : on garde l'adresse enregistrée",
+                    "Empty: the saved address is kept"
+                ),
+            ));
+        } else {
+            if password_box {
+                h.push_str(&format!(
+                    "<label for=password>{}</label><input type=password id=password name=password autocomplete=new-password placeholder=\"{}\">",
+                    l.t("Nouveau mot de passe", "New password"),
+                    l.t("Vide : on garde le mot de passe enregistré", "Empty: the saved password is kept"),
+                ));
+                h.push_str(&format!(
+                    "<label for=imap_host>{}</label><div class=grid><div><input type=text id=imap_host name=imap_host value=\"{}\" autocapitalize=none></div>\
+                     <div><input type=text name=imap_port aria-label=\"{}\" inputmode=numeric value=\"{}\"></div></div>\
+                     <label for=smtp_host>{}</label><div class=grid><div><input type=text id=smtp_host name=smtp_host value=\"{}\" autocapitalize=none></div>\
+                     <div><input type=text name=smtp_port aria-label=\"{}\" inputmode=numeric value=\"{}\"></div></div>\
+                     <label for=dav_url>{}</label><input type=text id=dav_url name=dav_url value=\"{}\" autocapitalize=none>",
+                    l.t("Serveur IMAP (réception)", "IMAP server (incoming)"),
+                    v("imap_host", &old.imap_host),
+                    l.t("Port IMAP", "IMAP port"),
+                    v("imap_port", &num(old.imap_port)),
+                    l.t("Serveur SMTP (envoi)", "SMTP server (outgoing)"),
+                    v("smtp_host", &old.smtp_host),
+                    l.t("Port SMTP", "SMTP port"),
+                    v("smtp_port", &num(old.smtp_port)),
+                    l.t("Serveur d'agendas et de contacts (CalDAV/CardDAV)", "Calendar and contacts server (CalDAV/CardDAV)"),
+                    v("dav_url", &old.dav_url),
+                ));
+            }
+            h.push_str(&format!(
+                "<label for=display_name>{}</label><input type=text id=display_name name=display_name value=\"{}\">\
+                 <label for=timezone>{}</label><input type=text id=timezone name=timezone value=\"{}\" placeholder=\"{}\">",
+                l.t("Nom affiché dans les mails envoyés", "Name shown in sent mail"),
+                v("display_name", &old.display_name),
+                l.t("Fuseau horaire", "Time zone"),
+                v("timezone", &old.timezone),
+                app.cfg.timezone,
+            ));
+        }
+        h.push_str(&format!(
+            "<div class=actions><button>{}</button><a class=\"btn plain\" href=\"{}/\">{}</a></div></form></section>",
+            l.t("Tester et enregistrer", "Test and save"),
+            prefix(req),
+            l.t("Annuler", "Cancel"),
+        ));
+        html(l, l.t("Modifier une boîte", "Edit a mailbox"), &h, req)
+    };
+    if f.get("save").is_none() {
+        return form("");
+    }
+    let bad = |m: &str| form(&format!("<div class=\"note err\" role=alert>{}</div>", html_escape(m)));
+    let mut a = old.clone();
+    let label = crate::util::clean_name(&get("label"), 60);
+    if !label.is_empty() {
+        a.label = label;
+    }
+    if old.is_ics() {
+        let url = f.get("url").map(|u| u.trim().to_string()).unwrap_or_default();
+        if !url.is_empty() {
+            match crate::ics::normalize_url(&url) {
+                Ok(u) => {
+                    a.user = u
+                        .strip_prefix("https://")
+                        .unwrap_or("")
+                        .split(['/', '?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    a.password = u;
+                }
+                Err(e) => return bad(&tr!(l, "Adresse refusée : {e}.", "Address refused: {e}.")),
+            }
+            crate::ics::forget(a.ics_url());
+            if let Err(e) = ics_events_soon(app, &a) {
+                return bad(&tr!(l, "Non enregistré : {e}.", "Not saved: {e}."));
+            }
+        }
+    } else {
+        let tz = get("timezone");
+        if !tz.is_empty() && tz.parse::<chrono_tz::Tz>().is_err() {
+            return bad(&tr!(l, "fuseau horaire inconnu : {tz}", "unknown time zone: {tz}"));
+        }
+        a.timezone = tz;
+        a.display_name = get("display_name");
+        if password_box {
+            let port = |k: &str| get(k).parse::<u16>().ok().or_else(|| get(k).is_empty().then_some(0));
+            let (Some(ip), Some(sp)) = (port("imap_port"), port("smtp_port")) else {
+                return bad(l.t("Un port doit être un nombre.", "A port must be a number."));
+            };
+            let dav = get("dav_url");
+            if !dav.is_empty() && !dav.starts_with("https://") {
+                return bad(l.t(
+                    "le serveur d'agendas et de contacts doit être une adresse https://",
+                    "the calendar and contacts server must be an https:// address",
+                ));
+            }
+            a.imap_host = get("imap_host");
+            a.imap_port = ip;
+            a.smtp_host = get("smtp_host");
+            a.smtp_port = sp;
+            a.dav_url = dav.trim_end_matches('/').to_string();
+            if let Some(pw) = f.get("password").filter(|p| !p.is_empty()) {
+                a.password = pw.clone();
+            }
+            let touched = a.password != old.password
+                || a.imap_host != old.imap_host
+                || a.imap_port != old.imap_port
+                || a.smtp_host != old.smtp_host
+                || a.smtp_port != old.smtp_port
+                || a.dav_url != old.dav_url;
+            if touched {
+                match check(&a, app) {
+                    Ok(c) if c.mail.is_ok() => {}
+                    Ok(c) => return bad(&tr!(l, "Non enregistré : {}", "Not saved: {}", check_line(l, &c))),
+                    Err(e) => return bad(&tr!(l, "Non enregistré : {e}", "Not saved: {e}")),
+                }
+            }
+        }
+    }
+    match app.store.put_account(a) {
+        Ok(saved) => back_kind(
+            req,
+            &tr!(
+                l,
+                "Boîte modifiée : {}.",
+                "Mailbox updated: {}.",
+                html_escape(&saved.label)
+            ),
+            "ok",
+        ),
+        Err(e) => back_kind(req, &e, "err"),
+    }
+}
+
 fn add_ics(app: &App, req: &Req, l: Lang, person: &str, f: &HashMap<String, String>) -> Resp {
     let err = |m: &str| back_kind(req, m, "err");
     if app.store.accounts_of(person).len() >= MAX_MAILBOXES {
@@ -2209,6 +2448,56 @@ mod tests {
             .status,
             404
         );
+    }
+
+    #[test]
+    fn editing_a_mailbox_never_shows_the_secret_and_keeps_it_when_left_empty() {
+        let a = app();
+        put(&a, "anna", "Work", "anna@example.org");
+        let me = || Origin::Ingress(Some("anna".into()));
+        let form = body(&handle(&a, &req("POST", "/accounts/edit", "id=work", me())));
+        assert!(
+            form.contains("name=password") && !form.contains("pw"),
+            "no secret in the form"
+        );
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/accounts/edit",
+                "id=work&save=1&label=Office&timezone=Europe%2FParis&password=",
+                me(),
+            ),
+        );
+        assert!(location(&r).contains("k=ok"), "{}", location(&r));
+        let saved = a.store.account("anna", "work").expect("account");
+        assert_eq!((saved.label.as_str(), saved.password.as_str()), ("Office", "pw"));
+        assert_eq!(saved.timezone, "Europe/Paris");
+        // A bad time zone is refused and nothing changes.
+        let r = handle(
+            &a,
+            &req(
+                "POST",
+                "/accounts/edit",
+                "id=work&save=1&label=X&timezone=Nowhere%2FLand",
+                me(),
+            ),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(a.store.account("anna", "work").expect("account").label, "Office");
+        // Someone else cannot edit it.
+        let other = Origin::Ingress(Some("bob".into()));
+        let r = handle(&a, &req("POST", "/accounts/edit", "id=work&save=1&label=Hacked", other));
+        assert!(location(&r).contains("k=err"));
+        assert_eq!(a.store.account("anna", "work").expect("account").label, "Office");
+    }
+
+    #[test]
+    fn the_page_tells_the_risk_and_shows_the_settings_read_only() {
+        let a = app();
+        let p = page(&a, "anna");
+        assert!(p.contains("ne sont jamais réaffichés"), "risk sentence");
+        assert!(p.contains("Réglages") && !p.contains("action=settings"));
     }
 
     #[test]
@@ -3073,6 +3362,7 @@ mod tests {
         let c = Check {
             mail: Ok(()),
             calendars: Err("down".into()),
+            books: None,
         };
         assert_eq!(check_line(Lang::Fr, &c), "courrier OK ; agendas injoignables (down).");
         let ok = check_card(
@@ -3084,9 +3374,14 @@ mod tests {
             &Ok(Check {
                 mail: Ok(()),
                 calendars: Ok(2),
+                books: Some(Ok(1)),
             }),
         );
-        assert!(ok.contains("Mail: the login works.") && ok.contains("Calendars: 2 found."));
+        assert!(
+            ok.contains("Mail: the login works.")
+                && ok.contains("Calendars: 2 found.")
+                && ok.contains("Address books: 1 found.")
+        );
     }
 
     #[test]
