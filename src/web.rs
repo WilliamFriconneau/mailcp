@@ -4,7 +4,7 @@
 //!
 //! The page is in French unless the browser asks for English (`i18n`). It has no script: what needs a second step
 //! (detecting the provider, confirming a deletion) is a page the server renders, so the policy of the page stays as strict
-//! as before (`default-src 'none'`, styles inline, forms to itself and to the two sign-in pages).
+//! as before (`default-src 'none'`, styles inline, images only from the page itself, forms to itself and to the two sign-in pages).
 
 use crate::app::App;
 use crate::auth::{self, Provider};
@@ -15,8 +15,11 @@ use crate::provider::{self, Kind, Servers, Source};
 use crate::state::{Account, Connection, KEY_DAYS, KEY_DAYS_DEFAULT, Level, OAuthLink, Rights, ZONES, now};
 use crate::tr;
 use crate::util::{Res, html_escape, truncate};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use chrono::TimeZone;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 const MAX_MAILBOXES: usize = 10;
 
@@ -71,13 +74,29 @@ input[type=radio]{width:1.25rem;height:1.25rem;flex:none;margin:.15rem 0 0;accen
 .who{border:1px solid var(--line);border-radius:12px;padding:.8rem 1rem;margin:.75rem 0;background:var(--card)}\
 .cname{font-size:1.4rem;font-weight:700;line-height:1.25;overflow-wrap:anywhere}";
 
+/// The icon of the browser tab, written in the page itself: the public listener keeps answering 404 to everything that
+/// is not the protocol, and the same page works behind the Home Assistant prefix. The PNG is for browsers that show no
+/// SVG icon.
+fn icon_links() -> &'static str {
+    static LINKS: OnceLock<String> = OnceLock::new();
+    LINKS.get_or_init(|| {
+        format!(
+            "<link rel=icon type=image/png sizes=32x32 href=\"data:image/png;base64,{}\">\
+             <link rel=icon type=image/svg+xml sizes=any href=\"data:image/svg+xml;base64,{}\">",
+            STANDARD.encode(include_bytes!("../assets/favicon-32.png")),
+            STANDARD.encode(include_bytes!("../assets/favicon.svg"))
+        )
+    })
+}
+
 /// The frame of every page.
 pub fn shell(l: Lang, title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html lang={}><head><meta charset=utf-8><meta name=viewport content=\"width=device-width,initial-scale=1\">\
-         <title>{}</title><style>{STYLE}</style></head><body><main>{body}</main></body></html>",
+         <title>{}</title>{}<style>{STYLE}</style></head><body><main>{body}</main></body></html>",
         l.code(),
-        html_escape(title)
+        html_escape(title),
+        icon_links()
     )
 }
 
@@ -2455,7 +2474,9 @@ mod tests {
         let a = app();
         put(&a, "anna", "Work", "anna@example.org");
         let me = || Origin::Ingress(Some("anna".into()));
-        let form = body(&handle(&a, &req("POST", "/accounts/edit", "id=work", me())));
+        let html = body(&handle(&a, &req("POST", "/accounts/edit", "id=work", me())));
+        // The body only: the icon in the head is base64, which can hold any two letters.
+        let form = html.split_once("<main>").expect("main").1;
         assert!(
             form.contains("name=password") && !form.contains("pw"),
             "no secret in the form"
@@ -3008,6 +3029,34 @@ mod tests {
             auth::email_from_userinfo(Provider::Microsoft, &me).as_deref(),
             Some("ada@example.net")
         );
+    }
+
+    #[test]
+    fn every_page_carries_its_icon_and_the_policy_lets_it_show() {
+        let a = app_with_clients();
+        let page = handle(&a, &req("GET", "/", "", ann()));
+        let html = String::from_utf8_lossy(&page.body).into_owned();
+        assert_eq!(html.matches("<link rel=icon ").count(), 2);
+        // The consent page has the same frame.
+        assert!(shell(Lang::En, "x", "").contains("<link rel=icon "));
+        for (kind, file) in [
+            ("png", &include_bytes!("../assets/favicon-32.png")[..]),
+            ("svg+xml", &include_bytes!("../assets/favicon.svg")[..]),
+        ] {
+            let data = html
+                .split(&format!("href=\"data:image/{kind};base64,"))
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .expect("icon");
+            assert_eq!(STANDARD.decode(data).expect("base64"), file);
+        }
+        let csp = &page
+            .headers
+            .iter()
+            .find(|(k, _)| k == "Content-Security-Policy")
+            .expect("csp")
+            .1;
+        assert!(csp.contains("default-src 'none'; img-src data:;"), "{csp}");
     }
 
     #[test]

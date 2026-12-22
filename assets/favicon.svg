@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3D86FF"/><stop offset="1" stop-color="#1D55D6"/></linearGradient><clipPath id="m"><rect width="1024" height="1024" rx="224"/></clipPath></defs>
+  <g clip-path="url(#m)">
+  <rect id="fond" width="1024" height="1024" fill="url(#g)"/>
+  <path id="broche-gauche" fill="#FFFFFF" fill-opacity="0.8" d="M288.00 352.00L288.00 160.00A64.00 64.00 0 0 1 352.00 96.00A64.00 64.00 0 0 1 416.00 160.00L416.00 352.00Z"/>
+  <path id="broche-droite" fill="#FFFFFF" fill-opacity="0.8" d="M608.00 352.00L608.00 160.00A64.00 64.00 0 0 1 672.00 96.00A64.00 64.00 0 0 1 736.00 160.00L736.00 352.00Z"/>
+  <path id="cordon" fill="#FFFFFF" fill-opacity="0.8" d="M448.00 768.00L576.00 768.00L576.00 1024.00L448.00 1024.00Z"/>
+  <path id="corps" fill="#FFFFFF" d="M128.00 461.50A18.00 18.00 0 0 1 155.81 446.41L477.77 655.69A62.80 62.80 0 0 0 546.23 655.69L868.19 446.41A18.00 18.00 0 0 1 896.00 461.50L896.00 608.00A160.00 160.00 0 0 1 736.00 768.00L288.00 768.00A160.00 160.00 0 0 1 128.00 608.00Z"/>
+  <path id="rabat" fill="#FFFFFF" d="M178.91 385.09A18.00 18.00 0 0 1 188.72 352.00L835.28 352.00A18.00 18.00 0 0 1 845.09 385.09L521.81 595.22A18.00 18.00 0 0 1 502.19 595.22Z"/>
+  </g>
+</svg>

@@ -103,7 +103,7 @@ impl Resp {
                 ("Referrer-Policy".into(), "no-referrer".into()),
                 (
                     "Content-Security-Policy".into(),
-                    "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'".into(),
+                    "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'".into(),
                 ),
             ],
             body: body.into_bytes(),

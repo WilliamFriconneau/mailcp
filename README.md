@@ -1,3 +1,5 @@
+<img src="ha-addon/mailcp/icon.png" width="96" height="96" alt="">
+
 # mailcp
 
 An [MCP](https://modelcontextprotocol.io) server for **one mailbox and its calendars, tasks and contacts**, that
