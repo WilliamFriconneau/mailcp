@@ -16,7 +16,7 @@ When an OpenID Connect provider is set, adding the connector opens the provider'
 server: no code to copy. Only the accounts you list get in; an account at the provider is not enough.
 
 1. At the provider, register an application for this server: authorization code with **PKCE** (public client, no
-   secret), with the redirect address `<public address>/oauth/signin/callback` for each public address.
+   secret), with the redirect address `<public address>/oauth/loculus/callback` for each public address.
 2. In the add-on options:
 
 | Option | Value |
@@ -24,7 +24,7 @@ server: no code to copy. Only the accounts you list get in; an account at the pr
 | `oidc_issuer` | the issuer of the provider, exactly as its `/.well-known/openid-configuration` writes it |
 | `oidc_client_id` | the client identifier of the application |
 | `oidc_client_secret` | only if the provider does not accept a public client |
-| `oidc_people` | one line per account, `account=person`: the account is its identifier (`sub`), or a verified e-mail address |
+| `oidc_people` | one line per account, `subject=person`: the account is its identifier (`sub`) at the provider |
 
 An account that is not listed sees a page with its identifier, ready to copy into `oidc_people`. Invitation codes still
 work (link on that page, or `idp=invite` added to the approval address), and connections already made are not touched.

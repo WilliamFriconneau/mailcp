@@ -10,7 +10,7 @@ configuration:
     description: "Only if the provider refuses a public client."
   oidc_people:
     name: "Accounts allowed to connect"
-    description: "account=person, the account being its identifier or a verified e-mail address."
+    description: "subject=person, the account being its identifier (sub) at the provider."
   tailscale:
     name: Own Tailscale node
     description: The add-on joins your tailnet as its own node and publishes itself with Funnel (MCP, public) and Serve (the page, private). Turn off to use your own proxy.
