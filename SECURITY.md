@@ -8,7 +8,7 @@ Only the **public listener** (default port 8795) is meant to be reachable from t
 |---|---|
 | `/mcp` | a valid access token (OAuth) or a key made on the page |
 | `/.well-known/*`, `/oauth/register`, `/oauth/token` | nothing (standard OAuth); registration is limited to known redirect addresses and 5 per minute |
-| `/oauth/authorize` | an **invitation code** (one use, one hour) made on the private page |
+| `/oauth/authorize`, `/oauth/signin/callback` | a sign-in with an account listed in `oidc_people` (OpenID Connect with PKCE, bound to the browser by a cookie), or an **invitation code** (one use, one hour) made on the private page |
 | everything else | answers 404 |
 
 The page (mailboxes, connections, invitation codes, keys) answers only on the private listener behind Tailscale serve

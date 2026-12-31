@@ -1,4 +1,16 @@
 configuration:
+  oidc_issuer:
+    name: "Account sign-in: issuer"
+    description: "OpenID Connect provider for who connects an assistant. Empty: invitation codes."
+  oidc_client_id:
+    name: "Account sign-in: client ID"
+    description: "Application registered at the provider (PKCE)."
+  oidc_client_secret:
+    name: "Account sign-in: client secret"
+    description: "Only if the provider refuses a public client."
+  oidc_people:
+    name: "Accounts allowed to connect"
+    description: "account=person, the account being its identifier or a verified e-mail address."
   tailscale:
     name: Own Tailscale node
     description: The add-on joins your tailnet as its own node and publishes itself with Funnel (MCP, public) and Serve (the page, private). Turn off to use your own proxy.

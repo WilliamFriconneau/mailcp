@@ -15,6 +15,8 @@ pub struct App {
     pub limits: Limiter,
     /// Pending approvals: nonce -> what was shown to the person.
     pub consents: Mutex<HashMap<String, Consent>>,
+    /// Account sign-ins of people connecting an assistant.
+    pub signins: crate::signin::Signins,
     /// Google and Microsoft sign-ins started on the page and not yet finished.
     pub flows: Flows,
     /// The lookups the page makes to recognise a provider (DNS, autoconfig); replaced by answers in tests.
@@ -73,6 +75,7 @@ impl App {
             limits: Limiter::default(),
             consents: Mutex::new(HashMap::new()),
             flows: Flows::default(),
+            signins: Default::default(),
             net: crate::provider::Net::real(),
         }
     }
@@ -137,6 +140,7 @@ pub fn route(app: &App, req: Req) -> Resp {
         "/oauth/register" => oauth::register(app, &req),
         "/oauth/token" => oauth::token(app, &req),
         "/oauth/authorize" => oauth::authorize(app, &req),
+        crate::signin::CALLBACK_PATH => oauth::signed_in(app, &req),
         _ => web::handle(app, &req),
     }
 }
