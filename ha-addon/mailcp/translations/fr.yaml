@@ -10,7 +10,7 @@ configuration:
     description: "Seulement si le fournisseur refuse un client public."
   oidc_people:
     name: "Comptes autorisés à se connecter"
-    description: "compte=personne, le compte étant son identifiant ou une adresse vérifiée."
+    description: "identifiant=personne, le compte étant son identifiant (sub) chez le fournisseur."
   tailscale:
     name: Nœud Tailscale propre
     description: L'add-on rejoint votre tailnet comme un nœud à lui et se publie avec Funnel (MCP, public) et Serve (la page, privée). Désactiver pour utiliser votre propre proxy.

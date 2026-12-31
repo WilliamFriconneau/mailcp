@@ -1476,6 +1476,11 @@ mod tests {
 
     /// Starts a sign-in for a new client and comes back from the provider. Returns the answer and the client.
     fn sign_in(sub: &'static str, resource: &str, cookie: bool) -> (App, Resp, String) {
+        sign_in_with_nonce(sub, resource, cookie, false)
+    }
+
+    /// Like `sign_in`, with a provider that puts another nonce in its identity token when `wrong_nonce` is true.
+    fn sign_in_with_nonce(sub: &'static str, resource: &str, cookie: bool, wrong_nonce: bool) -> (App, Resp, String) {
         let (issuer, nonce) = provider(sub);
         let mut cfg = Config::load(None).expect("config");
         cfg.public_url = "https://mail.example.org".into();
@@ -1510,12 +1515,16 @@ mod tests {
         assert_eq!(param(&to, "login_hint"), "app%3AChatGPT");
         assert_eq!(
             param(&to, "redirect_uri"),
-            "https%3A%2F%2Fmail.example.org%2Foauth%2Fsignin%2Fcallback"
+            "https%3A%2F%2Fmail.example.org%2Foauth%2Floculus%2Fcallback"
         );
-        *nonce.lock().expect("nonce") = param(&to, "nonce");
+        *nonce.lock().expect("nonce") = if wrong_nonce {
+            "wrong-nonce".into()
+        } else {
+            param(&to, "nonce")
+        };
         let set = header(&sent, "set-cookie").to_string();
         assert!(set.contains("HttpOnly; Secure; SameSite=Lax"), "{set}");
-        let mut back = post("/oauth/signin/callback", "", Origin::Public);
+        let mut back = post(crate::signin::CALLBACK_PATH, "", Origin::Public);
         back.method = "GET".into();
         back.query = [("code", "c0de"), ("state", &param(&to, "state"))]
             .iter()
@@ -1579,5 +1588,93 @@ mod tests {
         let (a, shown, _) = sign_in("1234", "https://mail.example.org/mcp/bob", true);
         assert_eq!(shown.status, 403);
         assert!(no_consent(&shown) && a.consents.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn a_wrong_nonce_or_an_unknown_state_opens_nothing() {
+        let no_consent = |r: &Resp| !String::from_utf8_lossy(&r.body).contains("name=nonce");
+        // The identity token carries another nonce: the sign-in fails.
+        let (a, shown, _) = sign_in_with_nonce("1234", "", true, true);
+        assert_eq!(shown.status, 502);
+        assert!(no_consent(&shown) && a.consents.lock().expect("lock").is_empty());
+        // An unknown state, even with a cookie that echoes it.
+        let mut back = post(crate::signin::CALLBACK_PATH, "", Origin::Public);
+        back.method = "GET".into();
+        back.query.insert("code".into(), "c0de".into());
+        back.query.insert("state".into(), "unknown-state".into());
+        back.headers
+            .insert("cookie".into(), "mailcp_signin=unknown-state".into());
+        let r = signed_in(&a, &back);
+        assert_eq!(r.status, 400);
+        assert!(no_consent(&r) && a.consents.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn existing_connections_and_invitation_codes_keep_working_with_sign_in_on() {
+        let (issuer, _nonce) = provider("1234");
+        let mut cfg = Config::load(None).expect("config");
+        cfg.public_url = "https://mail.example.org".into();
+        cfg.oidc_issuer = issuer;
+        cfg.oidc_client_id = "mail-client".into();
+        cfg.oidc_people = vec![("1234".into(), "ann".into())];
+        let a = App::new(cfg, Store::open(None).expect("store"));
+        let redirect = "https://chatgpt.com/connector/oauth/abc";
+        let client = a
+            .store
+            .register_client("ChatGPT", vec![redirect.into()])
+            .expect("client");
+        let (verifier, challenge) = pkce();
+        let auth = format!(
+            "response_type=code&client_id={client}&redirect_uri={}&state=s1&code_challenge={challenge}&code_challenge_method=S256",
+            percent_encode(redirect)
+        );
+        // An invitation code, the way existing connections were made, still opens the consent page.
+        let code = a.store.invite_create("ann").expect("invite").expect("room");
+        let page = authorize(
+            &a,
+            &post("/oauth/authorize", &format!("{auth}&invite={code}"), Origin::Public),
+        );
+        assert_eq!(page.status, 200, "{}", String::from_utf8_lossy(&page.body));
+        let html = String::from_utf8_lossy(&page.body).into_owned();
+        let nonce = html
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("nonce");
+        let body = format!("{auth}&nonce={nonce}&decision=allow&level=full&area_mail=1&all=1");
+        let ok = authorize(&a, &post("/oauth/authorize", &body, Origin::Public));
+        assert_eq!(ok.status, 302, "{}", String::from_utf8_lossy(&ok.body));
+        let granted = param(header(&ok, "location"), "code");
+        let t = token(
+            &a,
+            &post(
+                "/oauth/token",
+                &format!(
+                    "grant_type=authorization_code&client_id={client}&code={granted}&code_verifier={verifier}&redirect_uri={}",
+                    percent_encode(redirect)
+                ),
+                Origin::Public,
+            ),
+        );
+        assert_eq!(t.status, 200, "{}", String::from_utf8_lossy(&t.body));
+        let tokens: Value = serde_json::from_slice(&t.body).expect("json");
+        assert!(
+            a.store
+                .authenticate(tokens["access_token"].as_str().expect("access"))
+                .is_some()
+        );
+        // The refresh token of the connection stays good.
+        let r = token(
+            &a,
+            &post(
+                "/oauth/token",
+                &format!(
+                    "grant_type=refresh_token&client_id={client}&refresh_token={}",
+                    tokens["refresh_token"].as_str().expect("refresh")
+                ),
+                Origin::Public,
+            ),
+        );
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
     }
 }

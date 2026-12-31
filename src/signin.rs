@@ -18,8 +18,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-pub const CALLBACK_PATH: &str = "/oauth/signin/callback";
+pub const CALLBACK_PATH: &str = "/oauth/loculus/callback";
 const COOKIE: &str = "mailcp_signin";
+const COOKIE_PATH: &str = "/oauth/loculus";
 const PENDING_TTL: i64 = 600;
 const MAX_PENDING: usize = 500;
 
@@ -61,9 +62,9 @@ struct Endpoints {
     token: String,
 }
 
-/// Account sign-in is on when the provider, the client and at least one account are set.
+/// Account sign-in is on when the provider and the client are set. An empty `oidc_people` lets nobody in.
 pub fn enabled(cfg: &Config) -> bool {
-    !cfg.oidc_issuer.is_empty() && !cfg.oidc_client_id.is_empty() && !cfg.oidc_people.is_empty()
+    !cfg.oidc_issuer.is_empty() && !cfg.oidc_client_id.is_empty()
 }
 
 fn discover(issuer: &str) -> Res<Endpoints> {
@@ -147,6 +148,10 @@ impl Signins {
         let Some(p) = taken.filter(|p| p.expires > now()) else {
             return Outcome::Expired;
         };
+        let given_issuer = get("iss");
+        if !given_issuer.is_empty() && given_issuer != cfg.oidc_issuer {
+            return Outcome::Failed("the sign-in provider names another issuer".into());
+        }
         if !get("error").is_empty() || get("code").is_empty() {
             return Outcome::Refused { request: p.request };
         }
@@ -167,7 +172,7 @@ impl Signins {
 }
 
 fn cookie(value: &str, max_age: i64) -> String {
-    format!("{COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path=/oauth/signin; Max-Age={max_age}")
+    format!("{COOKIE}={value}; HttpOnly; Secure; SameSite=Lax; Path={COOKIE_PATH}; Max-Age={max_age}")
 }
 
 /// Removes the cookie of the sign-in.
@@ -240,15 +245,12 @@ fn claims(cfg: &Config, code: &str, p: &Pending) -> Res<Value> {
     Ok(c)
 }
 
-/// The person an account opens: listed by its identifier, or by an e-mail address the provider says is verified.
+/// The person an account opens: listed by its identifier at the provider (`sub`). Nobody else is let in.
 fn person_of(cfg: &Config, claims: &Value) -> Option<String> {
     let subject = claims["sub"].as_str()?;
-    let email = claims["email"]
-        .as_str()
-        .filter(|_| claims["email_verified"].as_bool() == Some(true));
     cfg.oidc_people
         .iter()
-        .find(|(id, _)| id == subject || email.is_some_and(|e| id.contains('@') && id.eq_ignore_ascii_case(e)))
+        .find(|(id, _)| id == subject)
         .map(|(_, person)| person.clone())
 }
 
@@ -265,21 +267,28 @@ mod tests {
 
     #[test]
     fn only_listed_accounts_open_a_person() {
-        let c = cfg(&[("1234", "ann"), ("bob@example.org", "bob")]);
+        let c = cfg(&[("1234", "ann")]);
         let of = |v: Value| person_of(&c, &v);
         assert_eq!(of(json!({"sub": "1234"})).as_deref(), Some("ann"));
+        // A verified e-mail address is not the identifier: creating an account proves nothing.
         assert_eq!(
-            of(json!({"sub": "9", "email": "Bob@example.org", "email_verified": true})).as_deref(),
-            Some("bob")
-        );
-        // An address the provider did not verify proves nothing, and neither does a new account.
-        assert_eq!(of(json!({"sub": "9", "email": "bob@example.org"})), None);
-        assert_eq!(
-            of(json!({"sub": "9", "email": "bob@example.org", "email_verified": false})),
+            of(json!({"sub": "9", "email": "ann@example.org", "email_verified": true})),
             None
         );
-        assert_eq!(of(json!({"sub": "bob"})), None);
+        assert_eq!(of(json!({"sub": "2002"})), None);
         assert_eq!(of(json!({})), None);
+    }
+
+    #[test]
+    fn sign_in_is_on_as_soon_as_the_provider_and_the_client_are_set() {
+        let mut c = Config::load(None).expect("config");
+        assert!(!enabled(&c));
+        c.oidc_issuer = "https://id.example.org".into();
+        assert!(!enabled(&c));
+        c.oidc_client_id = "me".into();
+        assert!(enabled(&c));
+        // An empty list lets nobody in instead of falling back to an invitation code.
+        assert!(c.oidc_people.is_empty());
     }
 
     #[test]
