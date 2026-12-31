@@ -10,6 +10,28 @@ Mail, calendars, tasks and contacts for AI assistants over MCP, with sign-in for
 3. In Claude, add a custom connector with `<public address>/mcp/<your name>`. When Claude asks you to sign in, make an invitation
    code on the page (**Connect Claude on the web**) and type it on the page that opens, then choose what Claude may do.
 
+## Signing in with an account (instead of an invitation code)
+
+When an OpenID Connect provider is set, adding the connector opens the provider's sign-in, then the approval page of this
+server: no code to copy. Only the accounts you list get in; an account at the provider is not enough.
+
+1. At the provider, register an application for this server: authorization code with **PKCE** (public client, no
+   secret), with the redirect address `<public address>/oauth/signin/callback` for each public address.
+2. In the add-on options:
+
+| Option | Value |
+|---|---|
+| `oidc_issuer` | the issuer of the provider, exactly as its `/.well-known/openid-configuration` writes it |
+| `oidc_client_id` | the client identifier of the application |
+| `oidc_client_secret` | only if the provider does not accept a public client |
+| `oidc_people` | one line per account, `account=person`: the account is its identifier (`sub`), or a verified e-mail address |
+
+An account that is not listed sees a page with its identifier, ready to copy into `oidc_people`. Invitation codes still
+work (link on that page, or `idp=invite` added to the approval address), and connections already made are not touched.
+The return to the server happens in the browser that started the sign-in, within ten minutes.
+
+The same four settings and `src/signin.rs` fit any other MCP server: one application per server at the same provider.
+
 ## Exposing it with Tailscale
 
 By default the add-on joins your tailnet as its own node and publishes itself:

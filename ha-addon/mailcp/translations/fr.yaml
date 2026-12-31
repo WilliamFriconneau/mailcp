@@ -1,4 +1,16 @@
 configuration:
+  oidc_issuer:
+    name: "Connexion par compte : émetteur"
+    description: "Fournisseur OpenID Connect pour qui connecte un assistant. Vide : codes d'invitation."
+  oidc_client_id:
+    name: "Connexion par compte : identifiant client"
+    description: "Application déclarée chez le fournisseur (PKCE)."
+  oidc_client_secret:
+    name: "Connexion par compte : secret client"
+    description: "Seulement si le fournisseur refuse un client public."
+  oidc_people:
+    name: "Comptes autorisés à se connecter"
+    description: "compte=personne, le compte étant son identifiant ou une adresse vérifiée."
   tailscale:
     name: Nœud Tailscale propre
     description: L'add-on rejoint votre tailnet comme un nœud à lui et se publie avec Funnel (MCP, public) et Serve (la page, privée). Désactiver pour utiliser votre propre proxy.

@@ -42,6 +42,10 @@ options:
   tailnet_users: []
   admins: []
   extra_redirects: []
+  oidc_issuer: ""
+  oidc_client_id: ""
+  oidc_client_secret: ""
+  oidc_people: []
   google_client_id: ""
   google_client_secret: ""
   microsoft_client_id: ""
@@ -64,6 +68,11 @@ schema:
   admins:
     - str
   extra_redirects:
+    - str
+  oidc_issuer: str?
+  oidc_client_id: str?
+  oidc_client_secret: password?
+  oidc_people:
     - str
   google_client_id: str?
   google_client_secret: password?

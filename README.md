@@ -76,9 +76,10 @@ With your own proxy instead (option off), expose the two ports yourself:
 | 8099 | The page through Home Assistant (ingress) | automatic |
 
 The page is **never** served on the public port. On the public port the only things that exist are the MCP endpoint
-(it answers 401 without a valid token), the OAuth endpoints, and the consent step, which needs an **invitation code**
-made on the private page (one hour, one use, rate-limited). Alternatively open the authorization address on the
-private port: the Tailscale login then replaces the code.
+(it answers 401 without a valid token), the OAuth endpoints, and the consent step. The consent step needs a sign-in
+with an **account of your OpenID Connect provider listed in `oidc_people`** (see DOCS.md, "Signing in with an account"),
+or an **invitation code** made on the private page (one hour, one use, rate-limited). Alternatively open the
+authorization address on the private port: the tailnet login then replaces both.
 
 ## Run the binary yourself
 

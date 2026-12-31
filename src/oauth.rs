@@ -4,8 +4,9 @@
 //! - Discovery: `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`; a 401 on
 //!   `/mcp` points to them.
 //! - Registration (RFC 7591): only redirect addresses of known clients.
-//! - Authorization: on the public address an invitation code, made on the page, opens the consent page; behind
-//!   Tailscale serve the tailnet login opens it directly. The person chooses what the connection may do: which
+//! - Authorization: on the public address the person signs in with their account ([`crate::signin`]) when it is set up,
+//!   else types an invitation code made on the page, and the consent page opens; on the private door the tailnet
+//!   login opens it directly. The person chooses what the connection may do: which
 //!   areas, read-only or not, which mailboxes. Everything is allowed by default (the assistant allows or refuses each
 //!   tool on its side); restricting is possible in the advanced settings of the page.
 //! - Token: authorization code with PKCE S256, then refresh tokens that rotate.
@@ -241,14 +242,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             ),
         );
     }
-    let back = |extra: &str| {
-        let sep = if redirect.contains('?') { '&' } else { '?' };
-        Resp::redirect(&format!(
-            "{redirect}{sep}{extra}&state={}&iss={}",
-            percent_encode(get("state")),
-            percent_encode(&public(app, req))
-        ))
-    };
+    let back = |extra: &str| send_back(redirect, get("state"), &public(app, req), extra);
     if get("response_type") != "code" || get("code_challenge_method") != "S256" || get("code_challenge").len() < 43 {
         return back("error=invalid_request");
     }
@@ -399,24 +393,8 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
     }
 
     // The first step: who is asking. A connector added with /mcp/<person> is for that person only.
-    let wanted: Option<String> = get("resource")
-        .strip_prefix(&format!("{}/mcp/", public(app, req)))
-        .map(|n| n.trim_end_matches('/').to_lowercase());
-    let wrong_person = |p: &str| {
-        wanted.as_ref().is_some_and(|w| w != p).then(|| {
-            error_page(
-                l,
-                403,
-                &crate::tr!(
-                    l,
-                    "Ce connecteur est pour {}, et cette autorisation est pour {p}. Ajoutez le connecteur avec votre propre adresse.",
-                    "This connector is for {}, and this approval is for {p}. Add the connector with your own address.",
-                    wanted.clone().unwrap_or_default()
-                ),
-            )
-        })
-    };
-    if let Some(r) = tailnet_person.as_deref().and_then(wrong_person) {
+    let wrong = |p: &str| wrong_person(l, &public(app, req), get("resource"), p);
+    if let Some(r) = tailnet_person.as_deref().and_then(wrong) {
         return r;
     }
     let person = if let Some(p) = tailnet_person {
@@ -433,7 +411,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
             );
         }
         // Looked at before it is used up: a code for someone else stays good.
-        if let Some(r) = app.store.invite_person(get("invite")).as_deref().and_then(wrong_person) {
+        if let Some(r) = app.store.invite_person(get("invite")).as_deref().and_then(wrong) {
             return r;
         }
         match app.store.invite_take(get("invite")) {
@@ -454,9 +432,159 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
                 );
             }
         }
+    } else if req.method == "GET" && crate::signin::enabled(&app.cfg) && get("idp") != "invite" {
+        return start_signin(app, req, l, &client.name, &q);
     } else {
         return invite_form(l, &client.name, &q, "");
     };
+    open_consent(app, l, &person, &client.name, &q)
+}
+
+fn send_back(redirect: &str, state: &str, issuer: &str, extra: &str) -> Resp {
+    let sep = if redirect.contains('?') { '&' } else { '?' };
+    Resp::redirect(&format!(
+        "{redirect}{sep}{extra}&state={}&iss={}",
+        percent_encode(state),
+        percent_encode(issuer)
+    ))
+}
+
+/// The refusal of an approval by `person` for a connector added with the address of someone else.
+fn wrong_person(l: Lang, public: &str, resource: &str, person: &str) -> Option<Resp> {
+    let wanted = resource
+        .strip_prefix(&format!("{public}/mcp/"))?
+        .trim_end_matches('/')
+        .to_lowercase();
+    (wanted != person).then(|| {
+        error_page(
+            l,
+            403,
+            &crate::tr!(
+                l,
+                "Ce connecteur est pour {wanted}, et cette autorisation est pour {person}. Ajoutez le connecteur avec votre propre adresse.",
+                "This connector is for {wanted}, and this approval is for {person}. Add the connector with your own address.",
+            ),
+        )
+    })
+}
+
+fn start_signin(app: &App, req: &Req, l: Lang, client: &str, q: &std::collections::HashMap<String, String>) -> Resp {
+    if !app.limits.hit(&format!("signin:{}", req.ip), 20, 60) {
+        return error_page(
+            l,
+            429,
+            l.t(
+                "Trop d'essais, patientez une minute.",
+                "Too many attempts, wait a minute.",
+            ),
+        );
+    }
+    let request = FIELDS
+        .iter()
+        .filter_map(|k| q.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+    match app.signins.start(&app.cfg, &public(app, req), client, request) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("sign-in not started: {e}");
+            invite_form(
+                l,
+                client,
+                q,
+                &format!(
+                    "<div class=\"note err\">{}</div>",
+                    l.t(
+                        "La connexion par compte est indisponible pour le moment.",
+                        "Signing in with an account is not available right now."
+                    )
+                ),
+            )
+        }
+    }
+}
+
+/// The return from the sign-in provider: the consent page for a listed account.
+pub fn signed_in(app: &App, req: &Req) -> Resp {
+    use crate::signin::Outcome;
+    if req.method != "GET" {
+        return Resp::empty(405);
+    }
+    let l = Lang::of(req);
+    let expired = || expired_page(l);
+    let resp = match app.signins.finish(&app.cfg, req) {
+        Outcome::Expired => expired(),
+        Outcome::Failed(e) => {
+            eprintln!("sign-in failed: {e}");
+            error_page(
+                l,
+                502,
+                l.t(
+                    "La connexion par compte a échoué. Relancez la connexion depuis votre assistant.",
+                    "Signing in failed. Start the connection again from your assistant.",
+                ),
+            )
+        }
+        Outcome::Refused { request } => {
+            let get = |k: &str| request.get(k).map(String::as_str).unwrap_or("");
+            match app.store.client(get("client_id")) {
+                Some(c) if c.redirect_uris.iter().any(|u| u == get("redirect_uri")) => send_back(
+                    get("redirect_uri"),
+                    get("state"),
+                    &public(app, req),
+                    "error=access_denied",
+                ),
+                _ => expired(),
+            }
+        }
+        Outcome::NotAllowed { subject, request } => {
+            let subject = util::clean_name(&subject, 80);
+            eprintln!("sign-in refused: account {subject} is not listed in oidc_people");
+            let title = l.t("Compte non autorisé", "Account not allowed");
+            let again = FIELDS
+                .iter()
+                .filter_map(|k| request.get(*k).map(|v| format!("{k}={}", percent_encode(v))))
+                .collect::<Vec<_>>()
+                .join("&");
+            let mut r = Resp::html(
+                403,
+                crate::web::shell(
+                    l,
+                    title,
+                    &format!(
+                        "<h1>{title}</h1><p>{}</p><p class=hint>{} <code>{}</code></p><p><a href=\"/oauth/authorize?{}\">{}</a></p>",
+                        l.t(
+                            "Ce compte existe, mais il n'est pas autorisé sur ce serveur.",
+                            "This account exists, but it is not allowed on this server."
+                        ),
+                        l.t("Identifiant du compte :", "Account identifier:"),
+                        html_escape(&subject),
+                        html_escape(&format!("{again}&idp=invite")),
+                        l.t("Utiliser un code d'invitation", "Use an invitation code"),
+                    ),
+                ),
+            )
+            .with("Vary", "Accept-Language");
+            r.status = 403;
+            r
+        }
+        Outcome::Person { person, request } => {
+            let get = |k: &str| request.get(k).map(String::as_str).unwrap_or("");
+            match app.store.client(get("client_id")) {
+                Some(c) if c.redirect_uris.iter().any(|u| u == get("redirect_uri")) => {
+                    wrong_person(l, &public(app, req), get("resource"), &person)
+                        .unwrap_or_else(|| open_consent(app, l, &person, &c.name, &request))
+                }
+                _ => expired(),
+            }
+        }
+    };
+    crate::signin::clear_cookie(resp)
+}
+
+/// Records what is about to be shown, and shows the consent page.
+fn open_consent(app: &App, l: Lang, person: &str, client: &str, q: &std::collections::HashMap<String, String>) -> Resp {
+    let bind = digest(q);
+    let now_t = now();
     let nonce = util::token();
     {
         let mut m = app.consents.lock().unwrap_or_else(|e| e.into_inner());
@@ -475,7 +603,7 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         let _ = app.store.put_consent(
             &nonce,
             crate::state::StoredConsent {
-                person: person.clone(),
+                person: person.to_string(),
                 expires: now_t + CONSENT_TTL,
                 digest: bind.clone(),
             },
@@ -483,14 +611,14 @@ pub fn authorize(app: &App, req: &Req) -> Resp {
         m.insert(
             nonce.clone(),
             Consent {
-                person: person.clone(),
+                person: person.to_string(),
                 expires: now_t + CONSENT_TTL,
                 digest: bind,
                 approved: None,
             },
         );
     }
-    consent_page(app, l, &person, &client.name, &q, &nonce, None)
+    consent_page(app, l, person, client, q, &nonce, None)
 }
 
 fn hidden(q: &std::collections::HashMap<String, String>) -> String {
@@ -563,7 +691,7 @@ fn consent_page(
             "<h1>{title}</h1>\
              <div class=who><div class=hint>{app_label}</div><div class=cname>{c}</div>\
              <p>{ask}</p></div>{note}\
-             <form method=post>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{fields}\
+             <form method=post action=/oauth/authorize>{hidden}<input type=hidden name=nonce value=\"{nonce}\">{fields}\
              <div class=actions><button name=decision value=allow>{allow}</button><button class=plain name=decision value=deny>{refuse}</button></div></form>\
              <p class=hint>{revoke}</p>",
             title = l.t("Autoriser une connexion", "Allow a connection"),
@@ -1307,5 +1435,149 @@ mod tests {
         assert_eq!(origin_of("javascript:alert(1)"), None);
         assert_eq!(origin_of("https://a b/"), None);
         assert_eq!(origin_of("https://u@evil.example/"), None);
+    }
+
+    /// A sign-in provider on this machine: its metadata, and a token answer for the account `sub` that carries the
+    /// nonce the test read from the address the browser was sent to.
+    fn provider(sub: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        let server = tiny_http::Server::http("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", server.server_addr().to_ip().expect("addr"));
+        let nonce = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (issuer, seen) = (base.clone(), nonce.clone());
+        std::thread::spawn(move || {
+            for rq in server.incoming_requests() {
+                let body = if rq.url().starts_with("/.well-known/") {
+                    json!({"issuer": issuer, "authorization_endpoint": format!("{issuer}/authorize"),
+                           "token_endpoint": format!("{issuer}/token")})
+                } else {
+                    let claims = json!({"iss": issuer, "aud": ["mail-client"], "sub": sub, "exp": now() + 60,
+                                        "nonce": seen.lock().expect("nonce").clone()});
+                    json!({"id_token": format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()))})
+                };
+                let _ = rq.respond(tiny_http::Response::from_string(body.to_string()));
+            }
+        });
+        (base, nonce)
+    }
+
+    fn header<'a>(r: &'a Resp, name: &str) -> &'a str {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map_or("", |(_, v)| v)
+    }
+
+    fn param(url: &str, name: &str) -> String {
+        url.split(['?', '&'])
+            .find_map(|p| p.strip_prefix(&format!("{name}=")))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    /// Starts a sign-in for a new client and comes back from the provider. Returns the answer and the client.
+    fn sign_in(sub: &'static str, resource: &str, cookie: bool) -> (App, Resp, String) {
+        let (issuer, nonce) = provider(sub);
+        let mut cfg = Config::load(None).expect("config");
+        cfg.public_url = "https://mail.example.org".into();
+        cfg.oidc_issuer = issuer.clone();
+        cfg.oidc_client_id = "mail-client".into();
+        cfg.oidc_people = vec![("1234".into(), "ann".into())];
+        let a = App::new(cfg, Store::open(None).expect("store"));
+        let redirect = "https://chatgpt.com/connector/oauth/abc";
+        let client = a
+            .store
+            .register_client("ChatGPT", vec![redirect.into()])
+            .expect("client");
+        let (_, challenge) = pkce();
+        let mut r = post("/oauth/authorize", "", Origin::Public);
+        r.method = "GET".into();
+        r.query = [
+            ("response_type", "code"),
+            ("client_id", client.as_str()),
+            ("redirect_uri", redirect),
+            ("state", "xyz"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("resource", resource),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let sent = authorize(&a, &r);
+        assert_eq!(sent.status, 302);
+        let to = header(&sent, "location").to_string();
+        assert!(to.starts_with(&format!("{issuer}/authorize?")), "{to}");
+        assert_eq!(param(&to, "login_hint"), "app%3AChatGPT");
+        assert_eq!(
+            param(&to, "redirect_uri"),
+            "https%3A%2F%2Fmail.example.org%2Foauth%2Fsignin%2Fcallback"
+        );
+        *nonce.lock().expect("nonce") = param(&to, "nonce");
+        let set = header(&sent, "set-cookie").to_string();
+        assert!(set.contains("HttpOnly; Secure; SameSite=Lax"), "{set}");
+        let mut back = post("/oauth/signin/callback", "", Origin::Public);
+        back.method = "GET".into();
+        back.query = [("code", "c0de"), ("state", &param(&to, "state"))]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        if cookie {
+            back.headers
+                .insert("cookie".into(), set.split(';').next().unwrap_or("").into());
+        }
+        let shown = signed_in(&a, &back);
+        (a, shown, client)
+    }
+
+    #[test]
+    fn a_listed_account_reaches_consent_and_gets_tokens() {
+        let (a, shown, client) = sign_in("1234", "https://mail.example.org/mcp", true);
+        let page = String::from_utf8_lossy(&shown.body).into_owned();
+        assert_eq!(shown.status, 200, "{page}");
+        assert!(page.contains("action=/oauth/authorize"), "{page}");
+        let nonce = page
+            .split("name=nonce value=\"")
+            .nth(1)
+            .and_then(|r| r.split('"').next())
+            .expect("nonce");
+        let (verifier, challenge) = pkce();
+        let body = format!(
+            "response_type=code&client_id={client}&redirect_uri={}&state=xyz&code_challenge={challenge}&code_challenge_method=S256&resource={}&nonce={nonce}&decision=allow&level=full&area_mail=1&all=1",
+            percent_encode("https://chatgpt.com/connector/oauth/abc"),
+            percent_encode("https://mail.example.org/mcp"),
+        );
+        let ok = authorize(&a, &post("/oauth/authorize", &body, Origin::Public));
+        assert_eq!(ok.status, 302, "{}", String::from_utf8_lossy(&ok.body));
+        let code = param(header(&ok, "location"), "code");
+        let t = token(
+            &a,
+            &post(
+                "/oauth/token",
+                &format!(
+                    "grant_type=authorization_code&client_id={client}&code={code}&code_verifier={verifier}&redirect_uri={}",
+                    percent_encode("https://chatgpt.com/connector/oauth/abc")
+                ),
+                Origin::Public,
+            ),
+        );
+        assert_eq!(t.status, 200, "{}", String::from_utf8_lossy(&t.body));
+    }
+
+    #[test]
+    fn other_accounts_and_other_browsers_open_nothing() {
+        let no_consent = |r: &Resp| !String::from_utf8_lossy(&r.body).contains("name=nonce");
+        // An account that exists at the provider but is not listed.
+        let (a, shown, _) = sign_in("9999", "", true);
+        assert_eq!(shown.status, 403);
+        assert!(no_consent(&shown) && a.consents.lock().expect("lock").is_empty());
+        assert!(String::from_utf8_lossy(&shown.body).contains("9999"));
+        // A return address opened in a browser that did not start the sign-in.
+        let (a, shown, _) = sign_in("1234", "", false);
+        assert_eq!(shown.status, 400);
+        assert!(no_consent(&shown) && a.consents.lock().expect("lock").is_empty());
+        // A listed account on the connector of someone else.
+        let (a, shown, _) = sign_in("1234", "https://mail.example.org/mcp/bob", true);
+        assert_eq!(shown.status, 403);
+        assert!(no_consent(&shown) && a.consents.lock().expect("lock").is_empty());
     }
 }

@@ -39,6 +39,12 @@ pub struct Config {
     /// The escape hatch for a key that cannot open the stored secrets (`MAILCP_RESET_SECRETS=1` or the add-on option).
     pub reset_secrets: bool,
     pub extra_redirects: Vec<String>,
+    /// Account sign-in (OpenID Connect) for who connects an assistant: the issuer, the client registered there, its
+    /// secret if it has one (none for a public client, PKCE alone), and the accounts let in as (identity, person).
+    pub oidc_issuer: String,
+    pub oidc_client_id: String,
+    pub oidc_client_secret: String,
+    pub oidc_people: Vec<(String, String)>,
     pub max_attachment: usize,
     /// Mailboxes listed in the options: the page shows them read-only.
     pub seeds: Vec<Seed>,
@@ -221,6 +227,15 @@ impl Config {
             key_file_set,
             reset_secrets: flag("reset_secrets"),
             extra_redirects: get_list("extra_redirects"),
+            oidc_issuer: get("oidc_issuer").unwrap_or_default(),
+            oidc_client_id: get("oidc_client_id").unwrap_or_default(),
+            oidc_client_secret: get("oidc_client_secret").unwrap_or_default(),
+            oidc_people: get_list("oidc_people")
+                .iter()
+                .filter_map(|e| e.rsplit_once('='))
+                .map(|(id, p)| (id.trim().to_string(), p.trim().to_lowercase()))
+                .filter(|(id, p)| !id.is_empty() && !p.is_empty())
+                .collect(),
             max_attachment: 5_000_000,
             seeds,
             google_client_id: get("google_client_id").unwrap_or_default(),
